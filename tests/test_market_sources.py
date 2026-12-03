@@ -1,0 +1,131 @@
+"""Проверки HTTP-контрактов без сети и токенов."""
+import asyncio
+import json
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import httpx
+
+from app.feeds import BINANCE_HOSTS, PriceFeed
+from app.market_data import MarketData
+
+
+class MarketSourcesTests(unittest.IsolatedAsyncioTestCase):
+    async def test_event_cache_does_not_hide_resolution(self):
+        slug = "btc-updown-5m-1800000000"
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            self.assertEqual(request.url.host, "gamma-api.polymarket.com")
+            self.assertEqual(request.url.path, "/events")
+            self.assertEqual(request.url.params["slug"], slug)
+            resolved = len(requests) == 2
+            return httpx.Response(200, json=[{
+                "slug": slug,
+                "markets": [{
+                    "clobTokenIds": '["11", "22"]',
+                    "outcomes": '["Up", "Down"]',
+                    "closed": resolved,
+                    "outcomePrices": '["0", "1"]' if resolved else '["0.4", "0.6"]',
+                }],
+            }])
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with patch("httpx.AsyncClient", return_value=client):
+                data = MarketData()
+            self.addAsyncCleanup(data.close)
+            with patch("app.order_book_stream.OrderBookStream.run", new_callable=AsyncMock):
+                event = await data.event(slug)
+            self.assertEqual(event["tokens"], ["11", "22"])
+            self.assertFalse(event["closed"])
+            self.assertEqual(await data.event(slug), event)
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(await data.resolve(slug), "Down")
+            self.assertEqual(len(requests), 2)
+
+    async def test_book_uses_outcome_token_and_sorts_valid_asks(self):
+        def respond(request):
+            self.assertEqual(request.url.host, "clob.polymarket.com")
+            self.assertEqual(request.url.path, "/book")
+            self.assertEqual(request.url.params["token_id"], "22")
+            return httpx.Response(200, json={"asks": [
+                {"price": "0.62", "size": "5"},
+                {"price": "0.5", "size": "0"},
+                {"price": "0.59", "size": "10"},
+                {"price": "invalid", "size": "2"},
+            ]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with patch("httpx.AsyncClient", return_value=client):
+                data = MarketData()
+            self.assertEqual(await data.book_asks("22"), [(0.59, 10.0), (0.62, 5.0)])
+
+    async def test_price_feed_falls_back_to_coinbase_and_caches(self):
+        urls = []
+
+        def respond(request):
+            urls.append(str(request.url.copy_with(query=None)))
+            if request.url.host != "api.exchange.coinbase.com":
+                self.assertEqual(request.url.params["symbol"], "BTCUSDT")
+                return httpx.Response(503)
+            self.assertEqual(request.url.params["granularity"], "60")
+            return httpx.Response(200, json=[
+                [120, 99, 104, 100, 103, 1],
+                [60, 98, 102, 99, 100, 1],
+            ])
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            feed = PriceFeed(client, ttl=60)
+            expected = [{"t": 60, "o": 99.0, "c": 100.0}, {"t": 120, "o": 100.0, "c": 103.0}]
+            self.assertEqual(await feed.klines("BTC"), expected)
+            self.assertEqual(await feed.klines("BTC"), expected)
+        self.assertEqual(urls, [
+            *(f"{host}/api/v3/klines" for host in BINANCE_HOSTS),
+            "https://api.exchange.coinbase.com/products/BTC-USD/candles",
+        ])
+
+
+    async def test_stream_subscribes_updates_and_rotates_to_new_tokens(self):
+        class Socket:
+            def __init__(self):
+                self.sent = asyncio.Queue()
+                self.incoming = asyncio.Queue()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                pass
+
+            async def send(self, raw):
+                await self.sent.put(json.loads(raw))
+
+            async def recv(self):
+                return await self.incoming.get()
+
+        first, second = Socket(), Socket()
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"asks": []}))
+        ) as client:
+            with patch("httpx.AsyncClient", return_value=client):
+                data = MarketData()
+            self.addAsyncCleanup(data.close)
+            with patch("app.order_book_stream.connect", side_effect=[first, second]):
+                data._subscribe("btc-updown-5m-1800000000", {"tokens": ["11", "22"], "closed": False})
+                self.assertEqual(await asyncio.wait_for(first.sent.get(), 1),
+                                 {"type": "market", "assets_ids": ["11", "22"]})
+                await first.incoming.put(json.dumps([
+                    {"event_type": "book", "asset_id": "11", "asks": [{"price": "0.5", "size": "2"}]},
+                    {"event_type": "price_change", "price_changes": [
+                        {"asset_id": "11", "side": "SELL", "price": "0.5", "size": "0"},
+                        {"asset_id": "11", "side": "SELL", "price": "0.6", "size": "3"},
+                    ]},
+                ]))
+                await asyncio.sleep(0)
+                self.assertEqual(await data.book_asks("11"), [(0.6, 3.0)])
+                data._subscribe("btc-updown-5m-1800000300", {"tokens": ["33", "44"], "closed": False})
+                self.assertEqual(await asyncio.wait_for(second.sent.get(), 1),
+                                 {"type": "market", "assets_ids": ["33", "44"]})
+                self.assertEqual(await data.book_asks("11"), [])
+                self.assertEqual(await data.book_asks("33"), [])

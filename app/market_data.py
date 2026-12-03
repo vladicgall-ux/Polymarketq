@@ -1,6 +1,7 @@
 """Polymarket: рынки «{asset}-updown-5m-{epoch}» (Gamma API), стакан (CLOB), итог рынка."""
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 
@@ -78,8 +79,15 @@ class MarketData:
         import httpx  # ленивый импорт
         self.client = httpx.AsyncClient(timeout=8, headers={"User-Agent": "gallyam-ai-poly/2.0"})
         self._cache: dict = {}
+        self._streams = {}
+        self._retired_streams = set()
 
     async def close(self):
+        tasks = [stream.task for stream in self._streams.values()] + list(self._retired_streams)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._streams.clear()
         await self.client.aclose()
 
     async def _event(self, slug: str):
@@ -92,15 +100,38 @@ class MarketData:
         now = time.time()
         hit = self._cache.get(slug)
         if hit and now - hit[0] < 120:
+            self._subscribe(slug, hit[1])
             return hit[1]
         meta = await self._event(slug)
         if meta:
             self._cache[slug] = (now, meta)
+            self._subscribe(slug, meta)
         for k in [k for k, v in self._cache.items() if now - v[0] > 900]:
             del self._cache[k]
         return meta
 
+    def _subscribe(self, slug, meta):
+        from .order_book_stream import OrderBookStream
+
+        asset = slug.partition("-")[0]
+        stream = self._streams.get(asset)
+        tokens = tuple(meta["tokens"])
+        if stream and stream.tokens == tokens and not stream.task.done() and not meta["closed"]:
+            stream.last_used = time.monotonic()
+            return
+        if stream:
+            self._streams.pop(asset)
+            self._retired_streams.add(stream.task)
+            stream.task.add_done_callback(self._retired_streams.discard)
+            stream.task.cancel()
+        if not meta["closed"]:
+            self._streams[asset] = OrderBookStream(tokens)
+
     async def book_asks(self, token: str):
+        for stream in self._streams.values():
+            asks = stream.asks(token)
+            if asks is not None:
+                return asks
         r = await self.client.get(f"{CLOB}/book", params={"token_id": token})
         r.raise_for_status()
         return parse_asks(r.json())
