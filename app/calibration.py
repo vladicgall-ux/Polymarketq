@@ -1,0 +1,42 @@
+"""Проверка модели без риска: пробы (p_up в момент времени) сопоставляются с реальным итогом рынка."""
+from __future__ import annotations
+
+from .strategy import side_edge
+
+
+def report(rows: list[dict], cfg: dict) -> str:
+    n = len(rows)
+    if n < 20:
+        return f"Пока мало данных: {n} проб с известным итогом (нужно минимум 20, лучше 300+)."
+    brier = sum((r["p_up"] - r["outcome_up"]) ** 2 for r in rows) / n
+    lines = [f"Проб: {n}", f"Brier: {brier:.4f} (0.25 = «монетка», меньше — лучше)", "", "p_up → факт Up:"]
+    edges = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0001]
+    for lo, hi in zip(edges, edges[1:]):
+        b = [r for r in rows if lo <= r["p_up"] < hi]
+        if b:
+            avg = sum(r["p_up"] for r in b) / len(b)
+            freq = sum(r["outcome_up"] for r in b) / len(b)
+            lines.append(f"{lo:.0%}–{min(hi, 1):.0%}: n={len(b)}, модель {avg:.0%}, факт {freq:.0%}")
+    fee, slip = cfg["fee_pct"] / 100.0, cfg["slippage"]
+    trades = wins = 0
+    roi = 0.0
+    for r in rows:
+        best = None
+        for p, ask, won in ((r["p_up"], r["up_ask"], r["outcome_up"] == 1),
+                            (1 - r["p_up"], r["down_ask"], r["outcome_up"] == 0)):
+            if ask is None or not cfg["min_price"] <= ask <= cfg["max_price"]:
+                continue
+            e = side_edge(p, ask, fee, slip)
+            if e >= cfg["min_edge"] and (best is None or e > best[0]):
+                best = (e, ask, won)
+        if best:
+            trades += 1
+            wins += best[2]
+            roi += ((1 - fee) / (best[1] + slip) - 1) if best[2] else -1.0
+    lines.append("")
+    if trades:
+        lines.append(f"Гипотетически при текущих настройках: {trades} входов, винрейт {wins / trades:.0%}, "
+                     f"ROI на ставку {roi / trades:+.1%}")
+    else:
+        lines.append("При текущих настройках гипотетических входов не было.")
+    return "\n".join(lines)

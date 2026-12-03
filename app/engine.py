@@ -1,0 +1,212 @@
+"""Движок: данные → модель → paper-сделки → расчёт по итогу рынка Polymarket."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+
+from . import config, risk
+from .execution import simulate_buy
+from .feeds import sigma_per_sec, window_open
+from .market_data import slug_for, window_epoch
+from .strategy import REGIME_RU, Snapshot, classify
+
+log = logging.getLogger("engine")
+PROBE_BUCKETS = (60, 150, 210)
+VOID_AFTER = 3600  # если рынок не разрешился за час — ставка возвращается
+
+
+def _local(ts: float) -> str:
+    return time.strftime("%H:%M", time.gmtime(ts + config.DAY_UTC_OFFSET * 3600))
+
+
+class Engine:
+    def __init__(self, db, settings, md, feed, strategy, notifier, rt):
+        self.db, self.settings, self.md, self.feed = db, settings, md, feed
+        self.strategy, self.notifier, self.rt = strategy, notifier, rt
+        self._next_check: dict = {}
+        self._err_since = 0.0
+        self._last_alert = 0.0
+
+    async def run(self):
+        while True:
+            t0 = time.time()
+            try:
+                await self.step(t0)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.exception("Ошибка цикла")
+                self.rt.last_error, self.rt.last_error_ts = f"{type(e).__name__}: {e}", time.time()
+            await asyncio.sleep(max(0.5, config.POLL_SECONDS - (time.time() - t0)))
+
+    async def step(self, now: float):
+        cfg = self.settings.all()
+        self.rt.last_cycle = now
+        await self.settle(now, cfg)
+        await self.daily_summary(now)
+        assets = cfg["assets"].split(",")
+        epoch, errors = window_epoch(now), []
+        self.rt.blocked = ""
+        for asset in assets:
+            try:
+                await self.process_asset(asset, epoch, now, cfg)
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{asset}: {type(e).__name__}: {e}")
+                self.rt.snap[asset] = "⚠️ ошибка данных"
+        if errors and len(errors) == len(assets):
+            self.rt.last_error, self.rt.last_error_ts = "; ".join(errors)[:300], now
+            self._err_since = self._err_since or now
+            if now - self._err_since > 180 and now - self._last_alert > 1800:
+                self._last_alert = now
+                await self.notifier.notify("⚠️ <b>Нет данных больше 3 минут</b>\n" + self.rt.last_error)
+        else:
+            self._err_since = 0.0
+
+    # ---------- обработка рынка ----------
+    async def process_asset(self, asset, epoch, now, cfg):
+        slug = slug_for(asset, epoch)
+        meta = await self.md.event(slug)
+        if not meta:
+            self.rt.snap[asset] = "рынок текущего окна не найден"
+            return
+        labels = [o.lower() for o in meta["outcomes"]]
+        if "up" not in labels:
+            self.rt.snap[asset] = "не удалось определить исход Up"
+            return
+        ui = labels.index("up")
+        di = 1 - ui
+        elapsed, left = now - epoch, epoch + config.WINDOW_SECONDS - now
+        if left <= 1:
+            return
+        kl = await self.feed.klines(asset)
+        price, op, sigma = kl[-1]["c"], window_open(kl, epoch), sigma_per_sec(kl)
+        if op is None or sigma is None:
+            self.rt.snap[asset] = "нет цены открытия окна / мало истории"
+            return
+        up_tok, dn_tok = meta["tokens"][ui], meta["tokens"][di]
+        up_asks = await self.md.book_asks(up_tok)
+        dn_asks = await self.md.book_asks(dn_tok)
+        up_ask = up_asks[0][0] if up_asks else None
+        dn_ask = dn_asks[0][0] if dn_asks else None
+        p_up = self.strategy.prob_up(op, price, sigma, left, cfg["model_confidence"])
+        regime = classify([k["c"] for k in kl])
+        move = (price / op - 1) * 100
+        self.rt.snap[asset] = (f"Δ{move:+.3f}% · p(Up) {p_up:.0%} · Up {up_ask or '—'} / Down {dn_ask or '—'} "
+                               f"· {left:.0f}с · {REGIME_RU.get(regime, regime)}")
+
+        for b in reversed(PROBE_BUCKETS):
+            if b <= elapsed < b + 40:
+                self.db.record_probe({"slug": slug, "asset": asset, "bucket": b, "ts": int(now),
+                                      "end_ts": epoch + config.WINDOW_SECONDS, "p_up": p_up,
+                                      "up_ask": up_ask, "down_ask": dn_ask})
+                break
+
+        if self.db.state()["paused"] or self.db.has_trade(slug):
+            return
+        block = risk.check(self.db, cfg, now)
+        if block:
+            self.rt.blocked = block
+            return
+        snap = Snapshot(asset, slug, p_up, elapsed, left, regime, meta["outcomes"][ui], up_tok, up_ask,
+                        meta["outcomes"][di], dn_tok, dn_ask)
+        dec = self.strategy.evaluate(snap, cfg)
+        if dec.action != "BUY":
+            self.rt.skip[asset] = dec.reason
+            return
+        asks = up_asks if dec.token == up_tok else dn_asks
+        await self.open_paper(meta, asset, dec, asks, op, epoch, now, cfg)
+
+    async def open_paper(self, meta, asset, dec, asks, open_price, epoch, now, cfg):
+        balance = self.db.state()["balance"]
+        stake = balance * cfg["stake_percent"] / 100.0
+        if stake < cfg["min_stake_usd"] or stake > balance:
+            self.rt.skip[asset] = f"ставка ${stake:.2f} ниже минимума ${cfg['min_stake_usd']:.2f}"
+            return
+        sim = simulate_buy(asks, stake, cfg["fee_pct"], cfg["slippage"])
+        if not sim:
+            self.rt.skip[asset] = "в стакане не хватает глубины"
+            return
+        real_edge = dec.p - sim["break_even"]
+        if real_edge < dec.need:
+            self.rt.skip[asset] = f"после симуляции исполнения edge {real_edge:+.1%} < {dec.need:.1%}"
+            return
+        tid = self.db.open_trade({
+            "slug": meta["slug"], "url": meta["url"], "asset": asset, "side": dec.side, "token": dec.token,
+            "entry": sim["entry"], "shares": sim["shares"], "stake": stake, "fee": sim["fee"],
+            "p_model": dec.p, "edge": real_edge, "regime": dec.regime, "open_price": open_price,
+            "opened_ts": int(now), "end_ts": epoch + config.WINDOW_SECONDS})
+        if not tid:
+            return
+        await self.notifier.notify(
+            f"🟢 <b>Сделка #{tid} · PAPER</b>\n{asset} · {dec.side} (до {_local(epoch + config.WINDOW_SECONDS)})\n"
+            f"Вход: {sim['entry']:.3f} · Ставка: ${stake:.2f} ({cfg['stake_percent']:g}%)\n"
+            f"Модель: {dec.p:.0%} · Edge: {real_edge:+.1%} · Режим: {REGIME_RU.get(dec.regime, dec.regime)}",
+            meta["url"])
+
+    # ---------- расчёт ----------
+    async def settle(self, now: float, cfg: dict):
+        pending = {}
+        for t in self.db.open_trades():
+            if t["end_ts"] <= now - 5:
+                pending[t["slug"]] = t["end_ts"]
+        for slug, end in self.db.pending_probe_slugs(int(now) - 20, VOID_AFTER):
+            pending.setdefault(slug, end)
+        self.db.expire_probes(int(now) - VOID_AFTER)
+        checked = 0
+        for slug, end in sorted(pending.items(), key=lambda kv: kv[1]):
+            if checked >= 8:
+                break
+            if self._next_check.get(slug, 0) > now:
+                continue
+            self._next_check[slug] = now + 10
+            checked += 1
+            try:
+                win = await self.md.resolve(slug)
+            except Exception as e:  # noqa: BLE001
+                log.warning("resolve %s: %s", slug, e)
+                continue
+            if win:
+                self.db.settle_probes(slug, 1 if win.lower() == "up" else 0)
+                for t in [t for t in self.db.open_trades() if t["slug"] == slug]:
+                    await self._close(t, win, now, cfg)
+                self._next_check.pop(slug, None)
+            elif now > end + VOID_AFTER:
+                for t in [t for t in self.db.open_trades() if t["slug"] == slug]:
+                    if self.db.void_trade(t["id"], int(now)):
+                        await self.notifier.notify(f"⚪ Сделка #{t['id']} аннулирована (рынок не разрешился за час), "
+                                                   f"ставка ${t['stake']:.2f} возвращена.")
+        if len(self._next_check) > 500:
+            self._next_check = {k: v for k, v in self._next_check.items() if v > now}
+
+    async def _close(self, t, win, now, cfg):
+        won = t["side"].lower() == win.lower()
+        res = self.db.close_trade(t["id"], win, won, int(now))
+        if not res:
+            return
+        pnl, bal = res
+        today = self.db.realized_since(risk.day_start_ts(now))
+        await self.notifier.notify(
+            f"{'✅' if won else '❌'} <b>Сделка #{t['id']} · {'WIN' if won else 'LOSS'}</b>\n"
+            f"{t['asset']} · {t['side']} → итог: {win}\nP/L: <b>${pnl:+.2f}</b> · Баланс: ${bal:.2f}\n"
+            f"Сегодня: ${today:+.2f}")
+        if risk.loss_streak_hit(self.db, cfg):
+            self.db.pause(True)
+            await self.notifier.notify(f"⏸ <b>Авто-пауза:</b> {cfg['max_loss_streak']} убытков подряд. "
+                                       "Проверьте /calibration и настройки, затем /resume.")
+
+    async def daily_summary(self, now: float):
+        today = (int(now) + config.DAY_UTC_OFFSET * 3600) // 86400
+        stored = self.db.get_setting("_summary_day")
+        if stored is None:
+            self.db.put_setting("_summary_day", today)
+            return
+        if int(stored) >= today:
+            return
+        a = int(stored) * 86400 - config.DAY_UTC_OFFSET * 3600
+        b = a + 86400
+        s = self.db.range_stats(a, b)
+        self.db.put_setting("_summary_day", today)
+        if s["n"]:
+            await self.notifier.notify(f"📅 <b>Итоги дня</b>\nСделок: {s['n']} · Побед: {s['wins']} · "
+                                       f"P/L: ${s['pnl']:+.2f}\nEquity: ${self.db.equity():.2f}")

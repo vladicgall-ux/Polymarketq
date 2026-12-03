@@ -1,0 +1,109 @@
+"""Polymarket: рынки «{asset}-updown-5m-{epoch}» (Gamma API), стакан (CLOB), итог рынка."""
+from __future__ import annotations
+
+import json
+import time
+
+from . import config
+
+GAMMA = "https://gamma-api.polymarket.com"
+CLOB = "https://clob.polymarket.com"
+
+
+def window_epoch(now: float | None = None) -> int:
+    n = int(time.time() if now is None else now)
+    return n // config.WINDOW_SECONDS * config.WINDOW_SECONDS
+
+
+def slug_for(asset: str, epoch: int) -> str:
+    return f"{asset.lower()}-updown-5m-{epoch}"
+
+
+def _jl(v, default=None):
+    if isinstance(v, list):
+        return v
+    if isinstance(v, str):
+        try:
+            x = json.loads(v)
+            return x if isinstance(x, list) else default
+        except ValueError:
+            return default
+    return default
+
+
+def parse_event(ev: dict):
+    markets = (ev or {}).get("markets") or []
+    if not markets:
+        return None
+    m = markets[0]
+    tokens = _jl(m.get("clobTokenIds"), [])
+    outcomes = _jl(m.get("outcomes"), ["Up", "Down"])
+    if len(tokens) < 2 or len(outcomes) < 2:
+        return None
+    slug = ev.get("slug") or ""
+    return {"slug": slug, "title": ev.get("title") or m.get("question") or slug,
+            "tokens": [str(t) for t in tokens[:2]], "outcomes": [str(o) for o in outcomes[:2]],
+            "closed": bool(m.get("closed")), "prices": _jl(m.get("outcomePrices"), []),
+            "url": f"https://polymarket.com/event/{slug}"}
+
+
+def winner(meta: dict):
+    """Название выигравшего исхода или None, если рынок ещё не разрешён."""
+    if not meta or not meta["closed"]:
+        return None
+    try:
+        prices = [float(x) for x in meta["prices"]]
+    except (TypeError, ValueError):
+        return None
+    if len(prices) < 2 or max(prices) < 0.99:
+        return None
+    return meta["outcomes"][prices.index(max(prices))]
+
+
+def parse_asks(book: dict):
+    out = []
+    for lvl in (book or {}).get("asks") or []:
+        try:
+            p, s = float(lvl["price"]), float(lvl["size"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0 < p < 1 and s > 0:
+            out.append((p, s))
+    out.sort()
+    return out
+
+
+class MarketData:
+    def __init__(self):
+        import httpx  # ленивый импорт
+        self.client = httpx.AsyncClient(timeout=8, headers={"User-Agent": "gallyam-ai-poly/2.0"})
+        self._cache: dict = {}
+
+    async def close(self):
+        await self.client.aclose()
+
+    async def _event(self, slug: str):
+        r = await self.client.get(f"{GAMMA}/events", params={"slug": slug})
+        r.raise_for_status()
+        data = r.json()
+        return parse_event(data[0]) if isinstance(data, list) and data else None
+
+    async def event(self, slug: str):
+        now = time.time()
+        hit = self._cache.get(slug)
+        if hit and now - hit[0] < 120:
+            return hit[1]
+        meta = await self._event(slug)
+        if meta:
+            self._cache[slug] = (now, meta)
+        for k in [k for k, v in self._cache.items() if now - v[0] > 900]:
+            del self._cache[k]
+        return meta
+
+    async def book_asks(self, token: str):
+        r = await self.client.get(f"{CLOB}/book", params={"token_id": token})
+        r.raise_for_status()
+        return parse_asks(r.json())
+
+    async def resolve(self, slug: str):
+        return winner(await self._event(slug))

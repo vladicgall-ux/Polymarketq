@@ -1,0 +1,222 @@
+"""Telegram-интерфейс. Доступ только администратору, всё остальное молча игнорируется."""
+from __future__ import annotations
+
+import hmac
+import html
+import logging
+import time
+from collections import defaultdict, deque
+
+from aiogram import BaseMiddleware, Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandObject
+from aiogram.types import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from . import calibration, config
+from .settings import SPECS, Settings
+
+log = logging.getLogger("bot")
+
+COMMANDS = [("status", "Состояние и рынки"), ("balance", "Баланс и equity"), ("stats", "Статистика"),
+            ("trades", "Последние сделки"), ("open", "Открытые позиции"), ("calibration", "Качество модели"),
+            ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
+            ("pause", "Остановить торговлю"), ("resume", "Возобновить торговлю"), ("help", "Справка")]
+
+
+def _local(ts):
+    return time.strftime("%d.%m %H:%M", time.gmtime(ts + config.DAY_UTC_OFFSET * 3600))
+
+
+class Guard(BaseMiddleware):
+    """Только личка, только админ, антиспам. Чужим — тишина (не раскрываем, что бот живой)."""
+
+    def __init__(self, ui):
+        self.ui = ui
+
+    async def __call__(self, handler, event, data):
+        if not isinstance(event, Message) or not event.from_user or event.chat.type != "private":
+            return None
+        uid = event.from_user.id
+        if not self.ui.rate_ok(uid):
+            return None
+        admin = self.ui.admin_id()
+        if admin:
+            if uid != admin:
+                return None
+        elif not (event.text or "").startswith("/start"):
+            return None
+        return await handler(event, data)
+
+
+class TelegramUI:
+    def __init__(self, db, settings: Settings, rt):
+        self.db, self.settings, self.rt = db, settings, rt
+        self.bot = Bot(config.TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML,
+                                                                  link_preview_is_disabled=True))
+        self.dp = Dispatcher()
+        self._hits = defaultdict(lambda: deque(maxlen=20))
+        self._fails = defaultdict(list)
+        self.dp.message.outer_middleware(Guard(self))
+        self.register()
+
+    # ---------- безопасность ----------
+    def admin_id(self) -> int:
+        return config.ADMIN_ID or int(self.db.state()["admin_id"] or 0)
+
+    def rate_ok(self, uid: int) -> bool:
+        now, q = time.time(), self._hits[uid]
+        while q and now - q[0] > 10:
+            q.popleft()
+        if len(q) >= 6:
+            return False
+        q.append(now)
+        return True
+
+    def _setup_allowed(self, uid: int) -> bool:
+        now = time.time()
+        self._fails[uid] = [t for t in self._fails[uid] if now - t < 900]
+        return len(self._fails[uid]) < 5
+
+    async def notify(self, text: str, url: str | None = None):
+        admin = self.admin_id()
+        if not admin:
+            return
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть на Polymarket", url=url)]]) \
+            if url else None
+        try:
+            await self.bot.send_message(admin, text, reply_markup=kb)
+        except Exception:  # noqa: BLE001
+            log.exception("Не удалось отправить уведомление")
+
+    # ---------- команды ----------
+    def register(self):
+        d = self.dp
+
+        @d.message(Command("start"))
+        async def start(m: Message, command: CommandObject):
+            uid = m.from_user.id
+            if not self.admin_id():
+                code = (command.args or "").strip()
+                if (self._setup_allowed(uid) and config.ADMIN_SETUP_CODE and
+                        hmac.compare_digest(code.encode(), config.ADMIN_SETUP_CODE.encode())):
+                    self.db.set_admin(uid)
+                    try:
+                        await m.delete()  # убираем код из чата
+                    except Exception:  # noqa: BLE001
+                        pass
+                    await m.answer("✅ Вы назначены администратором. Для надёжности закрепите ID в "
+                                   f"TELEGRAM_ADMIN_ID: <code>{uid}</code>")
+                else:
+                    self._fails[uid].append(time.time())
+                return
+            await m.answer("🧠 <b>Gallyam AI Poly</b> · режим PAPER, реальные ордера отключены.\n/help — команды")
+
+        @d.message(Command("help"))
+        async def help_(m: Message):
+            await m.answer("\n".join(f"/{c} — {t}" for c, t in COMMANDS) +
+                           "\n\n/set ключ значение — любая настройка (см. /settings)\n"
+                           "/reset CONFIRM — обнулить paper-счёт")
+
+        @d.message(Command("status"))
+        async def status(m: Message):
+            s, cfg = self.db.state(), self.settings.all()
+            ago = time.time() - self.rt.last_cycle if self.rt.last_cycle else None
+            lines = ["<b>Состояние:</b> " + ("⏸ ПАУЗА (сбор данных идёт)" if s["paused"] else "▶️ торговля активна") + " · PAPER",
+                     f"Цикл: {f'{ago:.0f} с назад' if ago is not None else 'ещё не запускался'}",
+                     f"Открыто: {len(self.db.open_trades())}/{cfg['max_open_trades']}"]
+            if self.rt.blocked:
+                lines.append(f"Блок входов: {html.escape(self.rt.blocked)}")
+            if self.rt.last_error and time.time() - self.rt.last_error_ts < 600:
+                lines.append(f"⚠️ {html.escape(self.rt.last_error[:200])}")
+            for a, v in self.rt.snap.items():
+                lines.append(f"<b>{a}</b>: {html.escape(v)}")
+            for a, v in self.rt.skip.items():
+                lines.append(f"{a} пропуск: {html.escape(v)}")
+            await m.answer("\n".join(lines))
+
+        @d.message(Command("balance"))
+        async def balance(m: Message):
+            s = self.db.state()
+            eq = self.db.equity()
+            await m.answer(f"Свободно: ${s['balance']:.2f}\nEquity: ${eq:.2f}\nСтарт: ${self.db.start_balance:.2f} "
+                           f"({eq - self.db.start_balance:+.2f}$)")
+
+        @d.message(Command("stats"))
+        async def stats(m: Message):
+            s = self.db.stats()
+            n = s["n"]
+            wr = s["wins"] / n * 100 if n else 0
+            roi = s["pnl"] / s["staked"] * 100 if s["staked"] else 0
+            await m.answer(f"Сделок: {n}\nПобед: {s['wins']} · Поражений: {s['losses']}\nWin rate: {wr:.1f}%\n"
+                           f"P/L: ${s['pnl']:+.2f} · ROI на оборот: {roi:+.1f}%")
+
+        @d.message(Command("trades"))
+        async def trades(m: Message):
+            rows = self.db.trades(10)
+            out = []
+            for x in rows:
+                icon = {"OPEN": "🟡", "VOID": "⚪"}.get(x["status"], "✅" if (x["pnl"] or 0) > 0 else "❌")
+                pnl = f"{x['pnl']:+.2f}$" if x["pnl"] is not None else "…"
+                out.append(f"{icon} #{x['id']} {_local(x['opened_ts'])} {x['asset']} {x['side']} @ {x['entry']:.3f} → {pnl}")
+            await m.answer("\n".join(out) or "Сделок пока нет.")
+
+        @d.message(Command("open"))
+        async def open_(m: Message):
+            rows = self.db.open_trades()
+            await m.answer("\n".join(
+                f"🟡 #{x['id']} {x['asset']} {x['side']} @ {x['entry']:.3f}, ${x['stake']:.2f}, "
+                f"осталось {max(0, x['end_ts'] - time.time()):.0f} с" for x in rows) or "Открытых позиций нет.")
+
+        @d.message(Command("calibration"))
+        async def calib(m: Message):
+            await m.answer("<pre>" + html.escape(calibration.report(self.db.settled_probes(), self.settings.all())) + "</pre>")
+
+        @d.message(Command("settings"))
+        async def settings(m: Message):
+            cfg = self.settings.all()
+            await m.answer("<b>Настройки</b> (изменить: /set ключ значение)\n" + "\n".join(
+                f"<code>{k}</code> = <b>{cfg[k]}</b> — {html.escape(s.help)}" for k, s in SPECS.items()))
+
+        async def apply(m: Message, key: str, raw: str):
+            try:
+                v = self.settings.set(key, raw)
+            except ValueError as e:
+                return await m.answer(f"❌ {html.escape(str(e))}")
+            warn = "\n⚠️ Ставка выше 10% — высокий риск быстрой просадки." if key == "stake_percent" and v > 10 else ""
+            await m.answer(f"✅ <code>{key}</code> = <b>{v}</b>{warn}")
+
+        @d.message(Command("set"))
+        async def set_(m: Message, command: CommandObject):
+            parts = (command.args or "").split(maxsplit=1)
+            if len(parts) != 2:
+                return await m.answer("Формат: /set ключ значение (список — /settings)")
+            await apply(m, parts[0].strip().lower(), parts[1])
+
+        @d.message(Command("setstake"))
+        async def setstake(m: Message, command: CommandObject):
+            if not command.args:
+                return await m.answer("Формат: /setstake 5  (процент свободного баланса на сделку)")
+            await apply(m, "stake_percent", command.args)
+
+        @d.message(Command("pause"))
+        async def pause(m: Message):
+            self.db.pause(True)
+            await m.answer("⏸ Торговля остановлена (сбор данных продолжается).")
+
+        @d.message(Command("resume"))
+        async def resume(m: Message):
+            self.db.put_setting("_streak_reset", self.db.max_closed_id())
+            self.db.pause(False)
+            await m.answer("▶️ Торговля возобновлена.")
+
+        @d.message(Command("reset"))
+        async def reset(m: Message, command: CommandObject):
+            if (command.args or "").strip() != "CONFIRM":
+                return await m.answer("Это удалит все сделки и вернёт баланс к стартовому. Подтвердите: /reset CONFIRM")
+            await m.answer("✅ Paper-счёт сброшен." if self.db.reset() else "Сначала дождитесь закрытия открытых сделок.")
+
+    async def run(self):
+        await self.bot.set_my_commands([BotCommand(command=c, description=t) for c, t in COMMANDS])
+        await self.notify("🚀 Gallyam AI Poly запущен (PAPER).")
+        await self.dp.start_polling(self.bot, allowed_updates=["message"])
