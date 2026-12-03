@@ -56,9 +56,11 @@ def test_full_cycle(tmp_path):
     Settings(db).set("assets", "BTC")
 
     async def go():
-        await eng.step(EPOCH + 150)                      # вход
+        await eng.step(EPOCH + 150)                      # кандидат на вход
+        assert not db.open_trades()
+        await eng.step(EPOCH + 155)                      # подтверждение и вход
         assert len(db.open_trades()) == 1
-        await eng.step(EPOCH + 155)                      # повторного входа на тот же рынок нет
+        await eng.step(EPOCH + 160)                      # повторного входа нет
         assert len(db.open_trades()) == 1
         md.winner = "Up"
         await eng.step(EPOCH + 400)                      # расчёт
@@ -93,6 +95,7 @@ def test_loss_streak_autopause(tmp_path):
 
     async def go():
         await eng.step(EPOCH + 150)
+        await eng.step(EPOCH + 155)
         md.winner = "Down"                               # модель ошиблась
         await eng.step(EPOCH + 400)
 

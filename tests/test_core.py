@@ -33,6 +33,13 @@ def test_edge_and_decision():
     assert AdaptiveStrategy().evaluate(Snapshot("BTC", "x", 0.9, 150, 150, "insufficient_data", "Up", "U", .6, "Down", "D", .4), CFG).action == "SKIP"
 
 
+def test_entry_rejects_low_probability_even_with_positive_edge():
+    s = Snapshot("BTC", "x", 0.66, 150, 150, "calm", "Up", "U", 0.75, "Down", "D", 0.24)
+    strategy = AdaptiveStrategy()
+    assert strategy.evaluate(s, {**CFG, "min_model_probability": 0.0}).side == "Down"
+    assert strategy.evaluate(s, CFG).action == "SKIP"
+
+
 def test_classify():
     assert classify([100.0] * 5) == "insufficient_data"
     flat = [100 + (0.01 if i % 2 else -0.01) for i in range(40)]

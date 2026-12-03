@@ -97,15 +97,22 @@ class AdaptiveStrategy:
         need = cfg["min_edge"] + (0.02 if s.regime == "volatile" else 0.0)
         fee = cfg["fee_pct"] / 100.0
         best = None
+        minimum_probability = cfg.get("min_model_probability", 0.55)
+        priced = False
         for label, token, p, ask in ((s.up_label, s.up_token, s.p_up, s.up_ask),
                                       (s.dn_label, s.dn_token, 1.0 - s.p_up, s.dn_ask)):
             if ask is None or not cfg["min_price"] <= ask <= cfg["max_price"]:
+                continue
+            priced = True
+            if p < minimum_probability:
                 continue
             e = side_edge(p, ask, fee, cfg["slippage"])
             if best is None or e > best.edge:
                 best = Decision("BUY", "", label, token, ask, p, e, need, s.regime)
         if best is None:
-            return Decision("SKIP", "нет цены в допустимом диапазоне", regime=s.regime)
+            reason = (f"вероятность модели ниже {minimum_probability:.0%}" if priced
+                      else "нет цены в допустимом диапазоне")
+            return Decision("SKIP", reason, regime=s.regime)
         if best.edge < need:
             return Decision("SKIP", f"edge {best.edge:+.1%} < порога {need:.1%}", best.side, best.token,
                             best.ask, best.p, best.edge, need, s.regime)

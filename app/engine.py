@@ -25,6 +25,7 @@ class Engine:
         self.db, self.settings, self.md, self.feed = db, settings, md, feed
         self.strategy, self.notifier, self.rt = strategy, notifier, rt
         self._next_check: dict = {}
+        self._entry_candidates: dict[str, tuple[str, str, float]] = {}
         self._err_since = 0.0
         self._last_alert = 0.0
 
@@ -48,9 +49,10 @@ class Engine:
         assets = cfg["assets"].split(",")
         epoch, errors = window_epoch(now), []
         self.rt.blocked = ""
+        previous_candidates, self._entry_candidates = self._entry_candidates, {}
         for asset in assets:
             try:
-                await self.process_asset(asset, epoch, now, cfg)
+                await self.process_asset(asset, epoch, now, cfg, previous_candidates.get(asset))
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{asset}: {type(e).__name__}: {e}")
                 self.rt.snap[asset] = "⚠️ ошибка данных"
@@ -64,7 +66,7 @@ class Engine:
             self._err_since = 0.0
 
     # ---------- обработка рынка ----------
-    async def process_asset(self, asset, epoch, now, cfg):
+    async def process_asset(self, asset, epoch, now, cfg, previous_candidate=None):
         slug = slug_for(asset, epoch)
         meta = await self.md.event(slug)
         if not meta:
@@ -115,9 +117,9 @@ class Engine:
             self.rt.skip[asset] = dec.reason
             return
         asks = up_asks if dec.token == up_tok else dn_asks
-        await self.open_paper(meta, asset, dec, asks, op, epoch, now, cfg)
+        await self.open_paper(meta, asset, dec, asks, op, epoch, now, cfg, previous_candidate)
 
-    async def open_paper(self, meta, asset, dec, asks, open_price, epoch, now, cfg):
+    async def open_paper(self, meta, asset, dec, asks, open_price, epoch, now, cfg, previous_candidate=None):
         balance = self.db.state()["balance"]
         stake = balance * cfg["stake_percent"] / 100.0
         if stake < cfg["min_stake_usd"] or stake > balance:
@@ -127,10 +129,20 @@ class Engine:
         if not sim:
             self.rt.skip[asset] = "в стакане не хватает глубины"
             return
+        if sim["entry"] > cfg["max_price"]:
+            self.rt.skip[asset] = f"цена исполнения {sim['entry']:.3f} выше лимита {cfg['max_price']:.3f}"
+            return
         real_edge = dec.p - sim["break_even"]
         if real_edge < dec.need:
             self.rt.skip[asset] = f"после симуляции исполнения edge {real_edge:+.1%} < {dec.need:.1%}"
             return
+        key = (meta["slug"], dec.token)
+        if (previous_candidate is None or previous_candidate[:2] != key or
+                not 0 < now - previous_candidate[2] <= max(15, 3 * config.POLL_SECONDS)):
+            self._entry_candidates[asset] = (*key, now)
+            self.rt.skip[asset] = "ждём повторного подтверждения входа"
+            return
+        self.rt.skip.pop(asset, None)
         tid = self.db.open_trade({
             "slug": meta["slug"], "url": meta["url"], "asset": asset, "side": dec.side, "token": dec.token,
             "entry": sim["entry"], "shares": sim["shares"], "stake": stake, "fee": sim["fee"],
