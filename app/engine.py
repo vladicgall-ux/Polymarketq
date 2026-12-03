@@ -10,6 +10,7 @@ from .execution import simulate_buy
 from .feeds import sigma_per_sec, window_open
 from .market_data import slug_for, window_epoch
 from .strategy import REGIME_RU, Snapshot, classify
+from .trade_card import render_trade_card
 
 log = logging.getLogger("engine")
 PROBE_BUCKETS = (60, 150, 210)
@@ -198,10 +199,20 @@ class Engine:
             return
         pnl, bal = res
         today = self.db.realized_since(risk.day_start_ts(now))
+        try:
+            photo = render_trade_card(t, win, pnl, bal)
+        except Exception:
+            log.exception("Не удалось сформировать карточку сделки #%s", t["id"])
+            photo = None
+        stats = self.db.stats()
         await self.notifier.notify(
-            f"{'✅' if won else '❌'} <b>Сделка #{t['id']} · {'WIN' if won else 'LOSS'}</b>\n"
-            f"{t['asset']} · {t['side']} → итог: {win}\nP/L: <b>${pnl:+.2f}</b> · Баланс: ${bal:.2f}\n"
-            f"Сегодня: ${today:+.2f}")
+            f"{'✅' if won else '❌'} <b>Сделка #{t['id']} · PAPER · {'WIN' if won else 'LOSS'}</b>\n"
+            f"{t['asset']} · {t['side']} → итог Polymarket: {win}\n"
+            f"Вход: {t['entry']:.3f} · Ставка: ${t['stake']:.2f}\n"
+            f"P/L: <b>${pnl:+.2f}</b> · Баланс: ${bal:.2f}\n"
+            f"Сегодня: ${today:+.2f} · Побед: {stats['wins']} · Поражений: {stats['losses']}",
+            t["url"], photo=photo,
+        )
         if risk.loss_streak_hit(self.db, cfg):
             self.db.pause(True)
             await self.notifier.notify(f"⏸ <b>Авто-пауза:</b> {cfg['max_loss_streak']} убытков подряд. "

@@ -44,9 +44,12 @@ class FakeFeed:
 class Notes:
     def __init__(self):
         self.msgs = []
+        self.photos = []
 
-    async def notify(self, text, url=None):
+    async def notify(self, text, url=None, *, photo=None):
         self.msgs.append(text)
+        if photo:
+            self.photos.append(photo)
 
 
 def test_full_cycle(tmp_path):
@@ -71,6 +74,7 @@ def test_full_cycle(tmp_path):
     assert s["n"] == 1 and s["wins"] == 1 and db.state()["balance"] > 1000
     assert any("Сделка #1" in m and "PAPER" in m for m in notes.msgs)
     assert any("WIN" in m for m in notes.msgs)
+    assert len(notes.photos) == 1 and notes.photos[0].startswith(b"\x89PNG\r\n\x1a\n")
     probes = db.settled_probes()
     assert probes and probes[0]["outcome_up"] == 1
 
@@ -102,6 +106,7 @@ def test_loss_streak_autopause(tmp_path):
     asyncio.run(go())
     assert db.state()["paused"] == 1
     assert any("Авто-пауза" in m for m in notes.msgs)
+    assert len(notes.photos) == 1
 
 
 def test_config_fail_closed(monkeypatch):

@@ -12,7 +12,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
-    BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup,
+    BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup,
 )
 
 from . import calibration, config
@@ -97,12 +97,19 @@ class TelegramUI:
         self._fails[uid] = [t for t in self._fails[uid] if now - t < 900]
         return len(self._fails[uid]) < 5
 
-    async def notify(self, text: str, url: str | None = None):
+    async def notify(self, text: str, url: str | None = None, *, photo: bytes | None = None):
         admin = self.admin_id()
         if not admin:
             return
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть на Polymarket", url=url)]]) \
             if url else None
+        if photo:
+            try:
+                await self.bot.send_photo(admin, BufferedInputFile(photo, filename="trade-report.png"),
+                                          caption=text, reply_markup=kb)
+                return
+            except Exception:
+                log.exception("Не удалось отправить карточку сделки")
         try:
             await self.bot.send_message(admin, text, reply_markup=kb)
         except Exception:  # noqa: BLE001
