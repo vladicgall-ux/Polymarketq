@@ -33,6 +33,11 @@ class DB:
                       "id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, asset TEXT, bucket INTEGER NOT NULL, "
                       "ts INTEGER, end_ts INTEGER, p_up REAL, up_ask REAL, down_ask REAL, outcome_up INTEGER, "
                       "UNIQUE(slug, bucket))")
+            c.execute("CREATE TABLE IF NOT EXISTS trade_reports (trade_id INTEGER PRIMARY KEY, balance REAL NOT NULL)")
+            c.execute("CREATE TABLE IF NOT EXISTS paper_comparison ("
+                      "slug TEXT NOT NULL, variant TEXT NOT NULL, asset TEXT NOT NULL, end_ts INTEGER NOT NULL, "
+                      "side TEXT NOT NULL, shares REAL NOT NULL, stake REAL NOT NULL, pnl REAL, "
+                      "PRIMARY KEY(slug, variant))")
             c.execute("INSERT OR IGNORE INTO state(id, balance) VALUES(1, ?)", (self.start_balance,))
 
     # ---------- соединения ----------
@@ -115,7 +120,7 @@ class DB:
             c.execute("UPDATE state SET balance=balance-? WHERE id=1", (t["stake"],))
             return cur.lastrowid
 
-    def close_trade(self, tid: int, outcome: str, won: bool, now: int | None = None):
+    def close_trade(self, tid: int, outcome: str, won: bool, now: int | None = None, *, queue_report: bool = False):
         with self._tx() as c:
             t = c.execute("SELECT * FROM trades WHERE id=? AND status='OPEN'", (tid,)).fetchone()
             if not t:
@@ -126,7 +131,38 @@ class DB:
                       (outcome, pnl, int(now or time.time()), tid))
             c.execute("UPDATE state SET balance=balance+? WHERE id=1", (payout,))
             bal = c.execute("SELECT balance FROM state WHERE id=1").fetchone()[0]
+            if queue_report:
+                c.execute("INSERT INTO trade_reports VALUES (?, ?)", (tid, bal))
             return pnl, bal
+
+    def pending_trade_reports(self):
+        with self._ro() as c:
+            return c.execute("SELECT t.*, r.balance AS report_balance FROM trade_reports r "
+                             "JOIN trades t ON t.id=r.trade_id ORDER BY t.id LIMIT 5").fetchall()
+
+    def mark_trade_report_sent(self, trade_id):
+        with self._tx() as c:
+            c.execute("DELETE FROM trade_reports WHERE trade_id=?", (trade_id,))
+
+    def record_comparison(self, slug, variant, asset, end_ts, side, shares, stake):
+        with self._tx() as c:
+            c.execute("INSERT OR IGNORE INTO paper_comparison VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                      (slug, variant, asset, end_ts, side, shares, stake))
+
+    def pending_comparison(self, now, max_age):
+        with self._ro() as c:
+            return c.execute("SELECT slug, end_ts FROM paper_comparison WHERE pnl IS NULL "
+                             "AND end_ts BETWEEN ? AND ? GROUP BY slug", (now - max_age, now)).fetchall()
+
+    def settle_comparison(self, slug, winner):
+        with self._tx() as c:
+            c.execute("UPDATE paper_comparison SET pnl=(CASE WHEN lower(side)=lower(?) THEN shares ELSE 0 END)-stake "
+                      "WHERE slug=? AND pnl IS NULL", (winner, slug))
+
+    def comparison_rows(self, start, end):
+        with self._ro() as c:
+            return c.execute("SELECT * FROM paper_comparison WHERE end_ts>=? AND end_ts<? ORDER BY end_ts, slug",
+                             (start, end)).fetchall()
 
     def void_trade(self, tid: int, now: int | None = None):
         """Рынок не разрешился вовремя — ставка возвращается."""
@@ -185,6 +221,7 @@ class DB:
         with self._tx() as c:
             if c.execute("SELECT 1 FROM trades WHERE status='OPEN'").fetchone():
                 return False
+            c.execute("DELETE FROM trade_reports")
             c.execute("DELETE FROM trades")
             c.execute("DELETE FROM settings WHERE key LIKE '\\_%' ESCAPE '\\'")
             c.execute("UPDATE state SET balance=?, paused=0 WHERE id=1", (self.start_balance,))

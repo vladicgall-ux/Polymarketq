@@ -16,11 +16,12 @@ class OrderBookStream:
     def __init__(self, tokens):
         self.tokens = tuple(tokens)
         self.books = {}
+        self.updated_at = {}
         self.last_used = time.monotonic()
         self.task = asyncio.create_task(self.run())
 
     def asks(self, token):
-        if token in self.books:
+        if token in self.books and time.monotonic() - self.updated_at[token] <= 12:
             return sorted((price, size) for price, size in self.books[token].items() if 0 < price < 1)
         return None
 
@@ -41,6 +42,7 @@ class OrderBookStream:
                 self.books[token] = {
                     price: size for price, size in map(self.level, event["asks"]) if size
                 }
+                self.updated_at[token] = time.monotonic()
                 if first_snapshot:
                     log.info("Polymarket WebSocket: first order book received")
             elif kind == "price_change":
@@ -49,6 +51,7 @@ class OrderBookStream:
                     if book is None or change.get("side") != "SELL":
                         continue
                     price, size = self.level(change)
+                    self.updated_at[change["asset_id"]] = time.monotonic()
                     if size:
                         book[price] = size
                     else:
@@ -85,6 +88,7 @@ class OrderBookStream:
                 log.warning("Polymarket WebSocket disconnected: %s", exc)
             finally:
                 self.books.clear()
+                self.updated_at.clear()
             if time.monotonic() - self.last_used >= 120:
                 return
             await asyncio.sleep(delay)

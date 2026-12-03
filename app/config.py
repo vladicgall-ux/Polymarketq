@@ -25,7 +25,7 @@ ADMIN_ID = _int("TELEGRAM_ADMIN_ID", 0)
 ADMIN_SETUP_CODE = os.getenv("ADMIN_SETUP_CODE", "").strip()
 MODE = os.getenv("TRADING_MODE", "paper").strip().lower()
 START_BALANCE = _float("PAPER_START_BALANCE", 622.0)
-POLL_SECONDS = max(2, _int("POLL_SECONDS", 5))
+POLL_SECONDS = max(2, _int("POLL_SECONDS", 2))
 DB_PATH = os.getenv("DB_PATH", "data/gallyam.sqlite3")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 DAY_UTC_OFFSET = _int("DAY_UTC_OFFSET_HOURS", 5)  # Челябинск = UTC+5

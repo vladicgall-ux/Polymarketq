@@ -40,3 +40,23 @@ def report(rows: list[dict], cfg: dict) -> str:
     else:
         lines.append("При текущих настройках гипотетических входов не было.")
     return "\n".join(lines)
+
+
+def comparison_report(rows):
+    lines = ["Сравнение сигналов · фиксированная ставка $10"]
+    for variant, label in (("baseline", "Базовый"), ("filtered", "С фильтрами")):
+        selected = [r for r in rows if r["variant"] == variant]
+        settled = [r for r in selected if r["pnl"] is not None]
+        total = peak = drawdown = 0.0
+        for row in settled:
+            total += row["pnl"]
+            peak = max(peak, total)
+            drawdown = max(drawdown, peak - total)
+        stake = sum(r["stake"] for r in settled)
+        roi = f" · ROI {total / stake:+.1%}" if stake else ""
+        lines.append(f"{label}: {len(settled)} расч. · P/L ${total:+.2f}{roi} · "
+                     f"просадка ${drawdown:.2f} · без итога {len(selected) - len(settled)}")
+        for asset in sorted({r["asset"] for r in settled}):
+            trades = [r for r in settled if r["asset"] == asset]
+            lines.append(f"  {asset}: {len(trades)} · ${sum(r['pnl'] for r in trades):+.2f}")
+    return "\n".join(lines)

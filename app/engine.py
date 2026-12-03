@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import html
+import sqlite3
 import logging
 import time
 
 from . import config, risk
+from .calibration import comparison_report
 from .execution import simulate_buy
 from .feeds import sigma_per_sec, window_open
 from .market_data import slug_for, window_epoch
@@ -27,6 +30,11 @@ class Engine:
         self.strategy, self.notifier, self.rt = strategy, notifier, rt
         self._next_check: dict = {}
         self._entry_candidates: dict[str, tuple[str, str, float]] = {}
+        self._comparison_candidates: dict[str, tuple[str, str, float]] = {}
+        self._comparison_epoch = None
+        self._comparison_entered = set()
+        self._reports_retry_at = 0.0
+        self._summary_retry_at = 0.0
         self._err_since = 0.0
         self._last_alert = 0.0
 
@@ -37,6 +45,13 @@ class Engine:
                 await self.step(t0)
             except asyncio.CancelledError:
                 raise
+            except sqlite3.Error as e:
+                log.exception("Ошибка хранилища")
+                self.rt.blocked = "SQLite: входы остановлены до восстановления базы"
+                self.rt.last_error, self.rt.last_error_ts = str(e), time.time()
+                if time.time() - self._last_alert > 300:
+                    self._last_alert = time.time()
+                    await self.notifier.notify("⚠️ " + self.rt.blocked)
             except Exception as e:  # noqa: BLE001
                 log.exception("Ошибка цикла")
                 self.rt.last_error, self.rt.last_error_ts = f"{type(e).__name__}: {e}", time.time()
@@ -46,14 +61,22 @@ class Engine:
         cfg = self.settings.all()
         self.rt.last_cycle = now
         await self.settle(now, cfg)
+        await self.flush_trade_reports(now)
         await self.daily_summary(now)
         assets = cfg["assets"].split(",")
         epoch, errors = window_epoch(now), []
+        if epoch != self._comparison_epoch:
+            self._comparison_epoch = epoch
+            self._comparison_entered.clear()
         self.rt.blocked = ""
         previous_candidates, self._entry_candidates = self._entry_candidates, {}
+        comparison_previous, self._comparison_candidates = self._comparison_candidates, {}
         for asset in assets:
             try:
-                await self.process_asset(asset, epoch, now, cfg, previous_candidates.get(asset))
+                await self.process_asset(asset, epoch, now, cfg, previous_candidates.get(asset),
+                                         comparison_previous.get(asset))
+            except sqlite3.Error:
+                raise
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{asset}: {type(e).__name__}: {e}")
                 self.rt.snap[asset] = "⚠️ ошибка данных"
@@ -62,15 +85,16 @@ class Engine:
             self._err_since = self._err_since or now
             if now - self._err_since > 180 and now - self._last_alert > 1800:
                 self._last_alert = now
-                await self.notifier.notify("⚠️ <b>Нет данных больше 3 минут</b>\n" + self.rt.last_error)
+                await self.notifier.notify("⚠️ <b>Нет данных больше 3 минут</b>\n" + html.escape(self.rt.last_error))
         else:
             self._err_since = 0.0
 
     # ---------- обработка рынка ----------
-    async def process_asset(self, asset, epoch, now, cfg, previous_candidate=None):
+    async def process_asset(self, asset, epoch, now, cfg, previous_candidate=None, comparison_previous=None):
+        started = time.monotonic()
         slug = slug_for(asset, epoch)
         meta = await self.md.event(slug)
-        if not meta:
+        if not meta or meta["closed"]:
             self.rt.snap[asset] = "рынок текущего окна не найден"
             return
         labels = [o.lower() for o in meta["outcomes"]]
@@ -82,14 +106,23 @@ class Engine:
         elapsed, left = now - epoch, epoch + config.WINDOW_SECONDS - now
         if left <= 1:
             return
-        kl = await self.feed.klines(asset)
+        up_tok, dn_tok = meta["tokens"][ui], meta["tokens"][di]
+        kl, up_asks, dn_asks = await asyncio.gather(
+            self.feed.klines(asset), self.md.book_asks(up_tok), self.md.book_asks(dn_tok),
+        )
+        data_age = time.monotonic() - started
+        elapsed += data_age
+        left -= data_age
+        if data_age > max(5, config.POLL_SECONDS) or left <= 0:
+            self.rt.skip[asset] = "данные пришли поздно для входа"
+            return
+        if not kl or not -5 <= now + data_age - kl[-1]["t"] <= 120:
+            self.rt.skip[asset] = "нет свежей спот-цены"
+            return
         price, op, sigma = kl[-1]["c"], window_open(kl, epoch), sigma_per_sec(kl)
-        if op is None or sigma is None:
+        if op is None or op <= 0 or price <= 0 or not sigma:
             self.rt.snap[asset] = "нет цены открытия окна / мало истории"
             return
-        up_tok, dn_tok = meta["tokens"][ui], meta["tokens"][di]
-        up_asks = await self.md.book_asks(up_tok)
-        dn_asks = await self.md.book_asks(dn_tok)
         up_ask = up_asks[0][0] if up_asks else None
         dn_ask = dn_asks[0][0] if dn_asks else None
         p_up = self.strategy.prob_up(op, price, sigma, left, cfg["model_confidence"])
@@ -105,20 +138,48 @@ class Engine:
                                       "up_ask": up_ask, "down_ask": dn_ask})
                 break
 
+        if abs(move) * 100 < cfg["spot_deadband_bps"]:
+            self.rt.skip[asset] = "спот слишком близок к открытию окна"
+            return
+        snap = Snapshot(asset, slug, p_up, elapsed, left, regime, meta["outcomes"][ui], up_tok, up_ask,
+                        meta["outcomes"][di], dn_tok, dn_ask)
+        self.compare_entry(snap, cfg, up_asks, dn_asks, epoch, now, comparison_previous)
         if self.db.state()["paused"] or self.db.has_trade(slug):
             return
         block = risk.check(self.db, cfg, now)
         if block:
             self.rt.blocked = block
             return
-        snap = Snapshot(asset, slug, p_up, elapsed, left, regime, meta["outcomes"][ui], up_tok, up_ask,
-                        meta["outcomes"][di], dn_tok, dn_ask)
         dec = self.strategy.evaluate(snap, cfg)
         if dec.action != "BUY":
             self.rt.skip[asset] = dec.reason
             return
         asks = up_asks if dec.token == up_tok else dn_asks
         await self.open_paper(meta, asset, dec, asks, op, epoch, now, cfg, previous_candidate)
+
+    def compare_entry(self, snap, cfg, up_asks, dn_asks, epoch, now, previous_candidate):
+        for variant, options in (("baseline", {**cfg, "min_model_probability": 0.0}), ("filtered", cfg)):
+            key = (snap.slug, variant)
+            if key in self._comparison_entered:
+                continue
+            decision = self.strategy.evaluate(snap, options)
+            if decision.action != "BUY":
+                continue
+            asks = up_asks if decision.token == snap.up_token else dn_asks
+            fill = simulate_buy(asks, 10.0, cfg["fee_pct"], cfg["slippage"])
+            if not fill or fill["entry"] > cfg["max_price"] or decision.p - fill["break_even"] < decision.need:
+                continue
+            if variant == "filtered" and not self.confirmed(previous_candidate, snap.slug, decision.token, now):
+                self._comparison_candidates[snap.asset] = (snap.slug, decision.token, now)
+                continue
+            self.db.record_comparison(snap.slug, variant, snap.asset, epoch + config.WINDOW_SECONDS,
+                                      decision.side, fill["shares"], 10.0)
+            self._comparison_entered.add(key)
+
+    @staticmethod
+    def confirmed(previous, slug, token, now):
+        return (previous is not None and previous[:2] == (slug, token)
+                and 0 < now - previous[2] <= max(15, 3 * config.POLL_SECONDS))
 
     async def open_paper(self, meta, asset, dec, asks, open_price, epoch, now, cfg, previous_candidate=None):
         balance = self.db.state()["balance"]
@@ -137,10 +198,8 @@ class Engine:
         if real_edge < dec.need:
             self.rt.skip[asset] = f"после симуляции исполнения edge {real_edge:+.1%} < {dec.need:.1%}"
             return
-        key = (meta["slug"], dec.token)
-        if (previous_candidate is None or previous_candidate[:2] != key or
-                not 0 < now - previous_candidate[2] <= max(15, 3 * config.POLL_SECONDS)):
-            self._entry_candidates[asset] = (*key, now)
+        if not self.confirmed(previous_candidate, meta["slug"], dec.token, now):
+            self._entry_candidates[asset] = (meta["slug"], dec.token, now)
             self.rt.skip[asset] = "ждём повторного подтверждения входа"
             return
         self.rt.skip.pop(asset, None)
@@ -165,6 +224,8 @@ class Engine:
                 pending[t["slug"]] = t["end_ts"]
         for slug, end in self.db.pending_probe_slugs(int(now) - 20, VOID_AFTER):
             pending.setdefault(slug, end)
+        for slug, end in self.db.pending_comparison(int(now) - 5, VOID_AFTER):
+            pending.setdefault(slug, end)
         self.db.expire_probes(int(now) - VOID_AFTER)
         checked = 0
         for slug, end in sorted(pending.items(), key=lambda kv: kv[1]):
@@ -180,6 +241,7 @@ class Engine:
                 log.warning("resolve %s: %s", slug, e)
                 continue
             if win:
+                self.db.settle_comparison(slug, win)
                 self.db.settle_probes(slug, 1 if win.lower() == "up" else 0)
                 for t in [t for t in self.db.open_trades() if t["slug"] == slug]:
                     await self._close(t, win, now, cfg)
@@ -194,31 +256,39 @@ class Engine:
 
     async def _close(self, t, win, now, cfg):
         won = t["side"].lower() == win.lower()
-        res = self.db.close_trade(t["id"], win, won, int(now))
-        if not res:
+        if not self.db.close_trade(t["id"], win, won, int(now), queue_report=True):
             return
-        pnl, bal = res
-        today = self.db.realized_since(risk.day_start_ts(now))
-        try:
-            photo = render_trade_card(t, win, pnl, bal)
-        except Exception:
-            log.exception("Не удалось сформировать карточку сделки #%s", t["id"])
-            photo = None
-        stats = self.db.stats()
-        await self.notifier.notify(
-            f"{'✅' if won else '❌'} <b>Сделка #{t['id']} · PAPER · {'WIN' if won else 'LOSS'}</b>\n"
-            f"{t['asset']} · {t['side']} → итог Polymarket: {win}\n"
-            f"Вход: {t['entry']:.3f} · Ставка: ${t['stake']:.2f}\n"
-            f"P/L: <b>${pnl:+.2f}</b> · Баланс: ${bal:.2f}\n"
-            f"Сегодня: ${today:+.2f} · Побед: {stats['wins']} · Поражений: {stats['losses']}",
-            t["url"], photo=photo,
-        )
         if risk.loss_streak_hit(self.db, cfg):
             self.db.pause(True)
             await self.notifier.notify(f"⏸ <b>Авто-пауза:</b> {cfg['max_loss_streak']} убытков подряд. "
                                        "Проверьте /calibration и настройки, затем /resume.")
 
+    async def flush_trade_reports(self, now):
+        if now < self._reports_retry_at:
+            return
+        for t in self.db.pending_trade_reports():
+            win, pnl, bal = t["outcome"], t["pnl"], t["report_balance"]
+            won = t["side"].casefold() == win.casefold()
+            try:
+                photo = render_trade_card(t, win, pnl, bal)
+            except Exception:
+                log.exception("Не удалось сформировать карточку сделки #%s", t["id"])
+                photo = None
+            sent = await self.notifier.notify(
+                f"{'✅' if won else '❌'} <b>Сделка #{t['id']} · PAPER · {'WIN' if won else 'LOSS'}</b>\n"
+                f"{t['asset']} · {t['side']} → итог Polymarket: {win}\n"
+                f"Вход: {t['entry']:.3f} · Ставка: ${t['stake']:.2f}\n"
+                f"P/L: <b>${pnl:+.2f}</b> · Баланс: ${bal:.2f}",
+                t["url"], photo=photo,
+            )
+            if not sent:
+                self._reports_retry_at = now + 30
+                return
+            self.db.mark_trade_report_sent(t["id"])
+
     async def daily_summary(self, now: float):
+        if now < self._summary_retry_at:
+            return
         today = (int(now) + config.DAY_UTC_OFFSET * 3600) // 86400
         stored = self.db.get_setting("_summary_day")
         if stored is None:
@@ -226,10 +296,14 @@ class Engine:
             return
         if int(stored) >= today:
             return
-        a = int(stored) * 86400 - config.DAY_UTC_OFFSET * 3600
-        b = a + 86400
+        b = today * 86400 - config.DAY_UTC_OFFSET * 3600
+        a = b - 86400
         s = self.db.range_stats(a, b)
-        self.db.put_setting("_summary_day", today)
-        if s["n"]:
-            await self.notifier.notify(f"📅 <b>Итоги дня</b>\nСделок: {s['n']} · Побед: {s['wins']} · "
-                                       f"P/L: ${s['pnl']:+.2f}\nEquity: ${self.db.equity():.2f}")
+        rows = self.db.comparison_rows(a, b)
+        lines = [f"📅 <b>Итоги дня · PAPER</b>\nСделок: {s['n']} · Побед: {s['wins']} · "
+                 f"P/L: ${s['pnl']:+.2f}\nEquity: ${self.db.equity():.2f}"]
+        lines.append(comparison_report(rows))
+        if await self.notifier.notify("\n\n".join(lines)):
+            self.db.put_setting("_summary_day", today)
+        else:
+            self._summary_retry_at = now + 60

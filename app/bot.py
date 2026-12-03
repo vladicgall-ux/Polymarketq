@@ -100,20 +100,22 @@ class TelegramUI:
     async def notify(self, text: str, url: str | None = None, *, photo: bytes | None = None):
         admin = self.admin_id()
         if not admin:
-            return
+            return False
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть на Polymarket", url=url)]]) \
             if url else None
         if photo:
             try:
                 await self.bot.send_photo(admin, BufferedInputFile(photo, filename="trade-report.png"),
                                           caption=text, reply_markup=kb)
-                return
+                return True
             except Exception:
                 log.exception("Не удалось отправить карточку сделки")
         try:
             await self.bot.send_message(admin, text, reply_markup=kb)
+            return True
         except Exception:  # noqa: BLE001
             log.exception("Не удалось отправить уведомление")
+            return False
 
     # ---------- команды ----------
     def register(self):

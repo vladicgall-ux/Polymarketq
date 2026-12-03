@@ -50,6 +50,7 @@ class Notes:
         self.msgs.append(text)
         if photo:
             self.photos.append(photo)
+        return True
 
 
 def test_full_cycle(tmp_path):
@@ -78,6 +79,37 @@ def test_full_cycle(tmp_path):
     probes = db.settled_probes()
     assert probes and probes[0]["outcome_up"] == 1
 
+
+
+def test_trade_report_survives_telegram_failure_and_restart(tmp_path):
+    class Offline(Notes):
+        async def notify(self, text, url=None, *, photo=None):
+            return False
+
+    db, md = DB(tmp_path / "report.db", 1000), FakeMD()
+    settings = Settings(db)
+    settings.set("assets", "BTC")
+    engine = Engine(db, settings, md, FakeFeed(), AdaptiveStrategy(), Offline(), Runtime())
+
+    async def go():
+        await engine.step(EPOCH + 150)
+        await engine.step(EPOCH + 155)
+        md.winner = "Up"
+        await engine.step(EPOCH + 320)
+        assert not db.open_trades()
+        assert len(db.pending_trade_reports()) == 1
+        comparison = db.comparison_rows(EPOCH, EPOCH + 400)
+        assert {row["variant"] for row in comparison if row["pnl"] > 0} == {"baseline", "filtered"}
+
+        reopened = DB(tmp_path / "report.db", 1000)
+        notes = Notes()
+        restarted = Engine(reopened, Settings(reopened), md, FakeFeed(), AdaptiveStrategy(), notes, Runtime())
+        await restarted.flush_trade_reports(EPOCH + 321)
+        await restarted.flush_trade_reports(EPOCH + 322)
+        assert len(notes.photos) == 1
+        assert not reopened.pending_trade_reports()
+
+    asyncio.run(go())
 
 def test_pause_blocks_trading_but_collects_probes(tmp_path):
     db = DB(tmp_path / "e.db", 1000)
