@@ -7,11 +7,13 @@ import logging
 import time
 from collections import defaultdict, deque
 
-from aiogram import BaseMiddleware, Bot, Dispatcher
+from aiogram import F, BaseMiddleware, Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
-from aiogram.types import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup,
+)
 
 from . import calibration, config
 from .settings import SPECS, Settings
@@ -22,6 +24,23 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("trades", "Последние сделки"), ("open", "Открытые позиции"), ("calibration", "Качество модели"),
             ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
             ("pause", "Остановить торговлю"), ("resume", "Возобновить торговлю"), ("help", "Справка")]
+
+
+MENU_LABELS = {
+    "status": "Статус", "balance": "Баланс",
+    "open": "Открытые позиции", "trades": "Сделки",
+    "stats": "Статистика", "calibration": "Калибровка",
+    "settings": "Настройки", "help": "Справка",
+}
+MAIN_MENU = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text=MENU_LABELS[left]), KeyboardButton(text=MENU_LABELS[right])]
+        for left, right in (("status", "balance"), ("open", "trades"),
+                            ("stats", "calibration"), ("settings", "help"))
+    ],
+    resize_keyboard=True,
+    is_persistent=True,
+)
 
 
 def _local(ts):
@@ -106,19 +125,21 @@ class TelegramUI:
                     except Exception:  # noqa: BLE001
                         pass
                     await m.answer("✅ Вы назначены администратором. Для надёжности закрепите ID в "
-                                   f"TELEGRAM_ADMIN_ID: <code>{uid}</code>")
+                                   f"TELEGRAM_ADMIN_ID: <code>{uid}</code>", reply_markup=MAIN_MENU)
                 else:
                     self._fails[uid].append(time.time())
                 return
-            await m.answer("🧠 <b>Gallyam AI Poly</b> · режим PAPER, реальные ордера отключены.\n/help — команды")
+            await m.answer("🧠 <b>Gallyam AI Poly</b> · режим PAPER, реальные ордера отключены.", reply_markup=MAIN_MENU)
 
         @d.message(Command("help"))
+        @d.message(F.text == MENU_LABELS["help"])
         async def help_(m: Message):
             await m.answer("\n".join(f"/{c} — {t}" for c, t in COMMANDS) +
                            "\n\n/set ключ значение — любая настройка (см. /settings)\n"
-                           "/reset CONFIRM — обнулить paper-счёт")
+                           "/reset CONFIRM — обнулить paper-счёт", reply_markup=MAIN_MENU)
 
         @d.message(Command("status"))
+        @d.message(F.text == MENU_LABELS["status"])
         async def status(m: Message):
             s, cfg = self.db.state(), self.settings.all()
             ago = time.time() - self.rt.last_cycle if self.rt.last_cycle else None
@@ -136,6 +157,7 @@ class TelegramUI:
             await m.answer("\n".join(lines))
 
         @d.message(Command("balance"))
+        @d.message(F.text == MENU_LABELS["balance"])
         async def balance(m: Message):
             s = self.db.state()
             eq = self.db.equity()
@@ -143,6 +165,7 @@ class TelegramUI:
                            f"({eq - self.db.start_balance:+.2f}$)")
 
         @d.message(Command("stats"))
+        @d.message(F.text == MENU_LABELS["stats"])
         async def stats(m: Message):
             s = self.db.stats()
             n = s["n"]
@@ -152,6 +175,7 @@ class TelegramUI:
                            f"P/L: ${s['pnl']:+.2f} · ROI на оборот: {roi:+.1f}%")
 
         @d.message(Command("trades"))
+        @d.message(F.text == MENU_LABELS["trades"])
         async def trades(m: Message):
             rows = self.db.trades(10)
             out = []
@@ -162,6 +186,7 @@ class TelegramUI:
             await m.answer("\n".join(out) or "Сделок пока нет.")
 
         @d.message(Command("open"))
+        @d.message(F.text == MENU_LABELS["open"])
         async def open_(m: Message):
             rows = self.db.open_trades()
             await m.answer("\n".join(
@@ -169,10 +194,12 @@ class TelegramUI:
                 f"осталось {max(0, x['end_ts'] - time.time()):.0f} с" for x in rows) or "Открытых позиций нет.")
 
         @d.message(Command("calibration"))
+        @d.message(F.text == MENU_LABELS["calibration"])
         async def calib(m: Message):
             await m.answer("<pre>" + html.escape(calibration.report(self.db.settled_probes(), self.settings.all())) + "</pre>")
 
         @d.message(Command("settings"))
+        @d.message(F.text == MENU_LABELS["settings"])
         async def settings(m: Message):
             cfg = self.settings.all()
             await m.answer("<b>Настройки</b> (изменить: /set ключ значение)\n" + "\n".join(
