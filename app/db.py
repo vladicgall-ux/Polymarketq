@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 
@@ -12,6 +12,12 @@ class DB:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.path = str(path)
         self.start_balance = float(start_balance)
+        # WAL needs shared-memory support from the filesystem hosting the database.
+        # Let SQLite migrate an existing WAL database before starting transactions.
+        with closing(sqlite3.connect(self.path, timeout=15, isolation_level=None)) as c:
+            mode = c.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+            if mode != "delete":
+                raise sqlite3.OperationalError(f"Could not activate SQLite rollback journal: {mode}")
         with self._tx() as c:
             c.execute("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), "
                       "balance REAL NOT NULL, paused INTEGER NOT NULL DEFAULT 0, admin_id INTEGER NOT NULL DEFAULT 0)")
@@ -35,7 +41,6 @@ class DB:
         c = sqlite3.connect(self.path, timeout=15, isolation_level=None)
         c.row_factory = sqlite3.Row
         try:
-            c.execute("PRAGMA journal_mode=WAL")
             c.execute("BEGIN IMMEDIATE")
             yield c
             c.execute("COMMIT")
