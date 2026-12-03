@@ -16,7 +16,9 @@ Telegram-бот для рынков **«Bitcoin/Ethereum Up or Down — 5 мин
 Бот запрашивает спот и стаканы обоих исходов параллельно. Интервал по умолчанию — 2 секунды
 (`POLL_SECONDS` на хостинге имеет приоритет). Стакан из WebSocket старше 12 секунд
 перепроверяется через REST. Без расчётного потока Chainlink действует настраиваемый
-фильтр `spot_deadband_bps` около цены открытия. Комиссия симуляции задаётся `fee_pct`.
+фильтр `spot_deadband_bps` около цены открытия. Для рынка с метаданными Gamma комиссия
+считается по `feeSchedule` на каждом исполненном уровне стакана. Если расписания нет,
+используется резервная настройка `fee_pct`. Источник виден в `/status`.
 
 В ежедневном отчёте сравниваются базовый сигнал и сигнал с фильтрами на одинаковой
 виртуальной ставке $10 и с учётом глубины. Это сравнение сигналов, без общих лимитов
@@ -31,10 +33,22 @@ python -m app.main
 ```
 BotHost/Docker: загрузите в GitHub, переменные из `.env.example`, постоянный диск на `/app/data`.
 
+### Chainlink для BTC и ETH
+
+В Bothost можно задать секреты `POLYBOLT_CLOB_API_KEY`, `POLYBOLT_CLOB_API_SECRET`,
+`POLYBOLT_CLOB_API_PASSPHRASE` и `POLYBOLT_CHAINLINK_API_KEY` (Username из Chainlink Data Streams).
+Для рынка, ссылающегося на Chainlink, бот использует ближайший доступный тик в первые
+2 секунды окна и текущую цену не старше 5 секунд. Если потоку не удалось дать обе цены,
+бот возвращается к Binance/Coinbase и применяет фильтр около открытия. Волатильность
+берётся из спот-свечей, официальный итог — из Polymarket.
+
+[PolyBolt](https://docs.polymarket.com/market-data/realtime-data) ·
+[Комиссии](https://docs.polymarket.com/trading/fees)
+
 ## Безопасность
 - Бот **не стартует** без `TELEGRAM_ADMIN_ID` или `ADMIN_SETUP_CODE` (≥12 символов); сравнение кода — `hmac.compare_digest`.
 - Чужим пользователям бот молчит; антиспам; только личные чаты; лимит неверных попыток кода.
-- Нет приватных ключей и API-секретов; `.env` в `.gitignore`; Docker под не-root; токен не пишется в логи.
+- Бот не хранит приватный ключ кошелька; `.env` в `.gitignore`; Docker под не-root; токен не пишется в логи.
 
 ## Команды
 `/status /balance /stats /trades /open /calibration /settings /set /setstake /pause /resume /reset CONFIRM`

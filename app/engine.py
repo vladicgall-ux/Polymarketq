@@ -25,9 +25,10 @@ def _local(ts: float) -> str:
 
 
 class Engine:
-    def __init__(self, db, settings, md, feed, strategy, notifier, rt):
+    def __init__(self, db, settings, md, feed, strategy, notifier, rt, chainlink=None):
         self.db, self.settings, self.md, self.feed = db, settings, md, feed
         self.strategy, self.notifier, self.rt = strategy, notifier, rt
+        self.chainlink = chainlink
         self._next_check: dict = {}
         self._entry_candidates: dict[str, tuple[str, str, float]] = {}
         self._comparison_candidates: dict[str, tuple[str, str, float]] = {}
@@ -119,7 +120,10 @@ class Engine:
         if not kl or not -5 <= now + data_age - kl[-1]["t"] <= 120:
             self.rt.skip[asset] = "нет свежей спот-цены"
             return
-        price, op, sigma = kl[-1]["c"], window_open(kl, epoch), sigma_per_sec(kl)
+        cfg = {**cfg, "fee_schedule": meta.get("fee_schedule")}
+        oracle = self.chainlink.prices(asset, epoch, now + data_age) if self.chainlink and meta.get("chainlink") else None
+        op, price = oracle or (window_open(kl, epoch), kl[-1]["c"])
+        sigma = sigma_per_sec(kl)
         if op is None or op <= 0 or price <= 0 or not sigma:
             self.rt.snap[asset] = "нет цены открытия окна / мало истории"
             return
@@ -129,7 +133,9 @@ class Engine:
         regime = classify([k["c"] for k in kl])
         move = (price / op - 1) * 100
         self.rt.snap[asset] = (f"Δ{move:+.3f}% · p(Up) {p_up:.0%} · Up {up_ask or '—'} / Down {dn_ask or '—'} "
-                               f"· {left:.0f}с · {REGIME_RU.get(regime, regime)}")
+                               f"· {left:.0f}с · {REGIME_RU.get(regime, regime)}"
+                               f" · {'Chainlink' if oracle else 'спот'}"
+                               f" · комиссия {'Gamma' if cfg['fee_schedule'] is not None else 'по настройке'}")
 
         for b in reversed(PROBE_BUCKETS):
             if b <= elapsed < b + 40:
@@ -138,7 +144,7 @@ class Engine:
                                       "up_ask": up_ask, "down_ask": dn_ask})
                 break
 
-        if abs(move) * 100 < cfg["spot_deadband_bps"]:
+        if not oracle and abs(move) * 100 < cfg["spot_deadband_bps"]:
             self.rt.skip[asset] = "спот слишком близок к открытию окна"
             return
         snap = Snapshot(asset, slug, p_up, elapsed, left, regime, meta["outcomes"][ui], up_tok, up_ask,
@@ -166,7 +172,7 @@ class Engine:
             if decision.action != "BUY":
                 continue
             asks = up_asks if decision.token == snap.up_token else dn_asks
-            fill = simulate_buy(asks, 10.0, cfg["fee_pct"], cfg["slippage"])
+            fill = simulate_buy(asks, 10.0, cfg["fee_pct"], cfg["slippage"], cfg.get("fee_schedule"))
             if not fill or fill["entry"] > cfg["max_price"] or decision.p - fill["break_even"] < decision.need:
                 continue
             if variant == "filtered" and not self.confirmed(previous_candidate, snap.slug, decision.token, now):
@@ -187,7 +193,7 @@ class Engine:
         if stake < cfg["min_stake_usd"] or stake > balance:
             self.rt.skip[asset] = f"ставка ${stake:.2f} ниже минимума ${cfg['min_stake_usd']:.2f}"
             return
-        sim = simulate_buy(asks, stake, cfg["fee_pct"], cfg["slippage"])
+        sim = simulate_buy(asks, stake, cfg["fee_pct"], cfg["slippage"], cfg.get("fee_schedule"))
         if not sim:
             self.rt.skip[asset] = "в стакане не хватает глубины"
             return
@@ -212,7 +218,7 @@ class Engine:
             return
         await self.notifier.notify(
             f"🟢 <b>Сделка #{tid} · PAPER</b>\n{asset} · {dec.side} (до {_local(epoch + config.WINDOW_SECONDS)})\n"
-            f"Вход: {sim['entry']:.3f} · Ставка: ${stake:.2f} ({cfg['stake_percent']:g}%)\n"
+            f"Вход: {sim['entry']:.3f} · Ставка: ${stake:.2f} ({cfg['stake_percent']:g}%) · Комиссия: ${sim['fee']:.3f}\n"
             f"Модель: {dec.p:.0%} · Edge: {real_edge:+.1%} · Режим: {REGIME_RU.get(dec.regime, dec.regime)}",
             meta["url"])
 

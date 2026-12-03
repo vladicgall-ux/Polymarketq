@@ -13,6 +13,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from .execution import fee_per_share
+
 REGIME_RU = {"volatile": "волатильный", "trending": "трендовый", "calm": "спокойный",
              "insufficient_data": "мало данных"}
 
@@ -106,7 +108,12 @@ class AdaptiveStrategy:
             priced = True
             if p < minimum_probability:
                 continue
-            e = side_edge(p, ask, fee, cfg["slippage"])
+            price = ask + cfg["slippage"]
+            if price >= 1:
+                continue
+            schedule = cfg.get("fee_schedule")
+            e = (p - price - fee_per_share(price, schedule) if schedule is not None
+                 else side_edge(p, ask, fee, cfg["slippage"]))
             if best is None or e > best.edge:
                 best = Decision("BUY", "", label, token, ask, p, e, need, s.regime)
         if best is None:

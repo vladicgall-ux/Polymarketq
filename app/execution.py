@@ -19,8 +19,30 @@ def vwap_fill(asks, usd: float):
     return cost / shares, shares
 
 
-def simulate_buy(asks, stake: float, fee_pct: float, slippage: float):
+def fee_per_share(price, schedule):
+    rate, exponent = schedule
+    return rate * (price * (1 - price)) ** exponent
+
+
+def simulate_buy(asks, stake: float, fee_pct: float, slippage: float, schedule=None):
     """Возвращает dict(entry, shares, fee, break_even) либо None."""
+    if schedule is not None:
+        remaining, shares, cost, fees = stake, 0.0, 0.0, 0.0
+        for ask, size in sorted(asks):
+            price = ask + slippage
+            if not 0 < price < 1 or size <= 0:
+                continue
+            fee = fee_per_share(price, schedule)
+            quantity = min(size, remaining / (price + fee))
+            shares += quantity
+            cost += quantity * price
+            fees += quantity * fee
+            remaining -= quantity * (price + fee)
+            if remaining <= 1e-9:
+                break
+        if shares <= 0 or remaining > 1e-6:
+            return None
+        return {"entry": cost / shares, "shares": shares, "fee": fees, "break_even": stake / shares}
     fee = stake * fee_pct / 100.0
     fill = vwap_fill(asks, stake - fee)
     if not fill:

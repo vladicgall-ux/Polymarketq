@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 
 from . import config
@@ -32,6 +33,19 @@ def _jl(v, default=None):
     return default
 
 
+def market_fee(m):
+    if m.get("feesEnabled") is False:
+        return (0.0, 1.0)
+    schedule = m.get("feeSchedule") or {}
+    try:
+        rate, exponent = float(schedule["rate"]), float(schedule["exponent"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if math.isfinite(rate) and math.isfinite(exponent) and 0 <= rate <= 1 and exponent > 0:
+        return rate, exponent
+    return None
+
+
 def parse_event(ev: dict):
     markets = (ev or {}).get("markets") or []
     if not markets:
@@ -45,6 +59,10 @@ def parse_event(ev: dict):
     return {"slug": slug, "title": ev.get("title") or m.get("question") or slug,
             "tokens": [str(t) for t in tokens[:2]], "outcomes": [str(o) for o in outcomes[:2]],
             "closed": bool(m.get("closed")), "prices": _jl(m.get("outcomePrices"), []),
+            "fee_schedule": market_fee(m),
+            "chainlink": any("chainlink" in str(source).lower() for source in
+                             (m.get("resolutionSource"), ev.get("resolutionSource"), m.get("description"),
+                              ev.get("description"))),
             "url": f"https://polymarket.com/event/{slug}"}
 
 

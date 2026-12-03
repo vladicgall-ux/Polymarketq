@@ -1,5 +1,8 @@
 import asyncio
 import logging
+import os
+
+from .chainlink_feed import ChainlinkFeed
 
 from . import config
 from .bot import TelegramUI
@@ -20,12 +23,25 @@ async def main():
     settings, rt = Settings(db), Runtime()
     md = MarketData()
     ui = TelegramUI(db, settings, rt)
-    engine = Engine(db, settings, md, PriceFeed(md.client), AdaptiveStrategy(), ui, rt)
-    task = asyncio.create_task(engine.run())
+    credentials = {
+        "apiKey": os.getenv("POLYBOLT_CLOB_API_KEY", "").strip(),
+        "secret": os.getenv("POLYBOLT_CLOB_API_SECRET", "").strip(),
+        "passphrase": os.getenv("POLYBOLT_CLOB_API_PASSPHRASE", "").strip(),
+    }
+    chainlink_key = os.getenv("POLYBOLT_CHAINLINK_API_KEY", "").strip()
+    chainlink = ChainlinkFeed(credentials, chainlink_key) if chainlink_key and all(credentials.values()) else None
+    if not chainlink and (chainlink_key or any(credentials.values())):
+        logging.warning("PolyBolt credentials incomplete; using spot feed")
+    engine = Engine(db, settings, md, PriceFeed(md.client), AdaptiveStrategy(), ui, rt, chainlink)
+    tasks = [asyncio.create_task(engine.run())]
+    if chainlink:
+        tasks.append(asyncio.create_task(chainlink.run()))
     try:
         await ui.run()
     finally:
-        task.cancel()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await md.close()
         await ui.bot.session.close()
 
