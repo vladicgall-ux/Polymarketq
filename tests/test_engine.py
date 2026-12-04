@@ -74,7 +74,7 @@ def test_full_cycle(tmp_path):
     s = db.stats()
     assert s["n"] == 1 and s["wins"] == 1 and db.state()["balance"] > 1000
     assert any("Сделка #1" in m and "PAPER" in m for m in notes.msgs)
-    assert any("WIN" in m for m in notes.msgs)
+    assert any("ПРИБЫЛЬ" in m and "итог Polymarket: вверх" in m for m in notes.msgs)
     assert len(notes.photos) == 1 and notes.photos[0].startswith(b"\x89PNG\r\n\x1a\n")
     probes = db.settled_probes()
     assert probes and probes[0]["outcome_up"] == 1

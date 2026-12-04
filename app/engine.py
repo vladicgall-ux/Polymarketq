@@ -15,7 +15,7 @@ from .market_data import slug_for, window_epoch
 from .latency import LatencyTracker
 from .research import RETENTION_SECONDS, TimingExperiment
 from .strategy import REGIME_RU, Snapshot, classify
-from .trade_card import render_trade_card
+from .trade_card import outcome_ru, render_trade_card
 
 log = logging.getLogger("engine")
 PROBE_BUCKETS = (60, 150, 210)
@@ -471,10 +471,10 @@ class Engine:
                 log.exception("Не удалось сформировать карточку сделки #%s", t["id"])
                 photo = None
             sent = await self.notifier.notify(
-                f"{'✅' if won else '❌'} <b>Сделка #{t['id']} · PAPER · {'WIN' if won else 'LOSS'}</b>\n"
-                f"{t['asset']} · {t['side']} → итог Polymarket: {win}\n"
+                f"{'✅' if won else '❌'} <b>Сделка №{t['id']} · симуляция · {'ПРИБЫЛЬ' if won else 'УБЫТОК'}</b>\n"
+                f"{t['asset']} · {html.escape(outcome_ru(t['side']))} → итог Polymarket: {html.escape(outcome_ru(win))}\n"
                 f"Вход: {t['entry']:.3f} · Ставка: ${t['stake']:.2f}\n"
-                f"P/L: <b>${pnl:+.2f}</b> · Баланс: ${bal:.2f}",
+                f"Результат: <b>${pnl:+.2f}</b> · Баланс: ${bal:.2f}",
                 t["url"], photo=photo,
             )
             if not sent:

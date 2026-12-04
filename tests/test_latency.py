@@ -50,3 +50,24 @@ def test_win_and_loss_cards_are_distinct_pngs():
         with Image.open(BytesIO(data)) as card:
             assert card.format == "PNG" and card.size == (1080, 648)
             assert len(data) < 400_000
+
+
+def test_result_card_russian_labels_and_brand():
+    from unittest.mock import patch
+    from PIL import ImageDraw
+    from app.trade_card import BRAND, font
+
+    assert BRAND == "Gallyam AI PolyMarket"
+    drawn = []
+    original = ImageDraw.ImageDraw.text
+
+    def track(draw, xy, text, *args, **kwargs):
+        drawn.append(text)
+        return original(draw, xy, text, *args, **kwargs)
+
+    trade = dict(id=42, asset="BTC", side="Up", entry=.5, stake=15)
+    with patch.object(ImageDraw.ImageDraw, "text", track):
+        render_trade_card(trade, "Down", -15, 607)
+    assert {BRAND, "BTC  /  ВВЕРХ", "ВНИЗ", "РЕЗУЛЬТАТ СДЕЛКИ", "УБЫТОК"} <= set(drawn)
+    # A missing glyph in a font maps both Cyrillic characters to the same mask.
+    assert bytes(font(22).getmask("Ж")) != bytes(font(22).getmask("Ф"))

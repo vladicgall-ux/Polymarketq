@@ -1,18 +1,28 @@
 """Branded result card; decorative artwork is not a market chart."""
 from functools import lru_cache
 from io import BytesIO
+from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
 
+BRAND = "Gallyam AI PolyMarket"
+FONT_DIR = Path("/usr/share/fonts/truetype/dejavu")
+
+
+def outcome_ru(value):
+    return {"up": "вверх", "down": "вниз"}.get(value.casefold(), value)
+
+
 @lru_cache(maxsize=32)
 def font(size, bold=False):
-    for name in (("DejaVuSans-Bold.ttf", "DejaVuSans.ttf") if bold else ("DejaVuSans.ttf",)):
+    name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+    for path in (str(FONT_DIR / name), name):
         try:
-            return ImageFont.truetype(name, size)
+            return ImageFont.truetype(path, size)
         except OSError:
             pass
-    return ImageFont.load_default(size=size)
+    raise RuntimeError("Установите fonts-dejavu-core для русских карточек")
 
 
 def render_trade_card(trade: dict, winner: str, pnl: float, balance: float) -> bytes:
@@ -38,15 +48,15 @@ def render_trade_card(trade: dict, winner: str, pnl: float, balance: float) -> b
         draw.text((x, y), value, font=font(size, bold), fill=color, anchor="lt")
 
     muted = "#a9bace"
-    label(101, 57, "POLYMARKET Q", 27, bold=True)
-    label(101, 101, "GALLYAM AI POLY", 15, muted)
+    label(101, 57, BRAND, 27, bold=True)
+    label(101, 101, "ВИРТУАЛЬНАЯ ТОРГОВЛЯ", 15, muted)
     draw.rounded_rectangle((820, 49, 1026, 90), 20, fill="#192531", outline="#455669")
-    label(844, 62, f"PAPER  /  #{trade['id']}", 17, muted, max_width=158)
-    label(62, 155, f"{asset}  /  {trade['side'].upper()}", 52, bold=True)
+    label(844, 62, f"СИМУЛЯЦИЯ  №{trade['id']}", 17, muted, max_width=158)
+    label(62, 155, f"{asset}  /  {outcome_ru(trade['side']).upper()}", 52, bold=True)
     pill = "#1c4030" if won else "#482a35"
-    draw.rounded_rectangle((62, 228, 213, 269), 20, fill=pill)
-    label(84, 240, "WIN" if won else "LOSS", 22, accent, bold=True)
-    label(62, 310, "TRADE RESULT", 20, muted)
+    draw.rounded_rectangle((62, 228, 236, 269), 20, fill=pill)
+    label(84, 240, "ПРИБЫЛЬ" if won else "УБЫТОК", 22, accent, bold=True)
+    label(62, 310, "РЕЗУЛЬТАТ СДЕЛКИ", 20, muted)
     label(56, 345, f"{'+' if pnl >= 0 else '-'}${abs(pnl):,.2f}", 102, accent, bold=True, max_width=610)
 
     cx, cy = 812, 266
@@ -71,13 +81,13 @@ def render_trade_card(trade: dict, winner: str, pnl: float, balance: float) -> b
             draw.rounded_rectangle((x, cy+37, x+7, cy+51), 2, fill="#fff1cd")
     else:
         draw.text((cx, cy), asset[:6], font=font(32, True), fill="#eef0ff", anchor="mm")
-    label(701, 445, "5 MIN  /  CRYPTO MARKETS", 17, muted, max_width=315)
+    label(701, 445, "5 МИН  /  КРИПТОРЫНКИ", 17, muted, max_width=315)
 
     metrics = [
-        ("MARKET OUTCOME", winner.upper()),
-        ("ENTRY PRICE", f"{trade['entry']:.3f}"),
-        ("PAPER STAKE", f"${trade['stake']:,.2f}"),
-        ("PAPER BALANCE", f"${balance:,.2f}"),
+        ("ИТОГ РЫНКА", outcome_ru(winner).upper()),
+        ("ЦЕНА ВХОДА", f"{trade['entry']:.3f}"),
+        ("СТАВКА", f"${trade['stake']:,.2f}"),
+        ("ВИРТУАЛЬНЫЙ БАЛАНС", f"${balance:,.2f}"),
     ]
     for i, (caption, value) in enumerate(metrics):
         x = 56 + i * 246
