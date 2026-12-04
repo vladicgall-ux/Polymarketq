@@ -152,3 +152,45 @@ def test_config_fail_closed(monkeypatch):
         config.validate()
     monkeypatch.setattr(config, "ADMIN_ID", 123)
     config.validate()
+
+
+def test_slow_btc_fetch_does_not_block_eth_entry(tmp_path):
+    class DelayedMarket(FakeMD):
+        def __init__(self):
+            super().__init__()
+            self.delay_btc = False
+            self.release_btc = asyncio.Event()
+
+        async def event(self, slug):
+            if self.delay_btc and slug.startswith("btc-"):
+                await self.release_btc.wait()
+            return await super().event(slug)
+
+    class EntryNotes(Notes):
+        def __init__(self):
+            super().__init__()
+            self.entry = asyncio.Event()
+
+        async def notify(self, text, url=None, *, photo=None):
+            if "🟢" in text:
+                self.entry.set()
+            return await super().notify(text, url, photo=photo)
+
+    async def go():
+        db = DB(tmp_path / "parallel.db", 1000)
+        settings = Settings(db)
+        settings.set("assets", "BTC,ETH")
+        md, notes = DelayedMarket(), EntryNotes()
+        engine = Engine(db, settings, md, FakeFeed(), AdaptiveStrategy(), notes, Runtime())
+        await engine.step(EPOCH + 150)
+        md.delay_btc = True
+        cycle = asyncio.create_task(engine.step(EPOCH + 155))
+        try:
+            await asyncio.wait_for(notes.entry.wait(), 1)
+            assert [row["asset"] for row in db.open_trades()] == ["ETH"]
+        finally:
+            md.release_btc.set()
+            await cycle
+        assert [row["asset"] for row in db.open_trades()] == ["ETH"]
+
+    asyncio.run(go())

@@ -17,6 +17,7 @@ from .trade_card import render_trade_card
 
 log = logging.getLogger("engine")
 PROBE_BUCKETS = (60, 150, 210)
+EVENT_INTERVAL = 0.10
 VOID_AFTER = 3600  # если рынок не разрешился за час — ставка возвращается
 
 
@@ -30,6 +31,7 @@ class Engine:
         self.strategy, self.notifier, self.rt = strategy, notifier, rt
         self.chainlink = chainlink
         self._updates = asyncio.Event()
+        self._entry_messages = asyncio.Queue()
         self._pending_updates = {}
         self._last_market_event = {}
         self._fast_mode = False
@@ -72,12 +74,20 @@ class Engine:
             except Exception as e:  # noqa: BLE001
                 log.exception("Ошибка цикла")
                 self.rt.last_error, self.rt.last_error_ts = f"{type(e).__name__}: {e}", time.time()
-            await asyncio.sleep(max(0, 0.25 - (time.monotonic() - started)))
+            await asyncio.sleep(max(0, EVENT_INTERVAL - (time.monotonic() - started)))
             try:
                 async with asyncio.timeout(max(0, next_full_cycle - time.monotonic())):
                     await self._updates.wait()
             except TimeoutError:
                 pass
+
+    async def send_entry_messages(self):
+        while True:
+            text, url = await self._entry_messages.get()
+            try:
+                await self.notifier.notify(text, url)
+            except Exception:
+                log.exception("Ошибка уведомления об открытии")
 
     async def run_reports(self):
         while True:
@@ -105,10 +115,10 @@ class Engine:
             self._comparison_epoch = epoch
             self._comparison_entered.clear()
         self.rt.blocked = ""
-        for asset in assets:
+        async def analyze(asset):
             received = (updates or {}).get(asset)
             if self._fast_mode and received is None and time.monotonic() - self._last_market_event.get(asset, -100) < 2:
-                continue
+                return
             previous = self._entry_candidates.pop(asset, None)
             comparison_previous = self._comparison_candidates.pop(asset, None)
             try:
@@ -118,6 +128,15 @@ class Engine:
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{asset}: {type(e).__name__}: {e}")
                 self.rt.snap[asset] = "⚠️ ошибка данных"
+
+        tasks = [asyncio.create_task(analyze(asset)) for asset in assets]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
         if full_cycle and errors and len(errors) == len(assets):
             self.rt.last_error, self.rt.last_error_ts = "; ".join(errors)[:300], now
             self._err_since = self._err_since or now
@@ -257,11 +276,15 @@ class Engine:
             "opened_ts": int(now), "end_ts": epoch + config.WINDOW_SECONDS})
         if not tid:
             return
-        await self.notifier.notify(
+        message = (
             f"🟢 <b>Сделка #{tid} · PAPER</b>\n{asset} · {dec.side} (до {_local(epoch + config.WINDOW_SECONDS)})\n"
             f"Вход: {sim['entry']:.3f} · Ставка: ${stake:.2f} ({cfg['stake_percent']:g}%) · Комиссия: ${sim['fee']:.3f}\n"
-            f"Модель: {dec.p:.0%} · Edge: {real_edge:+.1%} · Режим: {REGIME_RU.get(dec.regime, dec.regime)}",
-            meta["url"])
+            f"Модель: {dec.p:.0%} · Edge: {real_edge:+.1%} · Режим: {REGIME_RU.get(dec.regime, dec.regime)}"
+        )
+        if self._fast_mode:
+            self._entry_messages.put_nowait((message, meta["url"]))
+        else:
+            await self.notifier.notify(message, meta["url"])
 
     # ---------- расчёт ----------
     async def settle(self, now: float, cfg: dict):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import time
 
@@ -10,6 +11,7 @@ from . import config
 
 GAMMA = "https://gamma-api.polymarket.com"
 CLOB = "https://clob.polymarket.com"
+log = logging.getLogger(__name__)
 
 
 def window_epoch(now: float | None = None) -> int:
@@ -128,6 +130,30 @@ class MarketData:
         for k in [k for k, v in self._cache.items() if now - v[0] > 900]:
             del self._cache[k]
         return meta
+
+    async def prefetch_next(self, settings):
+        while True:
+            now = time.time()
+            boundary = window_epoch(now) + config.WINDOW_SECONDS
+            if boundary - now <= 15:
+                try:
+                    assets = settings.get("assets").split(",")
+                    await asyncio.gather(*(self._prefetch(slug_for(asset, boundary)) for asset in assets))
+                except Exception:
+                    log.exception("Gamma prefetch failed")
+            await asyncio.sleep(min(3, max(0.1, boundary - time.time())))
+
+    async def _prefetch(self, slug):
+        if slug in self._cache:
+            return
+        try:
+            async with asyncio.timeout(1.5):
+                meta = await self._event(slug)
+        except Exception as exc:
+            log.debug("Gamma prefetch %s: %s", slug, type(exc).__name__)
+            return
+        if meta and not meta["closed"]:
+            self._cache.setdefault(slug, (time.time(), meta))
 
     def _subscribe(self, slug, meta):
         from .order_book_stream import OrderBookStream
