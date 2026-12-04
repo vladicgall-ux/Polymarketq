@@ -8,7 +8,7 @@ from . import config
 from .bot import TelegramUI
 from .db import DB
 from .engine import Engine
-from .feeds import PriceFeed
+from .feeds import BinanceCandles, PriceFeed
 from .market_data import MarketData
 from .runtime import Runtime
 from .settings import Settings
@@ -32,8 +32,9 @@ async def main():
     chainlink = ChainlinkFeed(credentials, chainlink_key) if chainlink_key and all(credentials.values()) else None
     if not chainlink and (chainlink_key or any(credentials.values())):
         logging.warning("PolyBolt credentials incomplete; using spot feed")
-    engine = Engine(db, settings, md, PriceFeed(md.client), AdaptiveStrategy(), ui, rt, chainlink)
-    tasks = [asyncio.create_task(engine.run())]
+    spot_stream = BinanceCandles()
+    engine = Engine(db, settings, md, PriceFeed(md.client, stream=spot_stream), AdaptiveStrategy(), ui, rt, chainlink)
+    tasks = [asyncio.create_task(engine.run()), asyncio.create_task(spot_stream.run())]
     if chainlink:
         tasks.append(asyncio.create_task(chainlink.run()))
     try:

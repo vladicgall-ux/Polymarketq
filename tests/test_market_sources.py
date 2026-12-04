@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from app.feeds import BINANCE_HOSTS, PriceFeed
+from app.feeds import BINANCE_HOSTS, BinanceCandles, PriceFeed
 from app.market_data import MarketData
 
 
@@ -129,3 +129,21 @@ class MarketSourcesTests(unittest.IsolatedAsyncioTestCase):
                                  {"type": "market", "assets_ids": ["33", "44"]})
                 self.assertEqual(await data.book_asks("11"), [])
                 self.assertEqual(await data.book_asks("33"), [])
+
+    def test_binance_stream_uses_fresh_ordered_candles_and_rejects_gaps(self):
+        stream = BinanceCandles()
+
+        def candle(minute, timestamp, price, closed=False):
+            return {"data": {"s": "BTCUSDT", "E": timestamp * 1000, "k": {
+                "i": "1m", "t": minute * 1000, "o": "100", "c": str(price), "x": closed,
+            }}}
+
+        history = [{"t": 60, "c": 101, "o": 100}]
+        stream.ingest(candle(180, 181, 104))
+        self.assertIsNone(stream.merge("BTC", history, 182))
+        stream.ingest(candle(120, 180, 103, True))
+        stream.ingest(candle(180, 180, 102))
+        merged = stream.merge("BTC", history, 182)
+        self.assertEqual([c["c"] for c in merged], [101, 103, 104])
+        self.assertEqual(merged[-1]["source"], "Binance WS")
+        self.assertIsNone(stream.merge("BTC", history, 187))

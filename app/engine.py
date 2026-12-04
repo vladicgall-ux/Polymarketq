@@ -134,7 +134,7 @@ class Engine:
         move = (price / op - 1) * 100
         self.rt.snap[asset] = (f"Δ{move:+.3f}% · p(Up) {p_up:.0%} · Up {up_ask or '—'} / Down {dn_ask or '—'} "
                                f"· {left:.0f}с · {REGIME_RU.get(regime, regime)}"
-                               f" · {'Chainlink' if oracle else 'спот'}"
+                               f" · {'Chainlink' if oracle else kl[-1].get('source', 'спот REST')}"
                                f" · комиссия {'Gamma' if cfg['fee_schedule'] is not None else 'по настройке'}")
 
         for b in reversed(PROBE_BUCKETS):
