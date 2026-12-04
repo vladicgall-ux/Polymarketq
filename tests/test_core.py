@@ -109,7 +109,7 @@ def test_db_trade_lifecycle(tmp_path):
 
 def test_risk_limits(tmp_path):
     db = DB(tmp_path / "t.db", 1000)
-    cfg = dict(max_trades_per_day=2, max_open_trades=1, daily_loss_limit_pct=10.0, max_loss_streak=2)
+    cfg = dict(max_open_trades=1, daily_loss_limit_pct=10.0, max_loss_streak=2)
     now = 10_000_000
     base = dict(url="u", asset="BTC", side="Up", token="U", entry=0.6, shares=80.0, fee=0.5, p_model=.8, edge=.1,
                 regime="calm", open_price=1.0)
@@ -120,7 +120,7 @@ def test_risk_limits(tmp_path):
     assert risk.check(db, cfg, now) is None
     b = db.open_trade(dict(base, slug="b", stake=50.0, opened_ts=now - 300, end_ts=now - 10))
     db.close_trade(b, "Down", False, now=now - 5)            # итого -110$ → больше 10%
-    assert "стоп" in risk.check(db, cfg, now) or "лимит" in risk.check(db, cfg, now)
+    assert "дневной стоп" in risk.check(db, cfg, now)
     assert risk.loss_streak_hit(db, cfg)
     db.put_setting("_streak_reset", db.max_closed_id())
     assert not risk.loss_streak_hit(db, cfg)

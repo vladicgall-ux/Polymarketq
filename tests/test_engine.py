@@ -384,3 +384,39 @@ def test_new_paper_defaults_open_a_nine_dollar_trade(tmp_path, monkeypatch):
         assert db.state()["balance"] == 291
 
     asyncio.run(go())
+
+
+def test_paper_opens_trade_31_despite_legacy_daily_limit(tmp_path, monkeypatch):
+    from app.risk import day_start_ts
+
+    monkeypatch.setenv("MAX_TRADES_PER_DAY", "30")
+    path = tmp_path / "existing-paper.db"
+    db = DB(path, 300)
+    db.put_setting("max_trades_per_day", "30")
+    now = EPOCH + 155
+    start = day_start_ts(now)
+    for i in range(30):
+        opened = start + i
+        ident = db.open_trade(dict(slug=f"old-{i}", asset="BTC", side="Up", token="U",
+                                  entry=0.5, shares=10, stake=5, fee=0,
+                                  opened_ts=opened, end_ts=opened + 1))
+        assert ident
+        assert db.close_trade(ident, "Up", True, now=opened + 1)
+        db.mark_trade_report_sent(ident)
+
+    db = DB(path, 300)
+    cfg = Settings(db)
+    cfg.set("assets", "BTC")
+    assert "max_trades_per_day" not in cfg.all()
+    pre_entry_balance = db.state()["balance"]
+    eng = Engine(db, cfg, FakeMD(), FakeFeed(), AdaptiveStrategy(), Notes(), Runtime())
+
+    async def go():
+        await eng.step(now - 5)
+        await eng.step(now)
+
+    asyncio.run(go())
+    assert db.stats()["n"] == 30
+    trades = db.open_trades()
+    assert len(trades) == 1 and trades[0]["id"] == 31
+    assert trades[0]["stake"] == pytest.approx(pre_entry_balance * 0.03)

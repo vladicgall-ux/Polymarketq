@@ -13,8 +13,6 @@ def day_start_ts(now: float, offset_hours: int = None) -> int:
 def check(db, cfg: dict, now: float) -> str | None:
     """Возвращает причину блокировки новых входов или None."""
     start = day_start_ts(now)
-    if db.count_opened_since(start) >= cfg["max_trades_per_day"]:
-        return "достигнут дневной лимит сделок"
     if len(db.open_trades()) >= cfg["max_open_trades"]:
         return "достигнут лимит открытых сделок"
     limit = cfg["daily_loss_limit_pct"]

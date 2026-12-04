@@ -206,10 +206,6 @@ class DB:
                 "SELECT COUNT(*) n, COALESCE(SUM(pnl>0),0) wins, COALESCE(SUM(pnl<=0),0) losses, "
                 "COALESCE(SUM(pnl),0) pnl, COALESCE(SUM(stake),0) staked FROM trades WHERE status='CLOSED'").fetchone()
 
-    def count_opened_since(self, ts) -> int:
-        with self._ro() as c:
-            return c.execute("SELECT COUNT(*) FROM trades WHERE opened_ts>=?", (ts,)).fetchone()[0]
-
     def realized_since(self, ts) -> float:
         with self._ro() as c:
             return c.execute("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE status='CLOSED' AND closed_ts>=?",
