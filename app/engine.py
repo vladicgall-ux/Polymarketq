@@ -219,12 +219,14 @@ class Engine:
                         meta["outcomes"][di], dn_tok, dn_ask)
         fingerprint = (op, price, tuple(up_asks), tuple(dn_asks)) if self._fast_mode else None
         blocked = not oracle and abs(move) * 100 < cfg["spot_deadband_bps"]
+        book_seen = getattr(self.md, "book_seen_ms", lambda _token: None)
         self._timing.observe(
-            snap, cfg, {up_tok: up_asks, dn_tok: dn_asks}, epoch, now + data_age,
+            snap, cfg, {up_tok: up_asks, dn_tok: dn_asks}, epoch, now + (time.monotonic() - started),
             (op, price, tuple(up_asks), tuple(dn_asks)), blocked,
             {"open_price": op, "spot": price, "sigma": sigma,
              "source": "Chainlink" if oracle else kl[-1].get("source", "spot REST"),
              "up_asks": up_asks, "down_asks": dn_asks, "acquisition_ms": round(data_age * 1000),
+             "book_seen_ms": {"up": book_seen(up_tok), "down": book_seen(dn_tok)},
              "event_ms": None if received is None else round((time.monotonic() - received) * 1000)},
         )
         if blocked:

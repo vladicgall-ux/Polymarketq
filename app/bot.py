@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hmac
+import asyncio
 import html
 import logging
 import math
@@ -16,7 +17,7 @@ from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup,
 )
 
-from . import calibration, config
+from . import calibration, config, edge
 from .research import timing_report
 from .settings import SPECS, Settings, parse
 
@@ -24,7 +25,7 @@ log = logging.getLogger("bot")
 
 COMMANDS = [("status", "Состояние и рынки"), ("balance", "Баланс и equity"), ("stats", "Статистика"),
             ("trades", "Последние сделки"), ("open", "Открытые позиции"), ("calibration", "Качество модели"),
-            ("timing", "Ранний и обычный вход"),
+            ("timing", "Ранний и обычный вход"), ("edge", "Проверка доходности PAPER"),
             ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
             ("pause", "Остановить торговлю"), ("resume", "Возобновить торговлю"), ("help", "Справка")]
 
@@ -225,6 +226,12 @@ class TelegramUI:
             data = self.db.timing_report_data(now - 7 * 86400, now + 300)
             text = timing_report(*data, cfg["early_entry_seconds"], cfg["min_elapsed"])
             await m.answer(text)
+
+        @d.message(Command("edge"))
+        async def edge_report(m: Message):
+            assets = self.settings.get("assets").split(",")
+            output = await asyncio.to_thread(edge.report, self.db.path, int(time.time()), assets)
+            await m.answer(html.escape(output))
 
         @d.message(Command("settings"))
         @d.message(F.text == MENU_LABELS["settings"])

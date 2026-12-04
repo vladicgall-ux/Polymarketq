@@ -101,14 +101,17 @@ class MarketData:
         self.on_update = on_update
         self._cache: dict = {}
         self._streams = {}
+        self._warm_streams = {}
+        self._book_seen = {}
         self._retired_streams = set()
 
     async def close(self):
-        tasks = [stream.task for stream in self._streams.values()] + list(self._retired_streams)
+        tasks = [s.task for s in (*self._streams.values(), *self._warm_streams.values())] + list(self._retired_streams)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._streams.clear()
+        self._warm_streams.clear()
         await self.client.aclose()
 
     async def _event(self, slug: str):
@@ -144,7 +147,9 @@ class MarketData:
             await asyncio.sleep(min(3, max(0.1, boundary - time.time())))
 
     async def _prefetch(self, slug):
-        if slug in self._cache:
+        hit = self._cache.get(slug)
+        if hit and time.time() - hit[0] < 120:
+            self._warm(slug, hit[1])
             return
         try:
             async with asyncio.timeout(1.5):
@@ -153,7 +158,34 @@ class MarketData:
             log.debug("Gamma prefetch %s: %s", slug, type(exc).__name__)
             return
         if meta and not meta["closed"]:
-            self._cache.setdefault(slug, (time.time(), meta))
+            self._cache[slug] = (time.time(), meta)
+            self._warm(slug, meta)
+
+    def _retire(self, stream):
+        for token in stream.tokens:
+            self._book_seen.pop(token, None)
+        self._retired_streams.add(stream.task)
+        stream.task.add_done_callback(self._retired_streams.discard)
+        stream.task.cancel()
+        for token in stream.tokens:
+            self._book_seen.pop(token, None)
+
+    def _warm(self, slug, meta):
+        from .order_book_stream import OrderBookStream
+
+        if meta["closed"]:
+            return
+        asset = slug.partition("-")[0]
+        tokens = tuple(meta["tokens"])
+        active = self._streams.get(asset)
+        if active and active.tokens == tokens and not active.task.done():
+            return
+        warm = self._warm_streams.get(asset)
+        if warm and warm.tokens == tokens and not warm.task.done():
+            return
+        if warm:
+            self._retire(warm)
+        self._warm_streams[asset] = OrderBookStream(tokens)
 
     def _subscribe(self, slug, meta):
         from .order_book_stream import OrderBookStream
@@ -166,21 +198,41 @@ class MarketData:
             return
         if stream:
             self._streams.pop(asset)
-            self._retired_streams.add(stream.task)
-            stream.task.add_done_callback(self._retired_streams.discard)
-            stream.task.cancel()
+            self._retire(stream)
         if not meta["closed"]:
-            self._streams[asset] = OrderBookStream(tokens,
-                                                   lambda: self.on_update(asset.upper()) if self.on_update else None)
+            def notify():
+                if self.on_update:
+                    self.on_update(asset.upper())
+
+            warm = self._warm_streams.get(asset)
+            if warm and warm.tokens == tokens:
+                self._warm_streams.pop(asset)
+                if not warm.task.done():
+                    warm.last_used = time.monotonic()
+                    warm.on_update = notify
+                    self._streams[asset] = warm
+                    return
+            self._streams[asset] = OrderBookStream(tokens, notify)
 
     async def book_asks(self, token: str):
         for stream in self._streams.values():
             asks = stream.asks(token)
             if asks is not None:
+                self._book_seen[token] = int((time.time() - max(0, time.monotonic() - stream.updated_at[token])) * 1000)
                 return asks
         r = await self.client.get(f"{CLOB}/book", params={"token_id": token})
         r.raise_for_status()
-        return parse_asks(r.json())
+        data = r.json()
+        received = time.time() * 1000
+        try:
+            server_ts = float(data.get("timestamp"))
+        except (TypeError, ValueError):
+            server_ts = received
+        self._book_seen[token] = int(min(received, server_ts) if math.isfinite(server_ts) and server_ts > 0 else received)
+        return parse_asks(data)
+
+    def book_seen_ms(self, token: str):
+        return self._book_seen.get(token)
 
     async def resolve(self, slug: str):
         return winner(await self._event(slug))

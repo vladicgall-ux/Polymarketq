@@ -147,3 +147,35 @@ class MarketSourcesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c["c"] for c in merged], [101, 103, 104])
         self.assertEqual(merged[-1]["source"], "Binance WS")
         self.assertIsNone(stream.merge("BTC", history, 187))
+
+
+def test_prefetch_warms_next_book_without_retiring_current(monkeypatch):
+    from app import order_book_stream
+
+    class Stream:
+        def __init__(self, tokens, on_update=None):
+            self.tokens = tuple(tokens)
+            self.on_update = on_update
+            self.task = asyncio.create_task(asyncio.sleep(1000))
+            self.updated_at = {}
+            self.last_used = 0
+
+    async def go():
+        monkeypatch.setattr(order_book_stream, "OrderBookStream", Stream)
+        md = MarketData()
+        active = {"tokens": ["a", "b"], "closed": False}
+        upcoming = {"tokens": ["c", "d"], "closed": False}
+        try:
+            md._subscribe("btc-current", active)
+            old = md._streams["btc"]
+            md._warm("btc-next", upcoming)
+            warm = md._warm_streams["btc"]
+            assert md._streams["btc"] is old and not old.task.cancelling()
+            assert warm.on_update is None
+            md._subscribe("btc-next", upcoming)
+            assert md._streams["btc"] is warm and callable(warm.on_update)
+            assert old.task.cancelling() and not md._warm_streams
+        finally:
+            await md.close()
+
+    asyncio.run(go())

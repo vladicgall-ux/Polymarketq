@@ -1,0 +1,212 @@
+"""Chronological PAPER replay. Never sends orders or modifies the local database."""
+import json
+import math
+import sqlite3
+from collections import defaultdict
+from contextlib import closing
+from itertools import groupby
+from pathlib import Path
+
+from .config import WINDOW_SECONDS
+from .execution import simulate_buy
+
+STAKE = 10.0
+MIN_TRAIN = 30
+MIN_TEST = 30
+MAX_WINDOWS = 300
+MIN_EDGE = 0.06
+BASE_SLIP = 0.01
+# delays are minimum delays; the log observes approximately once every five seconds.
+SCENARIOS = ((0, 0), (5, 0.01), (10, 0.02))
+
+
+def percentile(items, fraction):
+    if not items:
+        return None
+    return sorted(items)[max(0, math.ceil(len(items) * fraction) - 1)]
+
+
+def levels(row, side):
+    return [(p, n) for p, n in row["features"].get(f"{side}_asks", [])
+            if math.isfinite(p) and math.isfinite(n) and 0 < p < 1 and n > 0]
+
+
+def usable(row):
+    return 60 <= row["features"]["elapsed"] <= 240 and 0 <= row["p_up"] <= 1
+
+
+def fit(rows):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[min(int(row["p_up"] * 5), 4)].append(row["winner"] == "Up")
+
+    def adjusted(prob):
+        outcomes = groups[min(int(prob * 5), 4)]
+        return (sum(outcomes) + 20 * prob) / (len(outcomes) + 20)
+
+    return adjusted
+
+
+def fee_schedule(row):
+    s = row["features"].get("fee_schedule")
+    if s and len(s) == 2 and 0 <= s[0] <= 1 and 0 < s[1] and all(map(math.isfinite, s)):
+        return s
+    return None
+
+
+def fill(row, side, slip):
+    fee = fee_schedule(row)
+    if fee is None or row["features"].get("spot_guard") is not False:
+        return None
+    return simulate_buy(levels(row, side), STAKE, 0, slip, fee)
+
+
+def quote_is_fresh(row, side, *, not_before=None):
+    seen = (row["features"].get("book_seen_ms") or {}).get(side)
+    if not isinstance(seen, (float, int)) or not 0 <= row["observed_ms"] - seen <= 2000:
+        return False
+    return not_before is None or seen >= not_before
+
+
+def select_signal(row, adjusted):
+    p = adjusted(row["p_up"])
+    best = None
+    for side, probability in (("up", p), ("down", 1 - p)):
+        if not quote_is_fresh(row, side):
+            continue
+        sim = fill(row, side, BASE_SLIP)
+        if sim and 0.10 <= sim["entry"] <= 0.90:
+            edge = probability - sim["break_even"]
+            if edge >= MIN_EDGE and (best is None or edge > best[0]):
+                best = (edge, side, probability)
+    return best
+
+
+def replay(window, signal_index, side, probability, delay, adverse):
+    signal = window[signal_index]
+    ts = signal["observed_ms"]
+    target = ts + delay * 1000
+    candidate = signal if delay == 0 else next(
+        (r for r in window[signal_index + 1:] if r["observed_ms"] >= target), None)
+    if candidate is None or candidate["observed_ms"] > target + 7000 or not usable(candidate):
+        return None
+    if not quote_is_fresh(candidate, side, not_before=target if delay else None):
+        return None
+    sim = fill(candidate, side, BASE_SLIP + adverse)
+    if not sim or sim["entry"] > 0.90 or probability - sim["break_even"] < MIN_EDGE:
+        return None
+    won = candidate["winner"].lower() == side
+    return (sim["shares"] if won else 0) - STAKE
+
+
+def evaluate(windows):
+    # Split by whole market windows, ordered in time, not by individual snapshots.
+    windows = sorted((w for w in windows if w), key=lambda w: (w[0]["end_ts"], w[0]["slug"]))
+    cut = len(windows) * 3 // 5
+    validation = windows[cut:]
+    if not validation:
+        return None
+    cutoff = validation[0][0]["end_ts"] - WINDOW_SECONDS
+    train = []
+    for window in windows[:cut]:
+        row = next((r for r in window if usable(r)), None)
+        if row and row["known_ts"] < cutoff:
+            train.append(row)
+    if len(train) < MIN_TRAIN or len(validation) < MIN_TEST:
+        return {"train": len(train), "validation": len(validation)}
+
+    adjusted = fit(train)
+    p_losses = []
+    scores = {scenario: [] for scenario in SCENARIOS}
+    events = []
+    signals = 0
+    fresh_windows = 0
+    for window in validation:
+        if any(usable(r) and fee_schedule(r) is not None
+               and (quote_is_fresh(r, "up") or quote_is_fresh(r, "down")) for r in window):
+            fresh_windows += 1
+        for row in window:
+            if usable(row):
+                event = row["features"].get("event_ms")
+                if isinstance(event, (int, float)) and math.isfinite(event) and event >= 0:
+                    events.append(event)
+
+        # Compare probability estimates at the first shared snapshot with quotes on both sides.
+        for row in window:
+            if not usable(row):
+                continue
+            up, down = levels(row, "up"), levels(row, "down")
+            if up and down:
+                p = row["p_up"]
+                market = up[0][0] / (up[0][0] + down[0][0])
+                y = row["winner"] == "Up"
+                p_losses.append(((p - y) ** 2, (adjusted(p) - y) ** 2, (market - y) ** 2))
+                break
+
+        # Use the same first qualifying signal for every scenario; don't select a later convenient quote.
+        for index, row in enumerate(window):
+            if not usable(row):
+                continue
+            signal = select_signal(row, adjusted)
+            if signal:
+                _, side, chance = signal
+                signals += 1
+                for scenario in SCENARIOS:
+                    pnl = replay(window, index, side, chance, *scenario)
+                    if pnl is not None:
+                        scores[scenario].append((row["known_ts"], row["slug"], pnl))
+                break
+
+    return {"train": len(train), "validation": len(validation), "fresh": fresh_windows,
+            "brier": [sum(column) / len(p_losses) for column in zip(*p_losses)],
+            "paired": len(p_losses), "scores": scores, "signals": signals, "events": events}
+
+
+def report(db_path, now, assets):
+    uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+    out = ["/edge · проверка PAPER за 7 дней",
+           "Обучение на ранних окнах, проверка на следующих. Ставка $10 на сигнал; без лимитов портфеля."]
+    with closing(sqlite3.connect(uri, uri=True, timeout=1.5)) as db:
+        db.row_factory = sqlite3.Row
+        for asset in assets:
+            rows = db.execute(
+                "WITH recent AS (SELECT o.* FROM market_log_outcomes o JOIN market_log f "
+                "ON f.slug=o.slug AND f.asset=? WHERE o.end_ts>=? AND o.known_ts<=? "
+                "GROUP BY o.slug ORDER BY o.end_ts DESC, o.slug LIMIT ?) "
+                "SELECT l.*, r.winner, r.known_ts FROM recent r JOIN market_log l ON l.slug=r.slug "
+                "ORDER BY l.end_ts, l.slug, l.observed_ms",
+                (asset, now - 7 * 86400, now, MAX_WINDOWS),
+            )
+            windows = []
+            for _, group in groupby(rows, key=lambda row: row["slug"]):
+                windows.append([{**dict(row), "features": json.loads(row["snapshot"])} for row in group])
+            result = evaluate(windows)
+            out.append(f"\n{asset} · закрытых рынков: {len(windows)}")
+            if not result or "scores" not in result:
+                train, validation = (result["train"], result["validation"]) if result else (0, 0)
+                out.append(f"Данных пока мало: обучение {train}/{MIN_TRAIN}, проверка {validation}/{MIN_TEST}.")
+                continue
+            out.append(f"Обучение {result['train']} · проверка {result['validation']} · "
+                       f"со свежими стаканами и известной комиссией {result['fresh']} · сигналов {result['signals']}")
+            if result["paired"]:
+                raw, learned, market = result["brier"]
+                out.append(f"Ошибка прогноза (ниже лучше, n={result['paired']}): "
+                           f"модель {raw:.3f} · калибровка {learned:.3f} · рынок {market:.3f}")
+            if result["events"]:
+                out.append(f"Событие → анализ: типично {percentile(result['events'], .50)} мс; "
+                           f"95% до {percentile(result['events'], .95)} мс")
+            for (delay, adverse), records in result["scores"].items():
+                label = f"{delay} с / +{adverse*100:.0f}¢"
+                if not records:
+                    out.append(f"{label}: 0/{result['signals']} исполнений")
+                    continue
+                total = peak = drawdown = 0.0
+                for _, _, pnl in sorted(records):
+                    total += pnl
+                    peak = max(peak, total)
+                    drawdown = max(drawdown, peak - total)
+                out.append(f"{label}: {len(records)}/{result['signals']} входов · P/L ${total:+.2f} · "
+                           f"ROI {total / (STAKE * len(records)):+.1%} · просадка ${drawdown:.2f}")
+    out.append("\nЗадержка округлена по снимкам журнала. Нет свежей котировки или комиссии → нет исполнения.")
+    out.append("Даже плюс в этой симуляции не доказывает прибыльность реальной торговли.")
+    return "\n".join(out)
