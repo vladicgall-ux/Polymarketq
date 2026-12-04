@@ -66,3 +66,31 @@ def test_edge_report_uses_read_only_journal_and_separates_assets(tmp_path):
     assert "BTC" in result and "ETH" in result
     assert "10 с / +2¢: 40/40" in result and "проверка 0/30" in result
     assert db.state()["balance"] == 622
+
+
+def test_strict_tactic_skips_weak_signal_then_takes_a_later_qualifying_one():
+    windows = [[reading(i, elapsed=100)] for i in range(60)]
+    for i in range(60, 100):
+        windows.append([reading(i, elapsed=95, p=.57, ask=.38),
+                        reading(i, elapsed=100, p=.80), reading(i, elapsed=106, p=.80)])
+    result = evaluate(windows)
+    assert result["signals"] == result["strict_signals"] == 40
+    baseline = result["scores"][(0, 0)]
+    strict = result["strict_scores"][(0, 0)]
+    assert len(baseline) == len(strict) == 40
+    assert baseline[0][-1] > strict[0][-1] > 0  # Different entry, not a claim of superiority.
+    assert len(result["strict_scores"][(5, .01)]) == 40
+
+
+def test_strict_tactic_needs_both_probabilities_and_does_not_fill_after_window():
+    from app.edge import select_signal
+
+    assert select_signal(reading(0, elapsed=100, p=.57, ask=.38), lambda _: .80, strict=True) is None
+    assert select_signal(reading(0, elapsed=100, p=.80), lambda _: .57, strict=True) is None
+    assert select_signal(reading(0, elapsed=89), lambda p: p, strict=True) is None
+    costly = reading(0, elapsed=100, p=.70, ask=.61)
+    assert select_signal(costly, lambda p: p) is not None
+    assert select_signal(costly, lambda p: p, strict=True) is None
+    window = [reading(1, elapsed=208), reading(1, elapsed=214)]
+    assert select_signal(window[0], lambda p: p, strict=True)
+    assert replay(window, 0, "up", .8, 5, .01, strict=True) is None

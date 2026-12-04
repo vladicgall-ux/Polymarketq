@@ -232,7 +232,15 @@ class TelegramUI:
         async def edge_report(m: Message):
             assets = self.settings.get("assets").split(",")
             output = await asyncio.to_thread(edge.report, self.db.path, int(time.time()), assets)
-            await m.answer(html.escape(output))
+            chunk = ""
+            for line in output.splitlines(keepends=True):
+                escaped = html.escape(line)
+                if chunk and len(chunk) + len(escaped) > 3700:
+                    await m.answer(chunk)
+                    chunk = ""
+                chunk += escaped
+            if chunk:
+                await m.answer(chunk)
 
         @d.message(Command("latency"))
         async def latency_report(m: Message):

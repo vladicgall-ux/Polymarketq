@@ -16,6 +16,9 @@ MIN_TEST = 30
 MAX_WINDOWS = 300
 MIN_EDGE = 0.06
 BASE_SLIP = 0.01
+STRICT_MIN_PROBABILITY = 0.65
+STRICT_MIN_EDGE = 0.08
+STRICT_ELAPSED = (90, 210)
 # delays are minimum delays; the log observes approximately once every five seconds.
 SCENARIOS = ((0, 0), (5, 0.01), (10, 0.02))
 
@@ -68,32 +71,43 @@ def quote_is_fresh(row, side, *, not_before=None):
     return not_before is None or seen >= not_before
 
 
-def select_signal(row, adjusted):
+def in_entry_window(row, strict):
+    if not usable(row):
+        return False
+    return not strict or STRICT_ELAPSED[0] <= row["features"]["elapsed"] <= STRICT_ELAPSED[1]
+
+
+def select_signal(row, adjusted, *, strict=False):
+    if not in_entry_window(row, strict):
+        return None
     p = adjusted(row["p_up"])
     best = None
     for side, probability in (("up", p), ("down", 1 - p)):
+        raw = row["p_up"] if side == "up" else 1 - row["p_up"]
+        if strict and min(raw, probability) < STRICT_MIN_PROBABILITY:
+            continue
         if not quote_is_fresh(row, side):
             continue
         sim = fill(row, side, BASE_SLIP)
         if sim and 0.10 <= sim["entry"] <= 0.90:
             edge = probability - sim["break_even"]
-            if edge >= MIN_EDGE and (best is None or edge > best[0]):
+            if edge >= (STRICT_MIN_EDGE if strict else MIN_EDGE) and (best is None or edge > best[0]):
                 best = (edge, side, probability)
     return best
 
 
-def replay(window, signal_index, side, probability, delay, adverse):
+def replay(window, signal_index, side, probability, delay, adverse, *, strict=False):
     signal = window[signal_index]
     ts = signal["observed_ms"]
     target = ts + delay * 1000
     candidate = signal if delay == 0 else next(
         (r for r in window[signal_index + 1:] if r["observed_ms"] >= target), None)
-    if candidate is None or candidate["observed_ms"] > target + 7000 or not usable(candidate):
+    if candidate is None or candidate["observed_ms"] > target + 7000 or not in_entry_window(candidate, strict):
         return None
     if not quote_is_fresh(candidate, side, not_before=target if delay else None):
         return None
     sim = fill(candidate, side, BASE_SLIP + adverse)
-    if not sim or sim["entry"] > 0.90 or probability - sim["break_even"] < MIN_EDGE:
+    if not sim or sim["entry"] > 0.90 or probability - sim["break_even"] < (STRICT_MIN_EDGE if strict else MIN_EDGE):
         return None
     won = candidate["winner"].lower() == side
     return (sim["shares"] if won else 0) - STAKE
@@ -118,8 +132,9 @@ def evaluate(windows):
     adjusted = fit(train)
     p_losses = []
     scores = {scenario: [] for scenario in SCENARIOS}
+    strict_scores = {scenario: [] for scenario in SCENARIOS}
     events = []
-    signals = 0
+    signals = strict_signals = 0
     fresh_windows = 0
     for window in validation:
         if any(usable(r) and fee_schedule(r) is not None
@@ -143,23 +158,27 @@ def evaluate(windows):
                 p_losses.append(((p - y) ** 2, (adjusted(p) - y) ** 2, (market - y) ** 2))
                 break
 
-        # Use the same first qualifying signal for every scenario; don't select a later convenient quote.
-        for index, row in enumerate(window):
-            if not usable(row):
-                continue
-            signal = select_signal(row, adjusted)
-            if signal:
+        # Both tactics use the same test markets and execution assumptions.
+        for strict, records in ((False, scores), (True, strict_scores)):
+            for index, row in enumerate(window):
+                signal = select_signal(row, adjusted, strict=strict)
+                if signal is None:
+                    continue
                 _, side, chance = signal
-                signals += 1
+                if strict:
+                    strict_signals += 1
+                else:
+                    signals += 1
                 for scenario in SCENARIOS:
-                    pnl = replay(window, index, side, chance, *scenario)
+                    pnl = replay(window, index, side, chance, *scenario, strict=strict)
                     if pnl is not None:
-                        scores[scenario].append((row["known_ts"], row["slug"], pnl))
+                        records[scenario].append((row["known_ts"], row["slug"], pnl))
                 break
 
     return {"train": len(train), "validation": len(validation), "fresh": fresh_windows,
             "brier": [sum(column) / len(p_losses) for column in zip(*p_losses)],
-            "paired": len(p_losses), "scores": scores, "signals": signals, "events": events}
+            "paired": len(p_losses), "scores": scores, "signals": signals, "events": events,
+            "strict_scores": strict_scores, "strict_signals": strict_signals}
 
 
 def report(db_path, now, assets):
@@ -195,18 +214,23 @@ def report(db_path, now, assets):
             if result["events"]:
                 out.append(f"Событие → анализ: типично {percentile(result['events'], .50)} мс; "
                            f"95% до {percentile(result['events'], .95)} мс")
-            for (delay, adverse), records in result["scores"].items():
-                label = f"{delay} с / +{adverse*100:.0f}¢"
-                if not records:
-                    out.append(f"{label}: 0/{result['signals']} исполнений")
-                    continue
-                total = peak = drawdown = 0.0
-                for _, _, pnl in sorted(records):
-                    total += pnl
-                    peak = max(peak, total)
-                    drawdown = max(drawdown, peak - total)
-                out.append(f"{label}: {len(records)}/{result['signals']} входов · P/L ${total:+.2f} · "
-                           f"ROI {total / (STAKE * len(records)):+.1%} · просадка ${drawdown:.2f}")
+            for strict, heading in ((False, "Базовая проверка /edge"),
+                                    (True, "Строгая: 90–210 с, две оценки ≥65%, edge ≥8 п.п.")):
+                scores = result["strict_scores" if strict else "scores"]
+                signals = result["strict_signals" if strict else "signals"]
+                out.append(heading)
+                for (delay, adverse), records in scores.items():
+                    label = f"{delay} с / +{adverse*100:.0f}¢"
+                    if not records:
+                        out.append(f"{label}: 0/{signals} исполнений")
+                        continue
+                    total = peak = drawdown = 0.0
+                    for _, _, pnl in sorted(records):
+                        total += pnl
+                        peak = max(peak, total)
+                        drawdown = max(drawdown, peak - total)
+                    out.append(f"{label}: {len(records)}/{signals} входов · P/L ${total:+.2f} · "
+                               f"ROI {total / (STAKE * len(records)):+.1%} · просадка ${drawdown:.2f}")
     out.append("\nЗадержка округлена по снимкам журнала. Нет свежей котировки или комиссии → нет исполнения.")
-    out.append("Даже плюс в этой симуляции не доказывает прибыльность реальной торговли.")
+    out.append("Сравнение не переключает бота. Даже плюс здесь не доказывает реальную доходность.")
     return "\n".join(out)
