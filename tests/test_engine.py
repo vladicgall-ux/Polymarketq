@@ -194,3 +194,123 @@ def test_slow_btc_fetch_does_not_block_eth_entry(tmp_path):
         assert [row["asset"] for row in db.open_trades()] == ["ETH"]
 
     asyncio.run(go())
+
+
+def test_repeated_analysis_writes_each_probe_once_per_market_bucket(tmp_path, monkeypatch):
+    async def go():
+        db = DB(tmp_path / "probes.db", 1000)
+        settings = Settings(db)
+        settings.set("assets", "BTC")
+        db.pause(True)
+        calls = []
+        record = db.record_probe
+
+        def track(probe):
+            calls.append((probe["slug"], probe["bucket"]))
+            return record(probe)
+
+        monkeypatch.setattr(db, "record_probe", track)
+        engine = Engine(db, settings, FakeMD(), FakeFeed(), AdaptiveStrategy(), Notes(), Runtime())
+        for offset in range(150, 160):
+            await engine.step(EPOCH + offset)
+        await engine.step(EPOCH + 210)
+        assert [bucket for _, bucket in calls] == [150, 210]
+
+    asyncio.run(go())
+
+
+def test_overdue_data_does_not_stall_paper_cycle(tmp_path, monkeypatch):
+    async def go():
+        db = DB(tmp_path / "timeout.db", 1000)
+        settings = Settings(db)
+        settings.set("assets", "BTC")
+        engine = Engine(db, settings, FakeMD(), FakeFeed(), AdaptiveStrategy(), Notes(), Runtime())
+        cancelled = asyncio.Event()
+        real_timeout = asyncio.timeout
+
+        async def stalled(*args):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        monkeypatch.setattr(engine, "process_asset", stalled)
+        monkeypatch.setattr(asyncio, "timeout", lambda _: real_timeout(0.01))
+        await asyncio.wait_for(engine.step(EPOCH + 150), timeout=1)
+        assert cancelled.is_set()
+        assert "поздно" in engine.rt.skip["BTC"]
+        assert not db.open_trades()
+
+    asyncio.run(go())
+
+
+def test_research_compares_thresholds_without_changing_paper_account(tmp_path):
+    import io
+    import json
+    from app.export_research import export
+    from app.research import timing_report
+
+    class MovingFeed(FakeFeed):
+        price = 100.4
+
+        async def klines(self, asset):
+            rows = await super().klines(asset)
+            if self.price < 101:
+                rows = [r for r in rows if r["t"] <= EPOCH]
+            rows[-1]["c"] = self.price
+            return rows
+
+    path = tmp_path / "research.db"
+    db, md, feed = DB(path, 1000), FakeMD(), MovingFeed()
+    settings = Settings(db)
+    settings.set("assets", "BTC")
+    db.pause(True)
+    eng = Engine(db, settings, md, feed, AdaptiveStrategy(), Notes(), Runtime())
+
+    async def go():
+        await eng.step(EPOCH + 16)
+        await eng.step(EPOCH + 17)  # Identical book and spot do not confirm.
+        assert not db.timing_report_data(0, EPOCH + 400)[0]
+        feed.price = 100.41
+        await eng.step(EPOCH + 18)
+        rows, _, _, samples = db.timing_report_data(0, EPOCH + 400)
+        assert [r["variant"] for r in rows] == ["early"]
+        assert rows[0]["pnl"] is None
+        assert samples == 1
+        await eng.step(EPOCH + 60)
+        feed.price = 100.42
+        await eng.step(EPOCH + 61)
+        assert not db.open_trades()
+        md.winner = "Up"
+        await eng.settle(EPOCH + 322, settings.all())
+
+    asyncio.run(go())
+    db = DB(path, 1000)
+    data = db.timing_report_data(0, EPOCH + 400)
+    rows, markets, resolved, samples = data
+    assert (markets, resolved, samples) == (1, 1, 2)
+    assert [(r["variant"], r["threshold_sec"], int(r["entry_sec"])) for r in rows] == [
+        ("early", 15, 18), ("standard", 60, 61)]
+    assert all(r["pnl"] > 0 and r["won"] for r in rows)
+    assert db.state()["balance"] == 1000
+    report = timing_report(*data, 15, 60)
+    assert "Ранний: 1" in report and "Обычный: 1" in report
+    out = io.StringIO()
+    export(path, out)
+    observations = list(map(json.loads, out.getvalue().splitlines()))
+    assert observations[0]["winner"] == "Up" and observations[0]["known_ts"] == EPOCH + 322
+    assert observations[0]["features"]["up_asks"][0] == [0.60, 1000]
+    assert len(observations) == 2
+
+
+def test_research_migration_and_retention_leave_existing_balance_untouched(tmp_path):
+    path = tmp_path / "existing.db"
+    db = DB(path, 99)
+    db.log_market("old", "BTC", 300, 1, 123, 0.6, "{}")
+    db.log_market("new", "BTC", 600, 1, 456, 0.6, "{}")
+    db.finalize_market_log("new", 600, 650, "Up")
+    db.finalize_market_log("new", 600, 651, "Down")
+    db.prune_market_log(301)
+    db = DB(path, 999)
+    assert db.state()["balance"] == 99
+    assert db.timing_report_data(0, 1000)[1:] == (1, 1, 1)

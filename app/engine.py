@@ -12,6 +12,7 @@ from .calibration import comparison_report
 from .execution import simulate_buy
 from .feeds import sigma_per_sec, window_open
 from .market_data import slug_for, window_epoch
+from .research import RETENTION_SECONDS, TimingExperiment
 from .strategy import REGIME_RU, Snapshot, classify
 from .trade_card import render_trade_card
 
@@ -39,11 +40,15 @@ class Engine:
         self._entry_candidates: dict[str, tuple] = {}
         self._comparison_candidates: dict[str, tuple] = {}
         self._comparison_epoch = None
+        self._probe_epoch = None
+        self._saved_probes = set()
         self._comparison_entered = set()
         self._reports_retry_at = 0.0
         self._summary_retry_at = 0.0
         self._err_since = 0.0
         self._last_alert = 0.0
+        self._next_log_cleanup = 0.0
+        self._timing = TimingExperiment(db, strategy, self.confirmed)
 
     def market_updated(self, asset):
         self._pending_updates[asset] = time.monotonic()
@@ -111,6 +116,9 @@ class Engine:
         if not full_cycle:
             assets = [asset for asset in assets if asset in updates]
         epoch, errors = window_epoch(now), []
+        if epoch != self._probe_epoch:
+            self._probe_epoch = epoch
+            self._saved_probes.clear()
         if epoch != self._comparison_epoch:
             self._comparison_epoch = epoch
             self._comparison_entered.clear()
@@ -122,7 +130,11 @@ class Engine:
             previous = self._entry_candidates.pop(asset, None)
             comparison_previous = self._comparison_candidates.pop(asset, None)
             try:
-                await self.process_asset(asset, epoch, now, cfg, previous, comparison_previous, received)
+                async with asyncio.timeout(max(5, config.POLL_SECONDS)):
+                    await self.process_asset(asset, epoch, now, cfg, previous, comparison_previous, received)
+            except TimeoutError:
+                errors.append(f"{asset}: превышено время ожидания данных")
+                self.rt.skip[asset] = "данные пришли поздно для входа"
             except sqlite3.Error:
                 raise
             except Exception as e:  # noqa: BLE001
@@ -195,17 +207,29 @@ class Engine:
 
         for b in reversed(PROBE_BUCKETS):
             if b <= elapsed < b + 40:
-                self.db.record_probe({"slug": slug, "asset": asset, "bucket": b, "ts": int(now),
-                                      "end_ts": epoch + config.WINDOW_SECONDS, "p_up": p_up,
-                                      "up_ask": up_ask, "down_ask": dn_ask})
+                key = (slug, b)
+                if key not in self._saved_probes:
+                    self.db.record_probe({"slug": slug, "asset": asset, "bucket": b, "ts": int(now),
+                                          "end_ts": epoch + config.WINDOW_SECONDS, "p_up": p_up,
+                                          "up_ask": up_ask, "down_ask": dn_ask})
+                    self._saved_probes.add(key)
                 break
 
-        if not oracle and abs(move) * 100 < cfg["spot_deadband_bps"]:
-            self.rt.skip[asset] = "спот слишком близок к открытию окна"
-            return
         snap = Snapshot(asset, slug, p_up, elapsed, left, regime, meta["outcomes"][ui], up_tok, up_ask,
                         meta["outcomes"][di], dn_tok, dn_ask)
         fingerprint = (op, price, tuple(up_asks), tuple(dn_asks)) if self._fast_mode else None
+        blocked = not oracle and abs(move) * 100 < cfg["spot_deadband_bps"]
+        self._timing.observe(
+            snap, cfg, {up_tok: up_asks, dn_tok: dn_asks}, epoch, now + data_age,
+            (op, price, tuple(up_asks), tuple(dn_asks)), blocked,
+            {"open_price": op, "spot": price, "sigma": sigma,
+             "source": "Chainlink" if oracle else kl[-1].get("source", "spot REST"),
+             "up_asks": up_asks, "down_asks": dn_asks, "acquisition_ms": round(data_age * 1000),
+             "event_ms": None if received is None else round((time.monotonic() - received) * 1000)},
+        )
+        if blocked:
+            self.rt.skip[asset] = "спот слишком близок к открытию окна"
+            return
         self.compare_entry(snap, cfg, up_asks, dn_asks, epoch, now, comparison_previous, fingerprint)
         if self.db.state()["paused"] or self.db.has_trade(slug):
             return
@@ -289,16 +313,23 @@ class Engine:
     # ---------- расчёт ----------
     async def settle(self, now: float, cfg: dict):
         pending = {}
+        open_pending = set()
         for t in self.db.open_trades():
             if t["end_ts"] <= now - 5:
                 pending[t["slug"]] = t["end_ts"]
+                open_pending.add(t["slug"])
         for slug, end in self.db.pending_probe_slugs(int(now) - 20, VOID_AFTER):
             pending.setdefault(slug, end)
         for slug, end in self.db.pending_comparison(int(now) - 5, VOID_AFTER):
             pending.setdefault(slug, end)
+        for slug, end in self.db.pending_market_logs(int(now) - 20, 86400):
+            pending.setdefault(slug, end)
+        if now >= self._next_log_cleanup:
+            self.db.prune_market_log(int(now) - RETENTION_SECONDS)
+            self._next_log_cleanup = now + 3600
         self.db.expire_probes(int(now) - VOID_AFTER)
         checked = 0
-        for slug, end in sorted(pending.items(), key=lambda kv: kv[1]):
+        for slug, end in sorted(pending.items(), key=lambda kv: (kv[0] not in open_pending, -kv[1])):
             if checked >= 8:
                 break
             if self._next_check.get(slug, 0) > now:
@@ -311,6 +342,7 @@ class Engine:
                 log.warning("resolve %s: %s", slug, e)
                 continue
             if win:
+                self.db.finalize_market_log(slug, end, int(now), win)
                 self.db.settle_comparison(slug, win)
                 self.db.settle_probes(slug, 1 if win.lower() == "up" else 0)
                 for t in [t for t in self.db.open_trades() if t["slug"] == slug]:

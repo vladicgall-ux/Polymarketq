@@ -38,6 +38,18 @@ class DB:
                       "slug TEXT NOT NULL, variant TEXT NOT NULL, asset TEXT NOT NULL, end_ts INTEGER NOT NULL, "
                       "side TEXT NOT NULL, shares REAL NOT NULL, stake REAL NOT NULL, pnl REAL, "
                       "PRIMARY KEY(slug, variant))")
+            c.execute("CREATE TABLE IF NOT EXISTS market_log ("
+                      "slug TEXT NOT NULL, asset TEXT NOT NULL, end_ts INTEGER NOT NULL, bucket INTEGER NOT NULL, "
+                      "observed_ms INTEGER NOT NULL, p_up REAL NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(slug,bucket))")
+            c.execute("CREATE INDEX IF NOT EXISTS ix_market_log_end ON market_log(end_ts)")
+            c.execute("CREATE TABLE IF NOT EXISTS timing_entries ("
+                      "slug TEXT NOT NULL, variant TEXT NOT NULL, asset TEXT NOT NULL, end_ts INTEGER NOT NULL, "
+                      "entry_sec REAL NOT NULL, threshold_sec INTEGER NOT NULL, side TEXT NOT NULL, entry REAL NOT NULL, "
+                      "shares REAL NOT NULL, fee REAL NOT NULL, stake REAL NOT NULL, PRIMARY KEY(slug,variant))")
+            c.execute("CREATE INDEX IF NOT EXISTS ix_timing_entries_end ON timing_entries(end_ts)")
+            c.execute("CREATE TABLE IF NOT EXISTS market_log_outcomes ("
+                      "slug TEXT PRIMARY KEY, end_ts INTEGER NOT NULL, known_ts INTEGER NOT NULL, winner TEXT NOT NULL)")
+            c.execute("CREATE INDEX IF NOT EXISTS ix_market_log_outcomes_end ON market_log_outcomes(end_ts)")
             c.execute("INSERT OR IGNORE INTO state(id, balance) VALUES(1, ?)", (self.start_balance,))
 
     # ---------- соединения ----------
@@ -264,3 +276,49 @@ class DB:
         with self._ro() as c:
             return [dict(r) for r in c.execute(
                 "SELECT * FROM probes WHERE outcome_up IN (0,1) ORDER BY id DESC LIMIT ?", (limit,))]
+
+
+    # ---------- наблюдения и сравнение времени входа ----------
+    def log_market(self, slug, asset, end_ts, bucket, observed_ms, p_up, snapshot):
+        with self._tx() as c:
+            c.execute("INSERT OR IGNORE INTO market_log VALUES (?, ?, ?, ?, ?, ?, ?)",
+                      (slug, asset, end_ts, bucket, observed_ms, p_up, snapshot))
+
+    def log_timing(self, slug, variant, asset, end_ts, elapsed, threshold, side, fill, stake):
+        with self._tx() as c:
+            c.execute("INSERT OR IGNORE INTO timing_entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                      (slug, variant, asset, end_ts, elapsed, threshold, side, fill["entry"],
+                       fill["shares"], fill["fee"], stake))
+
+    def pending_market_logs(self, now, max_age):
+        with self._ro() as c:
+            return c.execute("SELECT l.slug, l.end_ts FROM market_log l "
+                             "WHERE l.end_ts BETWEEN ? AND ? AND NOT EXISTS "
+                             "(SELECT 1 FROM market_log_outcomes o WHERE o.slug=l.slug) "
+                             "GROUP BY l.slug, l.end_ts", (now - max_age, now)).fetchall()
+
+    def finalize_market_log(self, slug, end_ts, known_ts, winner):
+        if winner.casefold() not in ("up", "down"):
+            return
+        with self._tx() as c:
+            c.execute("INSERT OR IGNORE INTO market_log_outcomes "
+                      "SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM market_log WHERE slug=?)",
+                      (slug, end_ts, known_ts, winner, slug))
+
+    def timing_report_data(self, start, end):
+        with self._ro() as c:
+            counts = c.execute(
+                "SELECT COUNT(DISTINCT l.slug), COUNT(DISTINCT o.slug), COUNT(*) "
+                "FROM market_log l LEFT JOIN market_log_outcomes o ON o.slug=l.slug "
+                "WHERE l.end_ts>=? AND l.end_ts<?", (start, end)).fetchone()
+            rows = c.execute("SELECT e.*, lower(e.side)=lower(o.winner) AS won, CASE "
+                             "WHEN o.winner IS NULL THEN NULL "
+                             "WHEN lower(e.side)=lower(o.winner) THEN e.shares-e.stake ELSE -e.stake END AS pnl "
+                             "FROM timing_entries e LEFT JOIN market_log_outcomes o ON e.slug=o.slug "
+                             "WHERE e.end_ts>=? AND e.end_ts<? ORDER BY e.end_ts, e.slug", (start, end)).fetchall()
+            return rows, *counts
+
+    def prune_market_log(self, cutoff):
+        with self._tx() as c:
+            for table in ("market_log", "timing_entries", "market_log_outcomes"):
+                c.execute(f"DELETE FROM {table} WHERE end_ts<?", (cutoff,))

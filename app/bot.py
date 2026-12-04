@@ -17,12 +17,14 @@ from aiogram.types import (
 )
 
 from . import calibration, config
+from .research import timing_report
 from .settings import SPECS, Settings, parse
 
 log = logging.getLogger("bot")
 
 COMMANDS = [("status", "Состояние и рынки"), ("balance", "Баланс и equity"), ("stats", "Статистика"),
             ("trades", "Последние сделки"), ("open", "Открытые позиции"), ("calibration", "Качество модели"),
+            ("timing", "Ранний и обычный вход"),
             ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
             ("pause", "Остановить торговлю"), ("resume", "Возобновить торговлю"), ("help", "Справка")]
 
@@ -215,6 +217,14 @@ class TelegramUI:
         @d.message(Command("ai"))
         async def ai(m: Message):
             await m.answer(calibration.learning_report(self.db.settled_probes()))
+
+        @d.message(Command("timing"))
+        async def timing(m: Message):
+            now = int(time.time())
+            cfg = self.settings.all()
+            data = self.db.timing_report_data(now - 7 * 86400, now + 300)
+            text = timing_report(*data, cfg["early_entry_seconds"], cfg["min_elapsed"])
+            await m.answer(text)
 
         @d.message(Command("settings"))
         @d.message(F.text == MENU_LABELS["settings"])

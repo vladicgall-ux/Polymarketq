@@ -9,7 +9,9 @@ def report(rows: list[dict], cfg: dict) -> str:
     if n < 20:
         return f"Пока мало данных: {n} проб с известным итогом (нужно минимум 20, лучше 300+)."
     brier = sum((r["p_up"] - r["outcome_up"]) ** 2 for r in rows) / n
-    lines = [f"Проб: {n}", f"Brier: {brier:.4f} (0.25 = «монетка», меньше — лучше)", "", "p_up → факт Up:"]
+    markets = len({r.get("slug") for r in rows if r.get("slug")})
+    market_count = f" · отдельных рынков: {markets}" if markets else ""
+    lines = [f"Проб: {n}{market_count}", f"Brier: {brier:.4f} (0.25 = «монетка», меньше — лучше)", "", "p_up → факт Up:"]
     edges = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0001]
     for lo, hi in zip(edges, edges[1:]):
         b = [r for r in rows if lo <= r["p_up"] < hi]
@@ -34,6 +36,7 @@ def report(rows: list[dict], cfg: dict) -> str:
             wins += best[2]
             roi += ((1 - fee) / (best[1] + slip) - 1) if best[2] else -1.0
     lines.append("")
+    lines.append("Прикидка по лучшей цене: без глубины, расписания комиссий рынка и лимитов портфеля.")
     if trades:
         lines.append(f"Гипотетически при текущих настройках: {trades} входов, винрейт {wins / trades:.0%}, "
                      f"ROI на ставку {roi / trades:+.1%}")

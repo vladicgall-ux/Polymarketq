@@ -28,6 +28,7 @@ SPECS: dict[str, Spec] = {
     "fee_pct": Spec("float", 1.0, 0.0, 10.0, "комиссия, % от ставки (сверьте с Polymarket)"),
     "slippage": Spec("float", 0.01, 0.0, 0.1, "запас на проскальзывание в цене (0.01 = 1¢)"),
     "spot_deadband_bps": Spec("float", 2.0, 0.0, 100.0, "пропуск около цены открытия без Chainlink, б.п."),
+    "early_entry_seconds": Spec("int", 15, 0, 280, "ранний порог для сравнения PAPER, сек"),
     "min_elapsed": Spec("int", 60, 0, 280, "не входить первые N сек окна"),
     "min_seconds_left": Spec("int", 40, 5, 290, "не входить за N сек до конца окна"),
     "min_price": Spec("float", 0.10, 0.01, 0.50, "мин. цена входа"),
