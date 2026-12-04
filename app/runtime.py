@@ -11,3 +11,4 @@ class Runtime:
     blocked: str = ""
     snap: dict = field(default_factory=dict)   # asset -> краткая строка состояния
     skip: dict = field(default_factory=dict)   # asset -> причина последнего пропуска
+    signal_ms: dict = field(default_factory=dict)  # asset -> last local event-to-decision latency

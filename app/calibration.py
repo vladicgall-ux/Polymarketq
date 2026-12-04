@@ -60,3 +60,34 @@ def comparison_report(rows):
             trades = [r for r in settled if r["asset"] == asset]
             lines.append(f"  {asset}: {len(trades)} · ${sum(r['pnl'] for r in trades):+.2f}")
     return "\n".join(lines)
+
+
+def learning_report(rows):
+    """Fit historical outcome frequencies and score future windows separately."""
+    lines = ["Проверка обучаемой модели · PAPER", "Одна проба на рынок: середина окна. Brier меньше — лучше."]
+    for asset in sorted({r["asset"] for r in rows}):
+        samples = sorted((r for r in rows if r["asset"] == asset and r["bucket"] == 150),
+                         key=lambda r: r["end_ts"])
+        if len(samples) < 100:
+            lines.append(f"{asset}: {len(samples)}/100 закрытых окон для первой проверки.")
+            continue
+        split = len(samples) * 4 // 5
+        training, validation = samples[:split], samples[split:]
+        buckets = [[0, 0] for _ in range(5)]
+        for row in training:
+            bucket = buckets[min(4, int(row["p_up"] * 5))]
+            bucket[0] += 1
+            bucket[1] += row["outcome_up"]
+        base_error = learned_error = 0.0
+        for row in validation:
+            p, outcome = row["p_up"], row["outcome_up"]
+            count, up = buckets[min(4, int(p * 5))]
+            learned = (up + 20 * p) / (count + 20)
+            base_error += (p - outcome) ** 2
+            learned_error += (learned - outcome) ** 2
+        n = len(validation)
+        lines.append(f"{asset}: обучение {split} · проверка {n} · "
+                     f"базовый {base_error / n:.4f} · обучаемый {learned_error / n:.4f}")
+    if len(lines) == 2:
+        lines.append("Пока нет закрытых окон.")
+    return "\n".join(lines)

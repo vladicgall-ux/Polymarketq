@@ -13,9 +13,10 @@ log = logging.getLogger(__name__)
 
 
 class ChainlinkFeed:
-    def __init__(self, credentials, chainlink_key):
+    def __init__(self, credentials, chainlink_key, on_update=None):
         self.auth = {"op": "auth", "rid": "a1", "auth": credentials, "chainlink_api_key": chainlink_key}
         self.latest = {}
+        self.on_update = on_update
         self.opening = {}
 
     def ingest(self, message):
@@ -25,6 +26,7 @@ class ChainlinkFeed:
         asset = SYMBOLS.get(payload.get("symbol"))
         if not asset or payload.get("source") != "chainlink":
             return
+        previous = self.latest.get(asset)
         for point in payload.get("data", [payload]):
             if point.get("is_carried_forward"):
                 continue
@@ -42,6 +44,8 @@ class ChainlinkFeed:
                 key = (asset, epoch)
                 if key not in self.opening or ts < self.opening[key][0]:
                     self.opening[key] = (ts, price)
+        if self.on_update and self.latest.get(asset) != previous:
+            self.on_update(asset)
         if self.latest:
             cutoff = max(ts for ts, _ in self.latest.values()) - 600
             self.opening = {key: value for key, value in self.opening.items() if key[1] >= cutoff}

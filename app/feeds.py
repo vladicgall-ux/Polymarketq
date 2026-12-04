@@ -20,8 +20,9 @@ log = logging.getLogger(__name__)
 
 
 class BinanceCandles:
-    def __init__(self):
+    def __init__(self, on_update=None):
         self.candles = {}
+        self.on_update = on_update
 
     def ingest(self, message):
         event = message.get("data", {})
@@ -36,7 +37,10 @@ class BinanceCandles:
             return
         rows = self.candles.setdefault(asset, {})
         if minute not in rows or ts >= rows[minute][0]:
+            previous = rows.get(minute)
             rows[minute] = (ts, {"t": minute, "o": opening, "c": close, "source": "Binance WS"}, candle.get("x") is True)
+            if self.on_update and (not previous or previous[1]["c"] != close):
+                self.on_update(asset)
         for old in [old for old in rows if old < max(rows) - 120]:
             del rows[old]
 

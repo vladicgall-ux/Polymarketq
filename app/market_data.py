@@ -93,9 +93,10 @@ def parse_asks(book: dict):
 
 
 class MarketData:
-    def __init__(self):
+    def __init__(self, on_update=None):
         import httpx  # ленивый импорт
         self.client = httpx.AsyncClient(timeout=8, headers={"User-Agent": "gallyam-ai-poly/2.0"})
+        self.on_update = on_update
         self._cache: dict = {}
         self._streams = {}
         self._retired_streams = set()
@@ -143,7 +144,8 @@ class MarketData:
             stream.task.add_done_callback(self._retired_streams.discard)
             stream.task.cancel()
         if not meta["closed"]:
-            self._streams[asset] = OrderBookStream(tokens)
+            self._streams[asset] = OrderBookStream(tokens,
+                                                   lambda: self.on_update(asset.upper()) if self.on_update else None)
 
     async def book_asks(self, token: str):
         for stream in self._streams.values():

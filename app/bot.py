@@ -23,7 +23,7 @@ log = logging.getLogger("bot")
 
 COMMANDS = [("status", "Состояние и рынки"), ("balance", "Баланс и equity"), ("stats", "Статистика"),
             ("trades", "Последние сделки"), ("open", "Открытые позиции"), ("calibration", "Качество модели"),
-            ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
+            ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
             ("pause", "Остановить торговлю"), ("resume", "Возобновить торговлю"), ("help", "Справка")]
 
 
@@ -163,6 +163,8 @@ class TelegramUI:
                 lines.append(f"⚠️ {html.escape(self.rt.last_error[:200])}")
             for a, v in self.rt.snap.items():
                 lines.append(f"<b>{a}</b>: {html.escape(v)}")
+            for a, ms in self.rt.signal_ms.items():
+                lines.append(f"{a}: событие → решение {ms} мс")
             for a, v in self.rt.skip.items():
                 lines.append(f"{a} пропуск: {html.escape(v)}")
             await m.answer("\n".join(lines))
@@ -209,6 +211,10 @@ class TelegramUI:
         @d.message(F.text == MENU_LABELS["calibration"])
         async def calib(m: Message):
             await m.answer("<pre>" + html.escape(calibration.report(self.db.settled_probes(), self.settings.all())) + "</pre>")
+
+        @d.message(Command("ai"))
+        async def ai(m: Message):
+            await m.answer(calibration.learning_report(self.db.settled_probes()))
 
         @d.message(Command("settings"))
         @d.message(F.text == MENU_LABELS["settings"])

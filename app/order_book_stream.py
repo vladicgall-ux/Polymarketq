@@ -13,8 +13,9 @@ log = logging.getLogger(__name__)
 
 
 class OrderBookStream:
-    def __init__(self, tokens):
+    def __init__(self, tokens, on_update=None):
         self.tokens = tuple(tokens)
+        self.on_update = on_update
         self.books = {}
         self.updated_at = {}
         self.last_used = time.monotonic()
@@ -34,6 +35,7 @@ class OrderBookStream:
 
     def apply(self, message):
         events = message if isinstance(message, list) else [message]
+        changed = False
         for event in events:
             kind = event.get("event_type")
             token = event.get("asset_id")
@@ -43,6 +45,7 @@ class OrderBookStream:
                     price: size for price, size in map(self.level, event["asks"]) if size
                 }
                 self.updated_at[token] = time.monotonic()
+                changed = True
                 if first_snapshot:
                     log.info("Polymarket WebSocket: first order book received")
             elif kind == "price_change":
@@ -52,10 +55,14 @@ class OrderBookStream:
                         continue
                     price, size = self.level(change)
                     self.updated_at[change["asset_id"]] = time.monotonic()
+                    changed = changed or book.get(price, 0) != size
                     if size:
                         book[price] = size
                     else:
                         book.pop(price, None)
+
+        if changed and self.on_update:
+            self.on_update()
 
     async def run(self):
         delay = 1

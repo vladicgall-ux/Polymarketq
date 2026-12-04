@@ -29,9 +29,13 @@ class Engine:
         self.db, self.settings, self.md, self.feed = db, settings, md, feed
         self.strategy, self.notifier, self.rt = strategy, notifier, rt
         self.chainlink = chainlink
+        self._updates = asyncio.Event()
+        self._pending_updates = {}
+        self._last_market_event = {}
+        self._fast_mode = False
         self._next_check: dict = {}
-        self._entry_candidates: dict[str, tuple[str, str, float]] = {}
-        self._comparison_candidates: dict[str, tuple[str, str, float]] = {}
+        self._entry_candidates: dict[str, tuple] = {}
+        self._comparison_candidates: dict[str, tuple] = {}
         self._comparison_epoch = None
         self._comparison_entered = set()
         self._reports_retry_at = 0.0
@@ -39,11 +43,23 @@ class Engine:
         self._err_since = 0.0
         self._last_alert = 0.0
 
+    def market_updated(self, asset):
+        self._pending_updates[asset] = time.monotonic()
+        self._updates.set()
+
     async def run(self):
+        self._fast_mode = True
+        next_full_cycle = 0.0
         while True:
-            t0 = time.time()
+            started = time.monotonic()
+            full_cycle = started >= next_full_cycle
+            updates, self._pending_updates = self._pending_updates, {}
+            self._updates.clear()
+            self._last_market_event.update(updates)
+            if full_cycle:
+                next_full_cycle = started + config.POLL_SECONDS
             try:
-                await self.step(t0)
+                await self.step(time.time(), updates=updates, full_cycle=full_cycle)
             except asyncio.CancelledError:
                 raise
             except sqlite3.Error as e:
@@ -56,42 +72,63 @@ class Engine:
             except Exception as e:  # noqa: BLE001
                 log.exception("Ошибка цикла")
                 self.rt.last_error, self.rt.last_error_ts = f"{type(e).__name__}: {e}", time.time()
-            await asyncio.sleep(max(0.5, config.POLL_SECONDS - (time.time() - t0)))
+            await asyncio.sleep(max(0, 0.25 - (time.monotonic() - started)))
+            try:
+                async with asyncio.timeout(max(0, next_full_cycle - time.monotonic())):
+                    await self._updates.wait()
+            except TimeoutError:
+                pass
 
-    async def step(self, now: float):
+    async def run_reports(self):
+        while True:
+            try:
+                now = time.time()
+                await self.settle(now, self.settings.all())
+                await self.flush_trade_reports(now)
+                await self.daily_summary(now)
+            except Exception:
+                log.exception("Ошибка очереди отчётов")
+            await asyncio.sleep(2)
+
+    async def step(self, now: float, *, updates=None, full_cycle=True):
         cfg = self.settings.all()
         self.rt.last_cycle = now
-        await self.settle(now, cfg)
-        await self.flush_trade_reports(now)
-        await self.daily_summary(now)
+        if full_cycle and not self._fast_mode:
+            await self.settle(now, cfg)
+            await self.flush_trade_reports(now)
+            await self.daily_summary(now)
         assets = cfg["assets"].split(",")
+        if not full_cycle:
+            assets = [asset for asset in assets if asset in updates]
         epoch, errors = window_epoch(now), []
         if epoch != self._comparison_epoch:
             self._comparison_epoch = epoch
             self._comparison_entered.clear()
         self.rt.blocked = ""
-        previous_candidates, self._entry_candidates = self._entry_candidates, {}
-        comparison_previous, self._comparison_candidates = self._comparison_candidates, {}
         for asset in assets:
+            received = (updates or {}).get(asset)
+            if self._fast_mode and received is None and time.monotonic() - self._last_market_event.get(asset, -100) < 2:
+                continue
+            previous = self._entry_candidates.pop(asset, None)
+            comparison_previous = self._comparison_candidates.pop(asset, None)
             try:
-                await self.process_asset(asset, epoch, now, cfg, previous_candidates.get(asset),
-                                         comparison_previous.get(asset))
+                await self.process_asset(asset, epoch, now, cfg, previous, comparison_previous, received)
             except sqlite3.Error:
                 raise
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{asset}: {type(e).__name__}: {e}")
                 self.rt.snap[asset] = "⚠️ ошибка данных"
-        if errors and len(errors) == len(assets):
+        if full_cycle and errors and len(errors) == len(assets):
             self.rt.last_error, self.rt.last_error_ts = "; ".join(errors)[:300], now
             self._err_since = self._err_since or now
             if now - self._err_since > 180 and now - self._last_alert > 1800:
                 self._last_alert = now
                 await self.notifier.notify("⚠️ <b>Нет данных больше 3 минут</b>\n" + html.escape(self.rt.last_error))
-        else:
+        elif full_cycle:
             self._err_since = 0.0
 
     # ---------- обработка рынка ----------
-    async def process_asset(self, asset, epoch, now, cfg, previous_candidate=None, comparison_previous=None):
+    async def process_asset(self, asset, epoch, now, cfg, previous_candidate=None, comparison_previous=None, received=None):
         started = time.monotonic()
         slug = slug_for(asset, epoch)
         meta = await self.md.event(slug)
@@ -149,7 +186,8 @@ class Engine:
             return
         snap = Snapshot(asset, slug, p_up, elapsed, left, regime, meta["outcomes"][ui], up_tok, up_ask,
                         meta["outcomes"][di], dn_tok, dn_ask)
-        self.compare_entry(snap, cfg, up_asks, dn_asks, epoch, now, comparison_previous)
+        fingerprint = (op, price, tuple(up_asks), tuple(dn_asks)) if self._fast_mode else None
+        self.compare_entry(snap, cfg, up_asks, dn_asks, epoch, now, comparison_previous, fingerprint)
         if self.db.state()["paused"] or self.db.has_trade(slug):
             return
         block = risk.check(self.db, cfg, now)
@@ -157,13 +195,15 @@ class Engine:
             self.rt.blocked = block
             return
         dec = self.strategy.evaluate(snap, cfg)
+        if received is not None:
+            self.rt.signal_ms[asset] = round((time.monotonic() - received) * 1000)
         if dec.action != "BUY":
             self.rt.skip[asset] = dec.reason
             return
         asks = up_asks if dec.token == up_tok else dn_asks
-        await self.open_paper(meta, asset, dec, asks, op, epoch, now, cfg, previous_candidate)
+        await self.open_paper(meta, asset, dec, asks, op, epoch, now, cfg, previous_candidate, fingerprint)
 
-    def compare_entry(self, snap, cfg, up_asks, dn_asks, epoch, now, previous_candidate):
+    def compare_entry(self, snap, cfg, up_asks, dn_asks, epoch, now, previous_candidate, fingerprint=None):
         for variant, options in (("baseline", {**cfg, "min_model_probability": 0.0}), ("filtered", cfg)):
             key = (snap.slug, variant)
             if key in self._comparison_entered:
@@ -175,19 +215,20 @@ class Engine:
             fill = simulate_buy(asks, 10.0, cfg["fee_pct"], cfg["slippage"], cfg.get("fee_schedule"))
             if not fill or fill["entry"] > cfg["max_price"] or decision.p - fill["break_even"] < decision.need:
                 continue
-            if variant == "filtered" and not self.confirmed(previous_candidate, snap.slug, decision.token, now):
-                self._comparison_candidates[snap.asset] = (snap.slug, decision.token, now)
+            if variant == "filtered" and not self.confirmed(previous_candidate, snap.slug, decision.token, now, fingerprint):
+                self._comparison_candidates[snap.asset] = (snap.slug, decision.token, now, fingerprint)
                 continue
             self.db.record_comparison(snap.slug, variant, snap.asset, epoch + config.WINDOW_SECONDS,
                                       decision.side, fill["shares"], 10.0)
             self._comparison_entered.add(key)
 
     @staticmethod
-    def confirmed(previous, slug, token, now):
+    def confirmed(previous, slug, token, now, fingerprint=None):
         return (previous is not None and previous[:2] == (slug, token)
-                and 0 < now - previous[2] <= max(15, 3 * config.POLL_SECONDS))
+                and 0 < now - previous[2] <= max(15, 3 * config.POLL_SECONDS)
+                and (fingerprint is None or previous[3] != fingerprint))
 
-    async def open_paper(self, meta, asset, dec, asks, open_price, epoch, now, cfg, previous_candidate=None):
+    async def open_paper(self, meta, asset, dec, asks, open_price, epoch, now, cfg, previous_candidate=None, fingerprint=None):
         balance = self.db.state()["balance"]
         stake = balance * cfg["stake_percent"] / 100.0
         if stake < cfg["min_stake_usd"] or stake > balance:
@@ -204,8 +245,8 @@ class Engine:
         if real_edge < dec.need:
             self.rt.skip[asset] = f"после симуляции исполнения edge {real_edge:+.1%} < {dec.need:.1%}"
             return
-        if not self.confirmed(previous_candidate, meta["slug"], dec.token, now):
-            self._entry_candidates[asset] = (meta["slug"], dec.token, now)
+        if not self.confirmed(previous_candidate, meta["slug"], dec.token, now, fingerprint):
+            self._entry_candidates[asset] = (meta["slug"], dec.token, now, fingerprint)
             self.rt.skip[asset] = "ждём повторного подтверждения входа"
             return
         self.rt.skip.pop(asset, None)
