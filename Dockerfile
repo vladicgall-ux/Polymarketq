@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 WORKDIR /opt/polymarketq
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/opt/polymarketq
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/opt/polymarketq DATA_DIR=/app/data
 RUN apt-get update \
     && apt-get install -y --no-install-recommends fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/* \
@@ -11,5 +11,5 @@ COPY app ./app
 RUN mkdir -p /app/data && chown app:app /app/data
 WORKDIR /app
 USER app
-VOLUME ["/app/data"]
+# Bothost mounts /app/data. For standalone Docker, mount it explicitly.
 CMD ["python", "-m", "app.main"]

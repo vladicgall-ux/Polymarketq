@@ -33,7 +33,14 @@ pip install -r requirements.txt
 cp .env.example .env     # заполните TELEGRAM_BOT_TOKEN и TELEGRAM_ADMIN_ID (или ADMIN_SETUP_CODE)
 python -m app.main
 ```
-BotHost/Docker: загрузите в GitHub, переменные из `.env.example`, постоянный диск на `/app/data`.
+Bothost: используйте постоянный каталог `/app/data` сервиса. SQLite берёт путь
+из `DATA_DIR` (на Bothost это `/app/data`). Если в панели задан свой `DB_PATH`,
+укажите абсолютный `/app/data/gallyam.sqlite3`, если файл базы называется именно так.
+При старте точный путь виден в логе `SQLite:`.
+Для самостоятельного Docker явно подключите именованный том:
+`--mount source=gallyam-data,target=/app/data`. Сам Dockerfile том не создаёт.
+Перед пересборкой сохраняйте резервную копию. Смена пути и удаление объявления
+тома не переносят файлы из старого контейнера.
 
 ### Chainlink для BTC и ETH
 

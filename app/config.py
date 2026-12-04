@@ -1,5 +1,6 @@
 """Базовая конфигурация из переменных окружения. Торговые параметры — в settings.py."""
 import os
+from pathlib import Path
 
 try:
     from dotenv import load_dotenv
@@ -26,7 +27,13 @@ ADMIN_SETUP_CODE = os.getenv("ADMIN_SETUP_CODE", "").strip()
 MODE = os.getenv("TRADING_MODE", "paper").strip().lower()
 START_BALANCE = _float("PAPER_START_BALANCE", 300.0)
 POLL_SECONDS = max(2, _int("POLL_SECONDS", 2))
-DB_PATH = os.getenv("DB_PATH", "data/gallyam.sqlite3")
+# DATA_DIR is injected by Bothost and set in our Docker image. An explicit
+# DB_PATH stays authoritative, except the old template value meant as a default.
+data_dir = os.getenv("DATA_DIR", "").strip()
+db_override = os.getenv("DB_PATH", "").strip()
+if data_dir and db_override == "data/gallyam.sqlite3":
+    db_override = ""
+DB_PATH = db_override or str(Path(data_dir or "data") / "gallyam.sqlite3")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 DAY_UTC_OFFSET = _int("DAY_UTC_OFFSET_HOURS", 5)  # Челябинск = UTC+5
 

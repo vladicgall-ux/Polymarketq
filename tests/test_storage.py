@@ -29,3 +29,33 @@ class StorageTests(unittest.TestCase):
                 self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone()[0], "delete")
             reopened.pause(True)
             self.assertTrue(reopened.state()["paused"])
+
+
+def test_data_dir_preserves_sqlite_when_workdir_changes(tmp_path):
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    dirs = [tmp_path / "old-app", tmp_path / "new-app"]
+    for folder in dirs:
+        folder.mkdir()
+    data = tmp_path / "persistent"
+    path = data / "gallyam.sqlite3"
+    env = {**os.environ, "DATA_DIR": str(data),
+           "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+    env.pop("DB_PATH", None)
+    code = "from app import config; from app.db import DB; db = DB(config.DB_PATH, 300); "
+    subprocess.run([sys.executable, "-c", code + 'db.put_setting("stake_percent", "4")'],
+                   cwd=dirs[0], env=env, check=True)
+    env["DB_PATH"] = "data/gallyam.sqlite3"  # the old sample env value
+    subprocess.run([sys.executable, "-c", code + 'assert db.get_setting("stake_percent") == "4"'],
+                   cwd=dirs[1], env=env, check=True)
+    assert path.is_file()
+    assert not any((folder / "data").exists() for folder in dirs)
+
+    custom = data / "other.sqlite3"
+    env["DB_PATH"] = str(custom)
+    subprocess.run([sys.executable, "-c", code + 'assert db.get_setting("stake_percent") is None'],
+                   cwd=dirs[1], env=env, check=True)
+    assert custom.is_file()

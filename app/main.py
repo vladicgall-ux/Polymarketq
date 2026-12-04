@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+from pathlib import Path
 
 from .chainlink_feed import ChainlinkFeed
 
@@ -19,6 +20,7 @@ async def main():
     config.validate()
     logging.basicConfig(level=config.LOG_LEVEL, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)  # не светим URL-ы в логах
+    logging.info("SQLite: %s", Path(config.DB_PATH).resolve())
     db = DB(config.DB_PATH, config.START_BALANCE)
     settings, rt = Settings(db), Runtime()
     md = MarketData()
