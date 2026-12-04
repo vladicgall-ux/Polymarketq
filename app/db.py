@@ -50,6 +50,8 @@ class DB:
             c.execute("CREATE TABLE IF NOT EXISTS market_log_outcomes ("
                       "slug TEXT PRIMARY KEY, end_ts INTEGER NOT NULL, known_ts INTEGER NOT NULL, winner TEXT NOT NULL)")
             c.execute("CREATE INDEX IF NOT EXISTS ix_market_log_outcomes_end ON market_log_outcomes(end_ts)")
+            c.execute("CREATE TABLE IF NOT EXISTS signal_frames ("
+                      "trade_id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, frames TEXT NOT NULL)")
             c.execute("INSERT OR IGNORE INTO state(id, balance) VALUES(1, ?)", (self.start_balance,))
 
     # ---------- соединения ----------
@@ -245,6 +247,7 @@ class DB:
             if c.execute("SELECT 1 FROM trades WHERE status='OPEN'").fetchone():
                 return False
             c.execute("DELETE FROM trade_reports")
+            c.execute("DELETE FROM signal_frames")
             c.execute("DELETE FROM trades")
             c.execute("DELETE FROM settings WHERE key LIKE '\\_%' ESCAPE '\\'")
             c.execute("UPDATE state SET balance=?, paused=0 WHERE id=1", (self.start_balance,))
@@ -322,3 +325,16 @@ class DB:
         with self._tx() as c:
             for table in ("market_log", "timing_entries", "market_log_outcomes"):
                 c.execute(f"DELETE FROM {table} WHERE end_ts<?", (cutoff,))
+
+
+    def log_signal_frames(self, trade_id, ts, frames):
+        with self._tx() as c:
+            c.execute("DELETE FROM signal_frames WHERE ts < ?", (ts - 7 * 86400,))
+            c.execute("INSERT OR IGNORE INTO signal_frames "
+                      "SELECT id, ?, ? FROM trades WHERE id=?", (ts, frames, trade_id))
+
+    def signal_frame_rows(self, cutoff):
+        with self._ro() as c:
+            return [dict(row) for row in c.execute(
+                "SELECT f.frames, t.asset, t.side, t.outcome, t.status FROM signal_frames f "
+                "JOIN trades t ON t.id=f.trade_id WHERE f.ts>=? ORDER BY f.ts DESC LIMIT 500", (cutoff,))]

@@ -1,40 +1,90 @@
-"""PNG summary of a settled PAPER position."""
+"""Branded result card; decorative artwork is not a market chart."""
+from functools import lru_cache
 from io import BytesIO
 
 from PIL import Image, ImageDraw, ImageFont
 
 
+@lru_cache(maxsize=32)
+def font(size, bold=False):
+    for name in (("DejaVuSans-Bold.ttf", "DejaVuSans.ttf") if bold else ("DejaVuSans.ttf",)):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            pass
+    return ImageFont.load_default(size=size)
+
+
 def render_trade_card(trade: dict, winner: str, pnl: float, balance: float) -> bytes:
+    asset = trade["asset"].upper()
     won = trade["side"].casefold() == winner.casefold()
-    image = Image.new("RGB", (960, 540), "#101a20")
+    accent = "#76f3ae" if won else "#ff9d9c"
+    glow = (20, 84, 55) if won else (88, 39, 52)
+    image = Image.new("RGB", (1080, 648), "#0e1520")
     draw = ImageDraw.Draw(image)
-    accent = "#a9eb98" if won else "#ffb0a5"
-    draw.rounded_rectangle((24, 24, 936, 516), radius=28, fill="#19282f", outline="#385058", width=2)
-    draw.rounded_rectangle((64, 82, 72, 300), radius=4, fill=accent)
+    # Right-hand ambient gradient, kept outside the figures.
+    for i in range(50, 0, -1):
+        alpha = (51 - i) / 55
+        radius = i * 6
+        color = tuple(int(a * alpha + b * (1 - alpha)) for a, b in zip(glow, (14, 21, 32)))
+        draw.ellipse((817-radius, 264-radius, 817+radius, 264+radius), fill=color)
+    draw.rounded_rectangle((24, 24, 1055, 624), 36, outline="#344251", width=2)
+    draw.rounded_rectangle((49, 49, 87, 87), 10, fill=accent)
+    draw.line([(58, 75), (67, 63), (73, 71), (80, 57)], fill="#0e1520", width=3, joint="curve")
 
-    def label(x, y, value, size, color="#f0f5f4", max_width=None):
-        font = ImageFont.load_default(size=size)
-        width = max_width if max_width is not None else 890 - x
-        while draw.textlength(value, font=font) > width:
+    def label(x, y, value, size, color="#f0f5ff", *, bold=False, max_width=460):
+        while size > 10 and draw.textlength(value, font=font(size, bold)) > max_width:
             size -= 2
-            font = ImageFont.load_default(size=size)
-        draw.text((x, y), value, font=font, fill=color, anchor="lt")
+        draw.text((x, y), value, font=font(size, bold), fill=color, anchor="lt")
 
-    muted = "#afc3c6"
-    label(96, 62, "GALLYAM AI POLY", 24, muted)
-    label(702, 62, f"PAPER #{trade['id']}", 24, muted)
-    label(96, 115, f"{trade['asset']} {trade['side'].upper()}  /  {'WIN' if won else 'LOSS'}", 46)
-    label(96, 192, "TRADE P/L", 22, muted)
-    label(92, 224, f"{'+' if pnl >= 0 else '-'}${abs(pnl):,.2f}", 102, accent)
-    draw.line((64, 351, 896, 351), fill="#385058", width=2)
-    for x, title, value in (
-        (64, "MARKET RESULT", winner.upper()),
-        (284, "ENTRY", f"{trade['entry']:.3f}"),
-        (474, "STAKE", f"${trade['stake']:,.2f}"),
-        (684, "BALANCE", f"${balance:,.2f}"),
-    ):
-        label(x, 391, title, 20, muted)
-        label(x, 435, value, 30, max_width=180)
+    muted = "#a9bace"
+    label(101, 57, "POLYMARKET Q", 27, bold=True)
+    label(101, 101, "GALLYAM AI POLY", 15, muted)
+    draw.rounded_rectangle((820, 49, 1026, 90), 20, fill="#192531", outline="#455669")
+    label(844, 62, f"PAPER  /  #{trade['id']}", 17, muted, max_width=158)
+    label(62, 155, f"{asset}  /  {trade['side'].upper()}", 52, bold=True)
+    pill = "#1c4030" if won else "#482a35"
+    draw.rounded_rectangle((62, 228, 213, 269), 20, fill=pill)
+    label(84, 240, "WIN" if won else "LOSS", 22, accent, bold=True)
+    label(62, 310, "TRADE RESULT", 20, muted)
+    label(56, 345, f"{'+' if pnl >= 0 else '-'}${abs(pnl):,.2f}", 102, accent, bold=True, max_width=610)
+
+    cx, cy = 812, 266
+    for radius in (118, 143, 166):
+        draw.ellipse((cx-radius, cy-radius, cx+radius, cy+radius), outline="#526271", width=1)
+    for dx, dy in ((-143, 0), (0, -166), (143, 0), (0, 143), (-84, 87), (94, -57)):
+        draw.ellipse((cx+dx-4, cy+dy-4, cx+dx+4, cy+dy+4), fill=accent)
+    coin, coin_edge = (("#c98016", "#ffd379") if asset == "BTC" else ("#394878", "#a9b9ff"))
+    draw.ellipse((cx-98, cy-98, cx+98, cy+98), fill="#102332", outline=coin_edge, width=3)
+    draw.ellipse((cx-88, cy-88, cx+88, cy+88), fill=coin, outline=coin_edge, width=3)
+    draw.ellipse((cx-76, cy-76, cx+76, cy+76), outline=coin_edge, width=1)
+    if asset == "ETH":
+        draw.polygon([(cx, cy-61), (cx-43, cy+9), (cx, cy+28)], fill="#eef0ff")
+        draw.polygon([(cx, cy-61), (cx+43, cy+9), (cx, cy+28)], fill="#aebdfc")
+        draw.polygon([(cx-43, cy+17), (cx, cy+65), (cx, cy+35)], fill="#d7ddff")
+        draw.polygon([(cx+43, cy+17), (cx, cy+65), (cx, cy+35)], fill="#889de7")
+    elif asset == "BTC":
+        # Vector shape instead of relying on the Bitcoin symbol in container fonts.
+        draw.text((cx, cy+5), "B", font=font(100, True), fill="#fff1cd", anchor="mm")
+        for x in (cx-15, cx+3):
+            draw.rounded_rectangle((x, cy-48, x+7, cy-30), 2, fill="#fff1cd")
+            draw.rounded_rectangle((x, cy+37, x+7, cy+51), 2, fill="#fff1cd")
+    else:
+        draw.text((cx, cy), asset[:6], font=font(32, True), fill="#eef0ff", anchor="mm")
+    label(701, 445, "5 MIN  /  CRYPTO MARKETS", 17, muted, max_width=315)
+
+    metrics = [
+        ("MARKET OUTCOME", winner.upper()),
+        ("ENTRY PRICE", f"{trade['entry']:.3f}"),
+        ("PAPER STAKE", f"${trade['stake']:,.2f}"),
+        ("PAPER BALANCE", f"${balance:,.2f}"),
+    ]
+    for i, (caption, value) in enumerate(metrics):
+        x = 56 + i * 246
+        draw.rounded_rectangle((x, 487, x+230, 583), 16, fill="#192531", outline="#3d5164")
+        label(x+17, 506, caption, 17, muted, max_width=199)
+        label(x+17, 534, value, 31, bold=True, max_width=198)
+
     output = BytesIO()
-    image.save(output, format="PNG")
+    image.save(output, format="PNG", compress_level=3)
     return output.getvalue()

@@ -34,9 +34,12 @@ async def main():
         logging.warning("PolyBolt credentials incomplete; using spot feed")
     spot_stream = BinanceCandles()
     engine = Engine(db, settings, md, PriceFeed(md.client, stream=spot_stream), AdaptiveStrategy(), ui, rt, chainlink)
-    md.on_update = spot_stream.on_update = engine.market_updated
+    md.on_update = engine.book_updated
+    spot_stream.on_update = engine.market_updated
+    ui.latency = engine.latency
     tasks = [asyncio.create_task(engine.run()), asyncio.create_task(engine.run_reports()),
              asyncio.create_task(engine.send_entry_messages()), asyncio.create_task(spot_stream.run()),
+             asyncio.create_task(engine.run_fast_settlement()), asyncio.create_task(engine.run_trade_outbox()),
              asyncio.create_task(md.prefetch_next(settings))]
     if chainlink:
         chainlink.on_update = engine.market_updated
@@ -47,6 +50,7 @@ async def main():
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await engine.latency.stop()
         await md.close()
         await ui.bot.session.close()
 

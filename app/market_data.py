@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from heapq import nsmallest
 import json
 import logging
 import math
@@ -230,6 +231,16 @@ class MarketData:
             server_ts = received
         self._book_seen[token] = int(min(received, server_ts) if math.isfinite(server_ts) and server_ts > 0 else received)
         return parse_asks(data)
+
+    def cached_book_frame(self, asset):
+        stream = self._streams.get(asset.lower())
+        if stream is None:
+            return {}
+        now = time.monotonic()
+        # Do not reuse stale cached books as a fresh update for the other outcome.
+        return {token: (stream.updated_at[token],
+                        nsmallest(12, ((p, size) for p, size in levels.items() if 0 < p < 1 and size > 0)))
+                for token, levels in stream.books.items() if now - stream.updated_at[token] <= .15}
 
     def book_seen_ms(self, token: str):
         return self._book_seen.get(token)

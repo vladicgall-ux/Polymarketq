@@ -12,6 +12,7 @@ from .calibration import comparison_report
 from .execution import simulate_buy
 from .feeds import sigma_per_sec, window_open
 from .market_data import slug_for, window_epoch
+from .latency import LatencyTracker
 from .research import RETENTION_SECONDS, TimingExperiment
 from .strategy import REGIME_RU, Snapshot, classify
 from .trade_card import render_trade_card
@@ -33,6 +34,11 @@ class Engine:
         self.chainlink = chainlink
         self._updates = asyncio.Event()
         self._entry_messages = asyncio.Queue()
+        self._report_ready = asyncio.Event()
+        self._report_confirmed_at = {}
+        self.latency = LatencyTracker(db)
+        self._fast_next_check = {}
+        self._report_retry_delay = 2
         self._pending_updates = {}
         self._last_market_event = {}
         self._fast_mode = False
@@ -53,6 +59,14 @@ class Engine:
     def market_updated(self, asset):
         self._pending_updates[asset] = time.monotonic()
         self._updates.set()
+
+    def book_updated(self, asset):
+        self.market_updated(asset)
+        stamp = time.monotonic()
+        if self.latency.needs_frame(asset, stamp):
+            mapping = self.md.cached_book_frame(asset)
+            if mapping:
+                self.latency.add_frame(asset, stamp, mapping)
 
     async def run(self):
         self._fast_mode = True
@@ -98,12 +112,66 @@ class Engine:
         while True:
             try:
                 now = time.time()
-                await self.settle(now, self.settings.all())
-                await self.flush_trade_reports(now)
+                await self.settle(now, self.settings.all(), background=True)
                 await self.daily_summary(now)
             except Exception:
                 log.exception("Ошибка очереди отчётов")
             await asyncio.sleep(2)
+
+    async def run_fast_settlement(self):
+        """Check user-visible open PAPER trades independently from historical work."""
+        while True:
+            try:
+                await self.check_open_trades(time.time())
+            except Exception:
+                log.exception("Ошибка приоритетного расчёта сделок")
+            await asyncio.sleep(0.5)
+
+    async def check_open_trades(self, now):
+        trades = self.db.open_trades()
+        current = {t["id"] for t in trades}
+        self._fast_next_check = {k: v for k, v in self._fast_next_check.items() if k in current}
+        due = [t for t in trades if t["end_ts"] <= now and self._fast_next_check.get(t["id"], 0) <= now]
+        if not due:
+            return
+        cfg = self.settings.all()
+
+        async def check(t):
+            age = now - t["end_ts"]
+            self._fast_next_check[t["id"]] = now + (2 if age < 120 else 5 if age < 600 else 10)
+            try:
+                async with asyncio.timeout(3):
+                    win = await self.md.resolve(t["slug"])
+            except Exception as exc:
+                log.debug("Приоритетный расчёт: %s (%s)", t["slug"], type(exc).__name__)
+                return
+            checked_at = time.time() if self._fast_mode else now
+            if win:
+                await self._close(t, win, checked_at, cfg)
+            elif checked_at > t["end_ts"] + VOID_AFTER:
+                if self.db.void_trade(t["id"], int(checked_at)):
+                    self._entry_messages.put_nowait((
+                        f"⚪ Сделка #{t['id']} аннулирована: официальный итог недоступен больше часа. "
+                        f"Виртуальная ставка ${t['stake']:.2f} возвращена.", t["url"]))
+
+        await asyncio.gather(*(check(t) for t in due))
+
+    async def run_trade_outbox(self):
+        """Wake at durable closure; recover pending reports after a restart."""
+        while True:
+            self._report_ready.clear()
+            try:
+                count = await self.flush_trade_reports(time.time())
+                if count == 5:
+                    continue
+            except Exception:
+                log.exception("Ошибка доставки результата сделки")
+            timeout = max(0.1, self._reports_retry_at - time.time()) if self._reports_retry_at > time.time() else 2
+            try:
+                async with asyncio.timeout(timeout):
+                    await self._report_ready.wait()
+            except TimeoutError:
+                pass
 
     async def step(self, now: float, *, updates=None, full_cycle=True):
         cfg = self.settings.all()
@@ -161,6 +229,8 @@ class Engine:
     # ---------- обработка рынка ----------
     async def process_asset(self, asset, epoch, now, cfg, previous_candidate=None, comparison_previous=None, received=None):
         started = time.monotonic()
+        if received is not None:
+            self.latency.observe(asset, "queue", (started - received) * 1000)
         slug = slug_for(asset, epoch)
         meta = await self.md.event(slug)
         if not meta or meta["closed"]:
@@ -180,6 +250,7 @@ class Engine:
             self.feed.klines(asset), self.md.book_asks(up_tok), self.md.book_asks(dn_tok),
         )
         data_age = time.monotonic() - started
+        self.latency.observe(asset, "data", data_age * 1000)
         elapsed += data_age
         left -= data_age
         if data_age > max(5, config.POLL_SECONDS) or left <= 0:
@@ -239,7 +310,9 @@ class Engine:
         if block:
             self.rt.blocked = block
             return
+        model_started = time.monotonic()
         dec = self.strategy.evaluate(snap, cfg)
+        self.latency.observe(asset, "model", (time.monotonic() - model_started) * 1000)
         if received is not None:
             self.rt.signal_ms[asset] = round((time.monotonic() - received) * 1000)
         if dec.action != "BUY":
@@ -295,13 +368,18 @@ class Engine:
             self.rt.skip[asset] = "ждём повторного подтверждения входа"
             return
         self.rt.skip.pop(asset, None)
+        signal_at = time.monotonic()
         tid = self.db.open_trade({
             "slug": meta["slug"], "url": meta["url"], "asset": asset, "side": dec.side, "token": dec.token,
             "entry": sim["entry"], "shares": sim["shares"], "stake": stake, "fee": sim["fee"],
             "p_model": dec.p, "edge": real_edge, "regime": dec.regime, "open_price": open_price,
             "opened_ts": int(now), "end_ts": epoch + config.WINDOW_SECONDS})
+        self.latency.observe(asset, "db", (time.monotonic() - signal_at) * 1000)
         if not tid:
             return
+        if self._fast_mode:
+            self.latency.capture({"id": tid, "asset": asset, "entry": sim["entry"]},
+                                 signal_at, dec.token, dec, cfg, stake)
         message = (
             f"🟢 <b>Сделка #{tid} · PAPER</b>\n{asset} · {dec.side} (до {_local(epoch + config.WINDOW_SECONDS)})\n"
             f"Вход: {sim['entry']:.3f} · Ставка: ${stake:.2f} ({cfg['stake_percent']:g}%) · Комиссия: ${sim['fee']:.3f}\n"
@@ -313,11 +391,12 @@ class Engine:
             await self.notifier.notify(message, meta["url"])
 
     # ---------- расчёт ----------
-    async def settle(self, now: float, cfg: dict):
+    async def settle(self, now: float, cfg: dict, *, background=False):
         pending = {}
         open_pending = set()
-        for t in self.db.open_trades():
-            if t["end_ts"] <= now - 5:
+        active_trades = self.db.open_trades()
+        for t in active_trades:
+            if not background and t["end_ts"] <= now - 5:
                 pending[t["slug"]] = t["end_ts"]
                 open_pending.add(t["slug"])
         for slug, end in self.db.pending_probe_slugs(int(now) - 20, VOID_AFTER):
@@ -330,6 +409,9 @@ class Engine:
             self.db.prune_market_log(int(now) - RETENTION_SECONDS)
             self._next_log_cleanup = now + 3600
         self.db.expire_probes(int(now) - VOID_AFTER)
+        if background:
+            for trade in active_trades:
+                pending.pop(trade["slug"], None)
         checked = 0
         for slug, end in sorted(pending.items(), key=lambda kv: (kv[0] not in open_pending, -kv[1])):
             if checked >= 8:
@@ -347,10 +429,11 @@ class Engine:
                 self.db.finalize_market_log(slug, end, int(now), win)
                 self.db.settle_comparison(slug, win)
                 self.db.settle_probes(slug, 1 if win.lower() == "up" else 0)
-                for t in [t for t in self.db.open_trades() if t["slug"] == slug]:
-                    await self._close(t, win, now, cfg)
+                if not background:
+                    for t in [t for t in active_trades if t["slug"] == slug]:
+                        await self._close(t, win, now, cfg)
                 self._next_check.pop(slug, None)
-            elif now > end + VOID_AFTER:
+            elif not background and now > end + VOID_AFTER:
                 for t in [t for t in self.db.open_trades() if t["slug"] == slug]:
                     if self.db.void_trade(t["id"], int(now)):
                         await self.notifier.notify(f"⚪ Сделка #{t['id']} аннулирована (рынок не разрешился за час), "
@@ -362,19 +445,28 @@ class Engine:
         won = t["side"].lower() == win.lower()
         if not self.db.close_trade(t["id"], win, won, int(now), queue_report=True):
             return
+        if self._fast_mode:
+            self._report_confirmed_at[t["id"]] = now
+        self.latency.observe(t["asset"], "result", (now - t["end_ts"]) * 1000)
+        self._report_ready.set()
         if risk.loss_streak_hit(self.db, cfg):
             self.db.pause(True)
-            await self.notifier.notify(f"⏸ <b>Авто-пауза:</b> {cfg['max_loss_streak']} убытков подряд. "
-                                       "Проверьте /calibration и настройки, затем /resume.")
+            warning = (f"⏸ <b>Авто-пауза:</b> {cfg['max_loss_streak']} убытков подряд. "
+                       "Проверьте /calibration и настройки, затем /resume.")
+            if self._fast_mode:
+                self._entry_messages.put_nowait((warning, None))
+            else:
+                await self.notifier.notify(warning)
 
     async def flush_trade_reports(self, now):
         if now < self._reports_retry_at:
-            return
+            return 0
+        count = 0
         for t in self.db.pending_trade_reports():
             win, pnl, bal = t["outcome"], t["pnl"], t["report_balance"]
             won = t["side"].casefold() == win.casefold()
             try:
-                photo = render_trade_card(t, win, pnl, bal)
+                photo = await asyncio.to_thread(render_trade_card, t, win, pnl, bal)
             except Exception:
                 log.exception("Не удалось сформировать карточку сделки #%s", t["id"])
                 photo = None
@@ -386,9 +478,17 @@ class Engine:
                 t["url"], photo=photo,
             )
             if not sent:
-                self._reports_retry_at = now + 30
-                return
+                self._reports_retry_at = (time.time() if self._fast_mode else now) + self._report_retry_delay
+                self._report_retry_delay = min(30, self._report_retry_delay * 2)
+                return count
+            confirmed_at = self._report_confirmed_at.pop(t["id"], None)
+            if confirmed_at is not None:
+                self.latency.observe(t["asset"], "telegram", (time.time() - confirmed_at) * 1000)
             self.db.mark_trade_report_sent(t["id"])
+            self._report_retry_delay = 2
+            self._reports_retry_at = 0
+            count += 1
+        return count
 
     async def daily_summary(self, now: float):
         if now < self._summary_retry_at:

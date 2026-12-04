@@ -314,3 +314,53 @@ def test_research_migration_and_retention_leave_existing_balance_untouched(tmp_p
     db = DB(path, 999)
     assert db.state()["balance"] == 99
     assert db.timing_report_data(0, 1000)[1:] == (1, 1, 1)
+
+
+def test_close_card_wakes_outbox_even_when_history_is_blocked(tmp_path):
+    async def go():
+        import time
+
+        class BlockedHistory(FakeMD):
+            def __init__(self):
+                super().__init__()
+                self.history_entered = asyncio.Event()
+
+            async def resolve(self, slug):
+                if slug == "old-log":
+                    self.history_entered.set()
+                    await asyncio.Event().wait()
+                return "Up"
+
+        class Signal(Notes):
+            def __init__(self):
+                super().__init__()
+                self.got_card = asyncio.Event()
+
+            async def notify(self, text, url=None, *, photo=None):
+                if photo:
+                    self.got_card.set()
+                return await super().notify(text, url, photo=photo)
+
+        db, md, notes = DB(tmp_path / "outbox.db", 100), BlockedHistory(), Signal()
+        now = int(time.time())
+        db.log_market("old-log", "BTC", now - 60, 1, (now - 100)*1000, .8, "{}")
+        trade = {"slug": "active", "asset": "BTC", "side": "Up", "token": "yes", "entry": .50,
+                 "shares": 20, "stake": 10, "fee": 0, "opened_ts": now-300, "end_ts": now}
+        ident = db.open_trade(trade)
+        eng = Engine(db, Settings(db), md, FakeFeed(), AdaptiveStrategy(), notes, Runtime())
+        eng._fast_mode = True
+        tasks = [asyncio.create_task(eng.run_reports()), asyncio.create_task(eng.run_trade_outbox())]
+        try:
+            await asyncio.wait_for(md.history_entered.wait(), .7)
+            assert not notes.got_card.is_set()
+            await eng.check_open_trades(time.time())
+            await asyncio.wait_for(notes.got_card.wait(), .7)
+            assert len(notes.photos) == 1
+            assert db.trades()[0]["id"] == ident and db.trades()[0]["status"] == "CLOSED"
+            assert not db.pending_trade_reports()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(go())

@@ -17,7 +17,7 @@ from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup,
 )
 
-from . import calibration, config, edge
+from . import calibration, config, edge, latency
 from .research import timing_report
 from .settings import SPECS, Settings, parse
 
@@ -25,7 +25,7 @@ log = logging.getLogger("bot")
 
 COMMANDS = [("status", "Состояние и рынки"), ("balance", "Баланс и equity"), ("stats", "Статистика"),
             ("trades", "Последние сделки"), ("open", "Открытые позиции"), ("calibration", "Качество модели"),
-            ("timing", "Ранний и обычный вход"), ("edge", "Проверка доходности PAPER"),
+            ("timing", "Ранний и обычный вход"), ("edge", "Проверка доходности PAPER"), ("latency", "Скорость данных и уведомлений"),
             ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
             ("pause", "Остановить торговлю"), ("resume", "Возобновить торговлю"), ("help", "Справка")]
 
@@ -75,6 +75,7 @@ class Guard(BaseMiddleware):
 class TelegramUI:
     def __init__(self, db, settings: Settings, rt):
         self.db, self.settings, self.rt = db, settings, rt
+        self.latency = None
         self.bot = Bot(config.TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML,
                                                                   link_preview_is_disabled=True))
         self.dp = Dispatcher()
@@ -231,6 +232,16 @@ class TelegramUI:
         async def edge_report(m: Message):
             assets = self.settings.get("assets").split(",")
             output = await asyncio.to_thread(edge.report, self.db.path, int(time.time()), assets)
+            await m.answer(html.escape(output))
+
+        @d.message(Command("latency"))
+        async def latency_report(m: Message):
+            if self.latency is None:
+                await m.answer("Сбор задержек ещё не запущен.")
+                return
+            rows = await asyncio.to_thread(self.db.signal_frame_rows, int(time.time()) - 7 * 86400)
+            assets = self.settings.get("assets").split(",")
+            output = await asyncio.to_thread(latency.report, rows, self.latency.metrics_snapshot(), assets)
             await m.answer(html.escape(output))
 
         @d.message(Command("settings"))

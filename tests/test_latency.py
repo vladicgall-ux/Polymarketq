@@ -1,0 +1,52 @@
+import asyncio
+from types import SimpleNamespace
+from io import BytesIO
+
+from PIL import Image
+
+from app.db import DB
+from app import latency
+from app.trade_card import render_trade_card
+
+
+def test_replay_does_not_skip_the_first_eligible_but_adverse_frame():
+    data = {"frames": [[230, [[.5, 100]]], [300, [[.85, 100]]], [450, [[.5, 100]]],
+                       [1073, [[.51, 100]]]], "fee_schedule": [0.05, 1],
+            "slippage": 0.01, "stake": 10, "max_price": 0.9, "probability": .8, "needed": .06}
+    assert latency.replay_fill(data, 250) is None
+    assert latency.replay_fill(data, 1000) is not None
+    assert latency.replay_fill(data, 5000) is None
+
+
+def test_signal_frames_are_recorded_once_and_use_token_update_times(tmp_path, monkeypatch):
+    async def go():
+        monkeypatch.setattr(latency, "CAPTURE_AFTER", .01)
+        db = DB(tmp_path / "signals.db", 100)
+        t = {"slug": "btc", "asset": "BTC", "side": "Up", "token": "U", "entry": .50, "shares": 20,
+             "stake": 10, "fee": 0, "opened_ts": 3, "end_ts": 300}
+        t["id"] = db.open_trade(t)
+        track = latency.LatencyTracker(db)
+        track.add_frame("BTC", 9.99, {"U": (9.99, [(0.5, 100)])})
+        cfg = {"fee_schedule": [0.05, 1], "slippage": .01, "max_price": .90}
+        track.capture(t, 10, "U", SimpleNamespace(p=.8, need=.06), cfg, 10)
+        track.add_frame("BTC", 10.003, {"U": (10.002, [(0.5, 100)])})
+        track.add_frame("BTC", 10.006, {"U": (10.002, [(0.5, 100)])})
+        await asyncio.gather(*list(track.tasks))
+        db.close_trade(t["id"], "Up", True, 350)
+        rows = db.signal_frame_rows(0)
+        import json
+        assert [x[0] for x in json.loads(rows[0]["frames"])["frames"]] == [-10, 2]
+        assert "Записей 1" in latency.report(rows, track.metrics_snapshot(), ["BTC"])
+        await track.stop()
+    asyncio.run(go())
+
+
+def test_win_and_loss_cards_are_distinct_pngs():
+    trade = dict(id=42, asset="BTC", side="Up", entry=.5, stake=15)
+    win = render_trade_card(trade, "Up", 12.46, 634.46)
+    loss = render_trade_card(dict(trade, asset="ETH"), "Down", -15, 607)
+    assert win != loss
+    for data in (win, loss):
+        with Image.open(BytesIO(data)) as card:
+            assert card.format == "PNG" and card.size == (1080, 648)
+            assert len(data) < 400_000
