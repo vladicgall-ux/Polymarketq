@@ -38,6 +38,10 @@ class DB:
                       "slug TEXT NOT NULL, variant TEXT NOT NULL, asset TEXT NOT NULL, end_ts INTEGER NOT NULL, "
                       "side TEXT NOT NULL, shares REAL NOT NULL, stake REAL NOT NULL, pnl REAL, "
                       "PRIMARY KEY(slug, variant))")
+            c.execute("CREATE TABLE IF NOT EXISTS groq_reviews ("
+                      "slug TEXT NOT NULL, version TEXT NOT NULL, model TEXT NOT NULL, "
+                      "decision TEXT NOT NULL, regime TEXT NOT NULL, reason_code TEXT NOT NULL, reason TEXT NOT NULL, "
+                      "reviewed_ts INTEGER NOT NULL, latency_ms INTEGER NOT NULL, PRIMARY KEY(slug, version, model))")
             c.execute("CREATE TABLE IF NOT EXISTS market_log ("
                       "slug TEXT NOT NULL, asset TEXT NOT NULL, end_ts INTEGER NOT NULL, bucket INTEGER NOT NULL, "
                       "observed_ms INTEGER NOT NULL, p_up REAL NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(slug,bucket))")
@@ -160,8 +164,21 @@ class DB:
 
     def record_comparison(self, slug, variant, asset, end_ts, side, shares, stake):
         with self._tx() as c:
-            c.execute("INSERT OR IGNORE INTO paper_comparison VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
-                      (slug, variant, asset, end_ts, side, shares, stake))
+            return c.execute("INSERT OR IGNORE INTO paper_comparison VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                             (slug, variant, asset, end_ts, side, shares, stake)).rowcount == 1
+
+    def record_groq_review(self, *values):
+        with self._tx() as c:
+            c.execute("INSERT OR IGNORE INTO groq_reviews VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
+
+    def groq_review_rows(self, since, version, model):
+        with self._ro() as c:
+            return c.execute(
+                "SELECT p.asset, p.stake, p.pnl, g.decision, g.reason_code, g.reason "
+                "FROM groq_reviews g JOIN paper_comparison p ON p.slug=g.slug AND p.variant='filtered' "
+                "WHERE g.reviewed_ts>=? AND g.version=? AND g.model=? ORDER BY p.end_ts, p.slug",
+                (since, version, model),
+            ).fetchall()
 
     def pending_comparison(self, now, max_age):
         with self._ro() as c:

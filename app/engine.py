@@ -28,10 +28,11 @@ def _local(ts: float) -> str:
 
 
 class Engine:
-    def __init__(self, db, settings, md, feed, strategy, notifier, rt, chainlink=None):
+    def __init__(self, db, settings, md, feed, strategy, notifier, rt, chainlink=None, groq=None):
         self.db, self.settings, self.md, self.feed = db, settings, md, feed
         self.strategy, self.notifier, self.rt = strategy, notifier, rt
         self.chainlink = chainlink
+        self.groq = groq
         self._updates = asyncio.Event()
         self._entry_messages = asyncio.Queue()
         self._report_ready = asyncio.Event()
@@ -303,7 +304,14 @@ class Engine:
         if blocked:
             self.rt.skip[asset] = "спот слишком близок к открытию окна"
             return
-        self.compare_entry(snap, cfg, up_asks, dn_asks, epoch, now, comparison_previous, fingerprint)
+        groq_context = None
+        if self.groq is not None:
+            groq_context = {
+                "price_source": "CHAINLINK" if oracle else "SPOT",
+                "distance_from_open_bps": round(move * 100, 4),
+            }
+        self.compare_entry(snap, cfg, up_asks, dn_asks, epoch, now, comparison_previous,
+                           fingerprint, groq_context=groq_context)
         if self.db.state()["paused"] or self.db.has_trade(slug):
             return
         block = risk.check(self.db, cfg, now)
@@ -321,7 +329,7 @@ class Engine:
         asks = up_asks if dec.token == up_tok else dn_asks
         await self.open_paper(meta, asset, dec, asks, op, epoch, now, cfg, previous_candidate, fingerprint)
 
-    def compare_entry(self, snap, cfg, up_asks, dn_asks, epoch, now, previous_candidate, fingerprint=None):
+    def compare_entry(self, snap, cfg, up_asks, dn_asks, epoch, now, previous_candidate, fingerprint=None, *, groq_context=None):
         for variant, options in (("baseline", {**cfg, "min_model_probability": 0.0}), ("filtered", cfg)):
             key = (snap.slug, variant)
             if key in self._comparison_entered:
@@ -336,9 +344,22 @@ class Engine:
             if variant == "filtered" and not self.confirmed(previous_candidate, snap.slug, decision.token, now, fingerprint):
                 self._comparison_candidates[snap.asset] = (snap.slug, decision.token, now, fingerprint)
                 continue
-            self.db.record_comparison(snap.slug, variant, snap.asset, epoch + config.WINDOW_SECONDS,
-                                      decision.side, fill["shares"], 10.0)
+            end = epoch + config.WINDOW_SECONDS
+            added = self.db.record_comparison(snap.slug, variant, snap.asset, end,
+                                             decision.side, fill["shares"], 10.0)
             self._comparison_entered.add(key)
+            if variant == "filtered" and added and groq_context is not None:
+                seen = getattr(self.md, "book_seen_ms", lambda _token: None)(decision.token)
+                age = round(time.time() * 1000 - seen) if seen is not None else None
+                self.groq.observe({
+                    **groq_context, "market_id": snap.slug, "asset": snap.asset,
+                    "candidate_side": "UP" if decision.token == snap.up_token else "DOWN",
+                    "seconds_left": round(snap.left, 3), "volatility_regime": snap.regime,
+                    "quote_age_ms": age, "market_fee_known": cfg.get("fee_schedule") is not None,
+                    "p_model": decision.p, "break_even": fill["break_even"], "depth_ok": True,
+                    "thresholds": {"min_probability": cfg["min_model_probability"],
+                                   "min_edge": decision.need, "min_seconds_left": cfg["min_seconds_left"]},
+                }, end)
 
     @staticmethod
     def confirmed(previous, slug, token, now, fingerprint=None):

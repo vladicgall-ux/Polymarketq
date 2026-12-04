@@ -420,3 +420,66 @@ def test_paper_opens_trade_31_despite_legacy_daily_limit(tmp_path, monkeypatch):
     trades = db.open_trades()
     assert len(trades) == 1 and trades[0]["id"] == 31
     assert trades[0]["stake"] == pytest.approx(pre_entry_balance * 0.03)
+
+
+def test_groq_reviews_while_paper_paused_without_blocking_settlement(tmp_path):
+    import json
+    import time
+
+    import httpx
+
+    from app.groq_review import GroqReviewer, MODEL, SCHEMA, VERSION
+
+    class MarketWithFreshBook(FakeMD):
+        async def event(self, slug):
+            return {**await super().event(slug), "fee_schedule": (0.05, 1)}
+
+        def book_seen_ms(self, _):
+            return int(time.time() * 1000) - 25
+
+    async def go():
+        db, md = DB(tmp_path / "groq-paper.db", 300), MarketWithFreshBook()
+        cfg = Settings(db)
+        cfg.set("assets", "BTC")
+        db.pause(True)
+        entered, release = asyncio.Event(), asyncio.Event()
+        requests = []
+
+        async def handler(req):
+            requests.append(req)
+            entered.set()
+            await release.wait()
+            content = json.dumps({"decision": "SKIP", "regime": "CALM",
+                                  "reason_code": "UNRELIABLE_SIGNAL", "reason_ru": "Риск сигнала."})
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+        worker = GroqReviewer(db, "test-secret", transport=httpx.MockTransport(handler))
+        eng = Engine(db, cfg, md, FakeFeed(), AdaptiveStrategy(), Notes(), Runtime(), groq=worker)
+        task = asyncio.create_task(worker.run())
+        try:
+            await eng.step(EPOCH + 150)
+            await eng.step(EPOCH + 155)
+            await eng.step(EPOCH + 156)
+            await asyncio.wait_for(entered.wait(), 1)
+            md.winner = "Up"
+            await asyncio.wait_for(eng.settle(EPOCH + 400, cfg.all()), 1)
+            assert not db.open_trades() and db.state()["balance"] == 300
+            assert db.state()["paused"] == 1
+            release.set()
+            async with asyncio.timeout(1):
+                while not (rows := db.groq_review_rows(0, VERSION, MODEL)):
+                    await asyncio.sleep(.01)
+            assert len(requests) == 1 and rows[0]["decision"] == "SKIP" and rows[0]["pnl"] > 0
+            req = requests[0]
+            sent = json.loads(req.content)
+            assert req.url.host == "api.groq.com" and req.headers["authorization"] == "Bearer test-secret"
+            assert sent["model"] == MODEL and sent["response_format"] == SCHEMA
+            snapshot = json.loads(sent["messages"][1]["content"])
+            assert snapshot["market_fee_known"] and snapshot["asset"] == "BTC"
+            assert not {"balance", "token", "history", "telegram_id"} & snapshot.keys()
+            assert "test-secret" not in req.content.decode()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(go())

@@ -17,7 +17,7 @@ from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup,
 )
 
-from . import calibration, config, edge, latency
+from . import calibration, config, edge, groq_review, latency
 from .research import timing_report
 from .settings import SPECS, Settings, parse
 
@@ -26,7 +26,7 @@ log = logging.getLogger("bot")
 COMMANDS = [("status", "Состояние и рынки"), ("balance", "Баланс и equity"), ("stats", "Статистика"),
             ("trades", "Последние сделки"), ("open", "Открытые позиции"), ("calibration", "Качество модели"),
             ("timing", "Ранний и обычный вход"), ("edge", "Проверка доходности PAPER"), ("latency", "Скорость данных и уведомлений"),
-            ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
+            ("groq", "Сравнение с фильтром Groq"), ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
             ("pause", "Остановить торговлю"), ("resume", "Возобновить торговлю"), ("help", "Справка")]
 
 
@@ -76,6 +76,7 @@ class TelegramUI:
     def __init__(self, db, settings: Settings, rt):
         self.db, self.settings, self.rt = db, settings, rt
         self.latency = None
+        self.groq = None
         self.bot = Bot(config.TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML,
                                                                   link_preview_is_disabled=True))
         self.dp = Dispatcher()
@@ -241,6 +242,13 @@ class TelegramUI:
                 chunk += escaped
             if chunk:
                 await m.answer(chunk)
+
+        @d.message(Command("groq"))
+        async def groq_report(m: Message):
+            rows = await asyncio.to_thread(self.db.groq_review_rows, int(time.time()) - 7 * 86400,
+                                           groq_review.VERSION, groq_review.MODEL)
+            output = groq_review.report(rows, self.groq is not None, self.groq.dropped if self.groq else 0)
+            await m.answer(html.escape(output))
 
         @d.message(Command("latency"))
         async def latency_report(m: Message):

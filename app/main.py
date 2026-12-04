@@ -11,6 +11,7 @@ from .db import DB
 from .engine import Engine
 from .feeds import BinanceCandles, PriceFeed
 from .market_data import MarketData
+from .groq_review import GroqReviewer
 from .runtime import Runtime
 from .settings import Settings
 from .strategy import AdaptiveStrategy
@@ -35,7 +36,14 @@ async def main():
     if not chainlink and (chainlink_key or any(credentials.values())):
         logging.warning("PolyBolt credentials incomplete; using spot feed")
     spot_stream = BinanceCandles()
-    engine = Engine(db, settings, md, PriceFeed(md.client, stream=spot_stream), AdaptiveStrategy(), ui, rt, chainlink)
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    groq_enabled = os.getenv("GROQ_SHADOW", "").strip() == "1"
+    groq = GroqReviewer(db, groq_key) if groq_enabled and groq_key else None
+    if groq_enabled and not groq:
+        logging.warning("Groq PAPER: GROQ_API_KEY не задан, наблюдение выключено")
+    engine = Engine(db, settings, md, PriceFeed(md.client, stream=spot_stream),
+                    AdaptiveStrategy(), ui, rt, chainlink, groq=groq)
+    ui.groq = groq
     md.on_update = engine.book_updated
     spot_stream.on_update = engine.market_updated
     ui.latency = engine.latency
@@ -43,6 +51,8 @@ async def main():
              asyncio.create_task(engine.send_entry_messages()), asyncio.create_task(spot_stream.run()),
              asyncio.create_task(engine.run_fast_settlement()), asyncio.create_task(engine.run_trade_outbox()),
              asyncio.create_task(md.prefetch_next(settings))]
+    if groq:
+        tasks.append(asyncio.create_task(groq.run()))
     if chainlink:
         chainlink.on_update = engine.market_updated
         tasks.append(asyncio.create_task(chainlink.run()))
