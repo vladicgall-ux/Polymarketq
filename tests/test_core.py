@@ -76,7 +76,7 @@ def test_polymarket_parsing():
 def test_settings_validation(tmp_path):
     db = DB(tmp_path / "t.db", 1000)
     st = Settings(db)
-    assert st.get("stake_percent") == 5.0
+    assert st.get("stake_percent") == 3.0
     assert st.set("stake_percent", "12,5") == 12.5          # ставка настраивается свободно, не только до 5%
     assert st.get("stake_percent") == 12.5
     for key, bad in (("stake_percent", "0"), ("stake_percent", "101"), ("max_open_trades", "1.5"),

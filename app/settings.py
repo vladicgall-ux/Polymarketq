@@ -18,7 +18,7 @@ class Spec:
 
 
 SPECS: dict[str, Spec] = {
-    "stake_percent": Spec("float", 5.0, 0.1, 100, "доля свободного баланса на сделку, %"),
+    "stake_percent": Spec("float", 3.0, 0.1, 100, "доля свободного баланса на сделку, %"),
     "min_stake_usd": Spec("float", 5.0, 0.5, 100000, "минимальная ставка, $ (меньше — пропуск)"),
     "max_open_trades": Spec("int", 1, 1, 4, "одновременно открытых сделок"),
     "max_trades_per_day": Spec("int", 30, 1, 1000, "жёсткий лимит сделок в сутки"),

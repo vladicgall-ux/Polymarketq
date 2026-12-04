@@ -150,7 +150,7 @@ class TelegramUI:
         async def help_(m: Message):
             await m.answer("\n".join(f"/{c} — {t}" for c, t in COMMANDS) +
                            "\n\n/set ключ значение — любая настройка (см. /settings)\n"
-                           "/papertest 100 3 — задать PAPER-баланс и ставку\n"
+                           "/papertest 300 3 — задать PAPER-баланс и ставку\n"
                            "/reset CONFIRM — обнулить paper-счёт", reply_markup=MAIN_MENU)
 
         @d.message(Command("status"))
@@ -287,7 +287,7 @@ class TelegramUI:
         async def papertest(m: Message, command: CommandObject):
             parts = (command.args or "").split()
             if len(parts) != 2:
-                await m.answer("Формат: /papertest 100 3 (баланс в долларах и ставка в процентах)")
+                await m.answer("Формат: /papertest 300 3 (баланс в долларах и ставка в процентах)")
                 return
             try:
                 balance = round(float(parts[0].replace(",", ".")), 2)

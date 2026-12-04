@@ -364,3 +364,23 @@ def test_close_card_wakes_outbox_even_when_history_is_blocked(tmp_path):
             await asyncio.gather(*tasks, return_exceptions=True)
 
     asyncio.run(go())
+
+
+def test_new_paper_defaults_open_a_nine_dollar_trade(tmp_path, monkeypatch):
+    from app.settings import SPECS
+
+    for key in SPECS:
+        monkeypatch.delenv(key.upper(), raising=False)
+
+    async def go():
+        db = DB(tmp_path / "default-paper.db", 300)
+        settings = Settings(db)
+        settings.set("assets", "BTC")
+        engine = Engine(db, settings, FakeMD(), FakeFeed(), AdaptiveStrategy(), Notes(), Runtime())
+        assert settings.get("stake_percent") == 3
+        await engine.step(EPOCH + 150)
+        await engine.step(EPOCH + 152)
+        assert db.open_trades()[0]["stake"] == 9
+        assert db.state()["balance"] == 291
+
+    asyncio.run(go())
