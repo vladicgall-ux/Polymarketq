@@ -4,6 +4,7 @@ from __future__ import annotations
 import hmac
 import html
 import logging
+import math
 import time
 from collections import defaultdict, deque
 
@@ -16,7 +17,7 @@ from aiogram.types import (
 )
 
 from . import calibration, config
-from .settings import SPECS, Settings
+from .settings import SPECS, Settings, parse
 
 log = logging.getLogger("bot")
 
@@ -145,6 +146,7 @@ class TelegramUI:
         async def help_(m: Message):
             await m.answer("\n".join(f"/{c} — {t}" for c, t in COMMANDS) +
                            "\n\n/set ключ значение — любая настройка (см. /settings)\n"
+                           "/papertest 100 3 — задать PAPER-баланс и ставку\n"
                            "/reset CONFIRM — обнулить paper-счёт", reply_markup=MAIN_MENU)
 
         @d.message(Command("status"))
@@ -170,8 +172,9 @@ class TelegramUI:
         async def balance(m: Message):
             s = self.db.state()
             eq = self.db.equity()
-            await m.answer(f"Свободно: ${s['balance']:.2f}\nEquity: ${eq:.2f}\nСтарт: ${self.db.start_balance:.2f} "
-                           f"({eq - self.db.start_balance:+.2f}$)")
+            start = float(self.db.get_setting("_paper_test_start") or self.db.start_balance)
+            await m.answer(f"Свободно: ${s['balance']:.2f}\nEquity: ${eq:.2f}\nСтарт: ${start:.2f} "
+                           f"({eq - start:+.2f}$)")
 
         @d.message(Command("stats"))
         @d.message(F.text == MENU_LABELS["stats"])
@@ -245,6 +248,29 @@ class TelegramUI:
             self.db.put_setting("_streak_reset", self.db.max_closed_id())
             self.db.pause(False)
             await m.answer("▶️ Торговля возобновлена.")
+
+        @d.message(Command("papertest"))
+        async def papertest(m: Message, command: CommandObject):
+            parts = (command.args or "").split()
+            if len(parts) != 2:
+                await m.answer("Формат: /papertest 100 3 (баланс в долларах и ставка в процентах)")
+                return
+            try:
+                balance = round(float(parts[0].replace(",", ".")), 2)
+                percent = parse("stake_percent", parts[1])
+                stake = balance * percent / 100
+                if not math.isfinite(balance) or not 0 < balance <= 1_000_000 or stake < 0.5:
+                    raise ValueError("Начальная ставка должна быть от $0.50, баланс — до $1 млн.")
+            except ValueError as exc:
+                await m.answer(f"Проверь сумму и процент. {html.escape(str(exc))}")
+                return
+
+            min_stake = min(self.settings.get("min_stake_usd"), 1.0, stake)
+            if not self.db.set_paper_test(balance, percent, min_stake):
+                await m.answer("Дождись расчёта открытых позиций и повтори команду.")
+                return
+            await m.answer(f"✅ PAPER: баланс ${balance:.2f}, ставка {percent:g}% "
+                           f"(сейчас ${stake:.2f}), минимум ${min_stake:.2f}. История сохранена.")
 
         @d.message(Command("reset"))
         async def reset(m: Message, command: CommandObject):

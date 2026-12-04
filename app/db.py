@@ -217,6 +217,17 @@ class DB:
         with self._ro() as c:
             return c.execute("SELECT COALESCE(MAX(id),0) FROM trades WHERE status='CLOSED'").fetchone()[0]
 
+    def set_paper_test(self, balance: float, stake_percent: float, min_stake: float) -> bool:
+        with self._tx() as c:
+            if c.execute("SELECT 1 FROM trades WHERE status='OPEN'").fetchone():
+                return False
+            c.execute("UPDATE state SET balance=? WHERE id=1", (balance,))
+            c.executemany("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) "
+                          "DO UPDATE SET value=excluded.value",
+                          (("_paper_test_start", str(balance)), ("stake_percent", str(stake_percent)),
+                           ("min_stake_usd", str(min_stake))))
+            return True
+
     def reset(self) -> bool:
         with self._tx() as c:
             if c.execute("SELECT 1 FROM trades WHERE status='OPEN'").fetchone():
