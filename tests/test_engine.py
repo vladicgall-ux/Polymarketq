@@ -482,6 +482,9 @@ def test_groq_reviews_while_paper_paused_without_blocking_settlement(tmp_path):
             assert sent["model"] == MODEL and sent["response_format"] == SCHEMA
             snapshot = json.loads(sent["messages"][1]["content"])
             assert snapshot["market_fee_known"] and snapshot["asset"] == "BTC"
+            assert snapshot["expected_roi_model"] == pytest.approx(snapshot["p_model"] / snapshot["break_even"] - 1)
+            assert snapshot["edge_after_costs"] == pytest.approx(snapshot["p_model"] - snapshot["break_even"])
+            assert snapshot["simulated_stake_usd"] == 10 and snapshot["simulated_fee_usd"] > 0
             assert not {"balance", "token", "history", "telegram_id"} & snapshot.keys()
             assert "test-secret" not in req.content.decode()
         finally:

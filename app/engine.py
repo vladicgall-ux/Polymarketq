@@ -363,6 +363,9 @@ class Engine:
                     "quote_age_ms": age, "market_fee_known": cfg.get("fee_schedule") is not None,
                     "p_model": decision.p, "break_even": fill["break_even"], "depth_ok": True,
                     "edge_after_costs": decision.p - fill["break_even"],
+                    "expected_roi_model": decision.p / fill["break_even"] - 1,
+                    "simulated_entry": fill["entry"], "simulated_fee_usd": fill["fee"],
+                    "simulated_stake_usd": 10.0, "slippage": cfg["slippage"],
                     "thresholds": {"min_probability": cfg["min_model_probability"],
                                    "min_edge": decision.need, "min_seconds_left": cfg["min_seconds_left"]},
                 }, end, local={"token": decision.token, "stake": 10.0, "entry": fill["entry"],
@@ -435,7 +438,8 @@ class Engine:
         for slug, end in self.db.pending_market_logs(int(now) - 20, 86400):
             pending.setdefault(slug, end)
         if now >= self._next_log_cleanup:
-            self.db.prune_market_log(int(now) - RETENTION_SECONDS)
+            self.db.prune_market_log(int(now) - RETENTION_SECONDS,
+                                     eth_cutoff=int(now) - config.ETH_TRAIN_SECONDS)
             self._next_log_cleanup = now + 3600
         self.db.expire_probes(int(now) - VOID_AFTER)
         if background:

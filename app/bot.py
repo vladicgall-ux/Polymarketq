@@ -247,8 +247,10 @@ class TelegramUI:
 
         @d.message(Command("adapt"))
         async def adaptive_report(m: Message):
-            rows = await asyncio.to_thread(self.db.eth_fast_rows, int(time.time()) - 7 * 86400)
-            output = "\n".join(adaptive_eth.summary(rows, edge.STAKE))
+            rows = await asyncio.to_thread(self.db.eth_fast_rows, int(time.time()) - config.ETH_TRAIN_SECONDS)
+            model = self.eth_fast.adaptive if self.eth_fast else None
+            training = model.training_status() if model else "Обучение не запущено."
+            output = "\n".join([training, *adaptive_eth.summary(rows, edge.STAKE)])
             await m.answer(html.escape(output))
 
         @d.message(Command("ethfast"))
@@ -276,12 +278,12 @@ class TelegramUI:
         @d.message(Command("groq"))
         async def groq_report(m: Message):
             since = int(time.time()) - 7 * 86400
-            rows, old = await asyncio.gather(
-                asyncio.to_thread(self.db.groq_review_rows, since, groq_review.VERSION, groq_review.MODEL),
-                asyncio.to_thread(self.db.groq_review_rows, since, "paper-v1", groq_review.MODEL),
-            )
+            rows, *older = await asyncio.gather(*(
+                asyncio.to_thread(self.db.groq_review_rows, since, version, groq_review.MODEL)
+                for version in (groq_review.VERSION, *groq_review.LEGACY_VERSIONS)
+            ))
             output = groq_review.report(rows, self.groq is not None,
-                                        self.groq.dropped if self.groq else 0, legacy_count=len(old))
+                                        self.groq.dropped if self.groq else 0, legacy_count=sum(map(len, older)))
             chunk = ""
             for line in output.splitlines(keepends=True):
                 escaped = html.escape(line)

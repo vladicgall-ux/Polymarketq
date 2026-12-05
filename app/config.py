@@ -9,6 +9,8 @@ except ImportError:  # dotenv не обязателен (например, в т
     pass
 
 WINDOW_SECONDS = 300  # рынки «Up or Down 5m»
+ETH_TRAIN_DAYS = 30
+ETH_TRAIN_SECONDS = ETH_TRAIN_DAYS * 86400
 
 
 def _int(name, default):

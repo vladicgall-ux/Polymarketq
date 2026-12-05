@@ -356,10 +356,15 @@ class DB:
                 "SELECT f.*, o.winner, o.known_ts FROM eth_fast f LEFT JOIN market_log_outcomes o ON f.slug=o.slug "
                 "WHERE f.end_ts>=? ORDER BY f.end_ts, f.slug", (cutoff,)).fetchall()
 
-    def prune_market_log(self, cutoff):
+    def prune_market_log(self, cutoff, *, eth_cutoff=None):
         with self._tx() as c:
-            for table in ("market_log", "timing_entries", "market_log_outcomes", "eth_fast"):
+            for table in ("market_log", "timing_entries"):
                 c.execute(f"DELETE FROM {table} WHERE end_ts<?", (cutoff,))
+            c.execute("DELETE FROM eth_fast WHERE end_ts<?",
+                      (cutoff if eth_cutoff is None else min(eth_cutoff, cutoff),))
+            c.execute("DELETE FROM market_log_outcomes WHERE end_ts<? "
+                      "AND NOT EXISTS (SELECT 1 FROM eth_fast f WHERE f.slug=market_log_outcomes.slug)",
+                      (cutoff,))
 
 
     def log_signal_frames(self, trade_id, ts, frames):

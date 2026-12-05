@@ -7,6 +7,8 @@ import logging
 import math
 import time
 
+from .config import ETH_TRAIN_DAYS, ETH_TRAIN_SECONDS
+
 log = logging.getLogger("adaptive_eth")
 VERSION = "eth-risk-v1"
 INTERVAL = 300
@@ -46,7 +48,7 @@ class AdaptiveEth:
 
     def refresh(self):
         now = int(time.time())
-        return now, fit(self.db.eth_fast_rows(now - 7 * 86400), now)
+        return now, fit(self.db.eth_fast_rows(now - ETH_TRAIN_SECONDS), now)
 
     async def run(self):
         while True:
@@ -55,6 +57,16 @@ class AdaptiveEth:
             except Exception:
                 log.exception("Не удалось обновить фильтр ETH PAPER")
             await asyncio.sleep(INTERVAL)
+
+    def training_status(self):
+        if self.snapshot is None:
+            return f"История {ETH_TRAIN_DAYS} дней: первый пересчёт ещё не завершён."
+        stamp, groups = self.snapshot
+        sizes = [n for n, _ in groups.values()]
+        status = " · пересчёт устарел" if time.time() - stamp > INTERVAL * 2 else ""
+        return (f"История {ETH_TRAIN_DAYS} дней: {sum(sizes)} пригодных примеров в модели, "
+                f"групп с достаточной историей {sum(n >= MIN_GROUP for n in sizes)}. "
+                f"Самая полная группа: {max(sizes, default=0)}/{MIN_GROUP} минимум{status}.")
 
     def plan(self, side, probability):
         # Freeze the calibration before the signal; the later price is the only new input.

@@ -47,3 +47,36 @@ def test_report_compares_same_series_and_counts_lost_winners():
 def test_stressed_book_preserves_less_value():
     result = eth_fast.execute([(.50, 1000)], .85, (.05, 1))
     assert result["shares"] > result["stress_shares"] > 0
+
+
+def test_training_uses_30_day_fills_and_prunes_only_old_shadow_labels(tmp_path, monkeypatch):
+    day = 86400
+    now = 100 * day
+    monkeypatch.setattr(adaptive_eth.time, "time", lambda: now)
+    db = DB(tmp_path / "r.db", 300)
+
+    def store(slug, age, captured):
+        end = now - age * day
+        db.log_market(slug, "ETH", end, 10, (end - 30) * 1000, .72, "{}")
+        db.finalize_market_log(slug, end, end + 20, "Up")
+        if captured:
+            db.record_eth_fast(slug, end, (end - 30) * 1000, "up", .72, row(1)["fills"])
+
+    store("recent", 2, True)
+    store("old-but-trainable", 29, True)
+    store("expired", 31, True)
+    store("old-no-execution", 20, False)
+    db.prune_market_log(now - 14 * day, eth_cutoff=now - 30 * day)
+    rows = db.eth_fast_rows(0)
+    assert [r["slug"] for r in rows] == ["old-but-trainable", "recent"]
+    assert all(r["winner"] == "Up" for r in rows)
+    with db._ro() as c:
+        assert c.execute("SELECT COUNT(*) FROM market_log").fetchone()[0] == 1
+        assert c.execute("SELECT COUNT(*) FROM market_log_outcomes").fetchone()[0] == 2
+
+    adaptive = adaptive_eth.AdaptiveEth(DB(db.path, 300))
+    adaptive.snapshot = adaptive.refresh()
+    assert adaptive.plan("up", .72)["n"] == 2
+    assert "30 дней: 2 пригодных примеров" in adaptive.training_status()
+    assert "2/20" in adaptive.training_status()
+    assert adaptive.plan("up", .72)["floor"] is None
