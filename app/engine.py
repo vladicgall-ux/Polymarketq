@@ -28,11 +28,12 @@ def _local(ts: float) -> str:
 
 
 class Engine:
-    def __init__(self, db, settings, md, feed, strategy, notifier, rt, chainlink=None, groq=None):
+    def __init__(self, db, settings, md, feed, strategy, notifier, rt, chainlink=None, groq=None, eth_fast=None):
         self.db, self.settings, self.md, self.feed = db, settings, md, feed
         self.strategy, self.notifier, self.rt = strategy, notifier, rt
         self.chainlink = chainlink
         self.groq = groq
+        self.eth_fast = eth_fast
         self._updates = asyncio.Event()
         self._entry_messages = asyncio.Queue()
         self._report_ready = asyncio.Event()
@@ -292,15 +293,19 @@ class Engine:
         fingerprint = (op, price, tuple(up_asks), tuple(dn_asks)) if self._fast_mode else None
         blocked = not oracle and abs(move) * 100 < cfg["spot_deadband_bps"]
         book_seen = getattr(self.md, "book_seen_ms", lambda _token: None)
-        self._timing.observe(
-            snap, cfg, {up_tok: up_asks, dn_tok: dn_asks}, epoch, now + (time.monotonic() - started),
-            (op, price, tuple(up_asks), tuple(dn_asks)), blocked,
-            {"open_price": op, "spot": price, "sigma": sigma,
-             "source": "Chainlink" if oracle else kl[-1].get("source", "spot REST"),
-             "up_asks": up_asks, "down_asks": dn_asks, "acquisition_ms": round(data_age * 1000),
-             "book_seen_ms": {"up": book_seen(up_tok), "down": book_seen(dn_tok)},
-             "event_ms": None if received is None else round((time.monotonic() - received) * 1000)},
-        )
+        details = {"open_price": op, "spot": price, "sigma": sigma,
+                   "source": "Chainlink" if oracle else kl[-1].get("source", "spot REST"),
+                   "up_asks": up_asks, "down_asks": dn_asks, "acquisition_ms": round(data_age * 1000),
+                   "book_seen_ms": {"up": book_seen(up_tok), "down": book_seen(dn_tok)},
+                   "event_ms": None if received is None else round((time.monotonic() - received) * 1000)}
+        observed = now + (time.monotonic() - started)
+        self._timing.observe(snap, cfg, {up_tok: up_asks, dn_tok: dn_asks}, epoch, observed,
+                             (op, price, tuple(up_asks), tuple(dn_asks)), blocked, details)
+        if self.eth_fast is not None and asset == "ETH":
+            try:
+                self.eth_fast.observe(snap, cfg, epoch + config.WINDOW_SECONDS, observed, blocked, details)
+            except Exception:
+                log.exception("Ошибка наблюдения ETH PAPER")
         if blocked:
             self.rt.skip[asset] = "спот слишком близок к открытию окна"
             return

@@ -17,7 +17,7 @@ from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup,
 )
 
-from . import calibration, config, edge, groq_review, latency
+from . import calibration, config, edge, eth_fast, groq_review, latency
 from .research import timing_report
 from .settings import SPECS, Settings, parse
 
@@ -26,7 +26,7 @@ log = logging.getLogger("bot")
 COMMANDS = [("status", "Состояние и рынки"), ("balance", "Баланс и equity"), ("stats", "Статистика"),
             ("trades", "Последние сделки"), ("open", "Открытые позиции"), ("calibration", "Качество модели"),
             ("timing", "Ранний и обычный вход"), ("edge", "Проверка доходности PAPER"), ("latency", "Скорость данных и уведомлений"),
-            ("learn", "Самообучение стратегии PAPER"), ("groq", "Сравнение с фильтром Groq"), ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
+            ("ethfast", "Тест ETH после задержки"), ("learn", "Самообучение стратегии PAPER"), ("groq", "Сравнение с фильтром Groq"), ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
             ("pause", "Остановить торговлю"), ("resume", "Возобновить торговлю"), ("help", "Справка")]
 
 
@@ -78,6 +78,7 @@ class TelegramUI:
         self.latency = None
         self.groq = None
         self.learner = None
+        self.eth_fast = None
         self.bot = Bot(config.TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML,
                                                                   link_preview_is_disabled=True))
         self.dp = Dispatcher()
@@ -243,6 +244,14 @@ class TelegramUI:
                 chunk += escaped
             if chunk:
                 await m.answer(chunk)
+
+        @d.message(Command("ethfast"))
+        async def eth_fast_report(m: Message):
+            if self.eth_fast is None:
+                return await m.answer("Замер ETH не запущен.")
+            rows = await asyncio.to_thread(self.db.eth_fast_rows, int(time.time()) - 7 * 86400)
+            output = eth_fast.report(rows, self.eth_fast.windows, self.learner.eth_weights() is not None)
+            await m.answer(html.escape(output))
 
         @d.message(Command("learn"))
         async def learn_report(m: Message):

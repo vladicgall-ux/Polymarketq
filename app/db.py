@@ -46,6 +46,9 @@ class DB:
                       "slug TEXT NOT NULL, version TEXT NOT NULL, model TEXT NOT NULL, snapshot TEXT NOT NULL, "
                       "conflict INTEGER NOT NULL, total_ms INTEGER NOT NULL, input_entry REAL, "
                       "status TEXT NOT NULL, replay_entry REAL, replay_shares REAL, PRIMARY KEY(slug, version, model))")
+            c.execute("CREATE TABLE IF NOT EXISTS eth_fast ("
+                      "slug TEXT PRIMARY KEY, end_ts INTEGER NOT NULL, observed_ms INTEGER NOT NULL, "
+                      "side TEXT NOT NULL, probability REAL NOT NULL, fills TEXT NOT NULL)")
             c.execute("CREATE TABLE IF NOT EXISTS market_log ("
                       "slug TEXT NOT NULL, asset TEXT NOT NULL, end_ts INTEGER NOT NULL, bucket INTEGER NOT NULL, "
                       "observed_ms INTEGER NOT NULL, p_up REAL NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(slug,bucket))")
@@ -343,9 +346,19 @@ class DB:
                              "WHERE e.end_ts>=? AND e.end_ts<? ORDER BY e.end_ts, e.slug", (start, end)).fetchall()
             return rows, *counts
 
+    def record_eth_fast(self, *values):
+        with self._tx() as c:
+            c.execute("INSERT OR IGNORE INTO eth_fast VALUES (?, ?, ?, ?, ?, ?)", values)
+
+    def eth_fast_rows(self, cutoff):
+        with self._ro() as c:
+            return c.execute(
+                "SELECT f.*, o.winner FROM eth_fast f LEFT JOIN market_log_outcomes o ON f.slug=o.slug "
+                "WHERE f.end_ts>=? ORDER BY f.end_ts, f.slug", (cutoff,)).fetchall()
+
     def prune_market_log(self, cutoff):
         with self._tx() as c:
-            for table in ("market_log", "timing_entries", "market_log_outcomes"):
+            for table in ("market_log", "timing_entries", "market_log_outcomes", "eth_fast"):
                 c.execute(f"DELETE FROM {table} WHERE end_ts<?", (cutoff,))
 
 

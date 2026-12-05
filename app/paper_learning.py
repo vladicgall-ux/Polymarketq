@@ -116,7 +116,8 @@ def evaluate(windows, now):
     return result
 
 
-def summarize(path, now, assets):
+def summarize(path, now, assets, *, return_weights=False):
+    weights = None
     uri = Path(path).resolve().as_uri() + "?mode=ro"
     out = ["Самообучение · PAPER", "Один общий снимок на рынок; проверка только на следующих окнах."]
     with closing(sqlite3.connect(uri, uri=True, timeout=1.5)) as db:
@@ -149,8 +150,11 @@ def summarize(path, now, assets):
                         out.append(f"{label}: {len(values)} входов · убытков {losses} · "
                                    f"ROI {total/(edge.STAKE*len(values)):+.1%} · просадка ${drawdown:.2f}")
             out.extend(oracle_learning.report(windows))
+            if return_weights and asset == "ETH":
+                weights = oracle_learning.weights_as_of(windows, now)
     out.append("\nСтавка $10 на сигнал. Не симуляция портфеля; сделки и пауза не меняются.")
-    return "\n".join(out)
+    output = "\n".join(out)
+    return (output, weights) if return_weights else output
 
 
 class PaperLearner:
@@ -162,7 +166,8 @@ class PaperLearner:
     def refresh(self):
         now = int(time.time())
         assets = self.settings.get("assets").split(",")
-        return now, summarize(self.path, now, assets)
+        output, weights = summarize(self.path, now, assets, return_weights=True)
+        return now, output, weights
 
     async def run(self):
         while True:
@@ -174,11 +179,16 @@ class PaperLearner:
                 log.exception("Не удалось обновить отчёт самообучения PAPER")
             await asyncio.sleep(INTERVAL)
 
+    def eth_weights(self):
+        if not self.latest or time.time() - self.latest[0] > INTERVAL * 2:
+            return None
+        return self.latest[2]
+
     def report(self):
         if self.latest is None:
             return ("Самообучение: обновление не удалось; повторю в фоне." if self.failed
                     else "Самообучение: первый расчёт идёт в фоне.")
-        now, output = self.latest
+        now, output, *_ = self.latest
         stamp = time.strftime("%d.%m %H:%M UTC", time.gmtime(now))
         status = " · последнее обновление не удалось" if self.failed else ""
         return f"Пересчёт: {stamp}{status}\n{output}"

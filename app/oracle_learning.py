@@ -91,6 +91,19 @@ def fit(training):
     return tuple(weights)
 
 
+def weights_as_of(windows, now):
+    samples = []
+    for window in windows:
+        found = snapshot(window)
+        if found is None:
+            continue
+        _, row, market, features = found
+        if row["known_ts"] + 1 <= now and row["observed_ms"] < now * 1000:
+            samples.append((row["known_ts"], row["slug"], market_logit(market), features,
+                            row["winner"].lower() == "up"))
+    return fit([item[2:] for item in sorted(samples)[-TRAIN_LIMIT:]])
+
+
 def evaluate(windows):
     samples = []
     for window in windows:

@@ -9,6 +9,7 @@ from . import config
 from .bot import TelegramUI
 from .db import DB
 from .engine import Engine
+from .eth_fast import EthFast
 from .feeds import BinanceCandles, PriceFeed
 from .market_data import MarketData
 from .paper_learning import PaperLearner
@@ -29,6 +30,8 @@ async def main():
     ui = TelegramUI(db, settings, rt)
     learner = PaperLearner(db.path, settings)
     ui.learner = learner
+    eth_fast = EthFast(db, learner, md.cached_book_frame)
+    ui.eth_fast = eth_fast
     credentials = {
         "apiKey": os.getenv("POLYBOLT_CLOB_API_KEY", "").strip(),
         "secret": os.getenv("POLYBOLT_CLOB_API_SECRET", "").strip(),
@@ -45,7 +48,7 @@ async def main():
     if groq_enabled and not groq:
         logging.warning("Groq PAPER: GROQ_API_KEY не задан, наблюдение выключено")
     engine = Engine(db, settings, md, PriceFeed(md.client, stream=spot_stream),
-                    AdaptiveStrategy(), ui, rt, chainlink, groq=groq)
+                    AdaptiveStrategy(), ui, rt, chainlink, groq=groq, eth_fast=eth_fast)
     ui.groq = groq
     md.on_update = engine.book_updated
     spot_stream.on_update = engine.market_updated
@@ -65,6 +68,7 @@ async def main():
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await eth_fast.stop()
         await engine.latency.stop()
         await md.close()
         await ui.bot.session.close()
