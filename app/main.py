@@ -11,6 +11,7 @@ from .db import DB
 from .engine import Engine
 from .feeds import BinanceCandles, PriceFeed
 from .market_data import MarketData
+from .paper_learning import PaperLearner
 from .groq_review import GroqReviewer
 from .runtime import Runtime
 from .settings import Settings
@@ -26,6 +27,8 @@ async def main():
     settings, rt = Settings(db), Runtime()
     md = MarketData()
     ui = TelegramUI(db, settings, rt)
+    learner = PaperLearner(db.path, settings)
+    ui.learner = learner
     credentials = {
         "apiKey": os.getenv("POLYBOLT_CLOB_API_KEY", "").strip(),
         "secret": os.getenv("POLYBOLT_CLOB_API_SECRET", "").strip(),
@@ -50,7 +53,7 @@ async def main():
     tasks = [asyncio.create_task(engine.run()), asyncio.create_task(engine.run_reports()),
              asyncio.create_task(engine.send_entry_messages()), asyncio.create_task(spot_stream.run()),
              asyncio.create_task(engine.run_fast_settlement()), asyncio.create_task(engine.run_trade_outbox()),
-             asyncio.create_task(md.prefetch_next(settings))]
+             asyncio.create_task(md.prefetch_next(settings)), asyncio.create_task(learner.run())]
     if groq:
         tasks.append(asyncio.create_task(groq.run()))
     if chainlink:

@@ -26,7 +26,7 @@ log = logging.getLogger("bot")
 COMMANDS = [("status", "Состояние и рынки"), ("balance", "Баланс и equity"), ("stats", "Статистика"),
             ("trades", "Последние сделки"), ("open", "Открытые позиции"), ("calibration", "Качество модели"),
             ("timing", "Ранний и обычный вход"), ("edge", "Проверка доходности PAPER"), ("latency", "Скорость данных и уведомлений"),
-            ("groq", "Сравнение с фильтром Groq"), ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
+            ("learn", "Самообучение стратегии PAPER"), ("groq", "Сравнение с фильтром Groq"), ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
             ("pause", "Остановить торговлю"), ("resume", "Возобновить торговлю"), ("help", "Справка")]
 
 
@@ -77,6 +77,7 @@ class TelegramUI:
         self.db, self.settings, self.rt = db, settings, rt
         self.latency = None
         self.groq = None
+        self.learner = None
         self.bot = Bot(config.TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML,
                                                                   link_preview_is_disabled=True))
         self.dp = Dispatcher()
@@ -235,6 +236,20 @@ class TelegramUI:
             output = await asyncio.to_thread(edge.report, self.db.path, int(time.time()), assets)
             chunk = ""
             for line in output.splitlines(keepends=True):
+                escaped = html.escape(line)
+                if chunk and len(chunk) + len(escaped) > 3700:
+                    await m.answer(chunk)
+                    chunk = ""
+                chunk += escaped
+            if chunk:
+                await m.answer(chunk)
+
+        @d.message(Command("learn"))
+        async def learn_report(m: Message):
+            if self.learner is None:
+                return await m.answer("Самообучение не запущено.")
+            chunk = ""
+            for line in self.learner.report().splitlines(keepends=True):
                 escaped = html.escape(line)
                 if chunk and len(chunk) + len(escaped) > 3700:
                     await m.answer(chunk)
