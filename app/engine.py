@@ -235,7 +235,7 @@ class Engine:
         if received is not None:
             self.latency.observe(asset, "queue", (started - received) * 1000)
         slug = slug_for(asset, epoch)
-        meta = await self.md.event(slug)
+        meta = await self.latency.measure(asset, "market_meta", self.md.event, slug)
         if not meta or meta["closed"]:
             self.rt.snap[asset] = "рынок текущего окна не найден"
             return
@@ -250,7 +250,9 @@ class Engine:
             return
         up_tok, dn_tok = meta["tokens"][ui], meta["tokens"][di]
         kl, up_asks, dn_asks = await asyncio.gather(
-            self.feed.klines(asset), self.md.book_asks(up_tok), self.md.book_asks(dn_tok),
+            self.latency.measure(asset, "spot_candles", self.feed.klines, asset),
+            self.latency.measure(asset, "book_up", self.md.book_asks, up_tok),
+            self.latency.measure(asset, "book_down", self.md.book_asks, dn_tok),
         )
         data_age = time.monotonic() - started
         self.latency.observe(asset, "data", data_age * 1000)
@@ -263,7 +265,11 @@ class Engine:
             self.rt.skip[asset] = "нет свежей спот-цены"
             return
         cfg = {**cfg, "fee_schedule": meta.get("fee_schedule")}
-        oracle = self.chainlink.prices(asset, epoch, now + data_age) if self.chainlink and meta.get("chainlink") else None
+        oracle = None
+        if self.chainlink and meta.get("chainlink"):
+            oracle_started = time.monotonic()
+            oracle = self.chainlink.prices(asset, epoch, now + data_age)
+            self.latency.observe(asset, "oracle_cache", (time.monotonic() - oracle_started) * 1000)
         op, price = oracle or (window_open(kl, epoch), kl[-1]["c"])
         sigma = sigma_per_sec(kl)
         if op is None or op <= 0 or price <= 0 or not sigma:

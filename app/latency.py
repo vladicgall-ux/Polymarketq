@@ -36,6 +36,12 @@ class LatencyTracker:
         if millis is not None and millis >= 0:
             self.metrics[asset][name].append(millis)
 
+    async def measure(self, asset, source, request, *args):
+        started = time.monotonic()
+        result = await request(*args)
+        self.observe(asset, source, (time.monotonic() - started) * 1000)
+        return result
+
     def metrics_snapshot(self):
         return {asset: {name: tuple(values) for name, values in groups.items()}
                 for asset, groups in self.metrics.items()}
@@ -105,7 +111,10 @@ def replay_fill(data, delay):
 
 def report(rows, metrics, assets):
     out = ["Задержка PAPER · медиана / p95"]
-    labels = {"queue": "очередь события", "data": "данные", "model": "расчёт модели",
+    labels = {"queue": "очередь события", "data": "данные",
+              "market_meta": "рынок/метаданные (Gamma или кэш)", "spot_candles": "свечи/спот",
+              "book_up": "стакан Up", "book_down": "стакан Down",
+              "oracle_cache": "Chainlink (чтение из памяти)", "model": "расчёт модели",
               "db": "запись сделки", "event_entry": "событие → запись входа PAPER", "result": "конец → подтверждённый итог",
               "telegram": "итог → приём Telegram"}
     for asset in assets:
@@ -114,6 +123,8 @@ def report(rows, metrics, assets):
             items = metrics.get(asset, {}).get(key)
             if items:
                 out.append(f"  {title}: {distribution(items)}")
+    if any("spot_candles" in metrics.get(asset, {}) for asset in assets):
+        out.append("Свечи и два стакана запрашиваются параллельно; их времена не суммируются.")
     out.append("\nБыстрые снимки вокруг подтверждённых виртуальных входов · 7 дней")
     if not rows:
         out.append("Пока нет записанных входов. Задержка до экрана телефона не измеряется.")
@@ -121,14 +132,30 @@ def report(rows, metrics, assets):
     captures = [(row, json.loads(row["frames"])) for row in rows]
     settled = [(row, data) for row, data in captures if row["status"] == "CLOSED"]
     out.append(f"Записей {len(captures)} · с итогом {len(settled)}")
-    for delay in DELAYS:
-        filled = []
-        for row, data in settled:
+    comparisons = []
+    for row, data in settled:
+        won = row["side"].casefold() == row["outcome"].casefold()
+        pnls = {}
+        for delay in DELAYS:
             sim = replay_fill(data, delay)
             if sim:
-                won = row["side"].casefold() == row["outcome"].casefold()
-                filled.append((sim["shares"] if won else 0) - data["stake"])
+                pnls[delay] = (sim["shares"] if won else 0) - data["stake"]
+        comparisons.append((data["stake"], pnls))
+
+    for delay in DELAYS:
+        filled = [pnls[delay] for _, pnls in comparisons if delay in pnls]
         out.append(f"{delay} мс: {len(filled)}/{len(settled)} исполнений" +
                    (f" · P/L ${sum(filled):+.2f}" if filled else ""))
+
+    common = [(stake, pnls) for stake, pnls in comparisons if len(pnls) == len(DELAYS)]
+    out.append(f"\nОдни и те же сигналы · исполнены на всех трёх задержках: {len(common)}/{len(settled)}")
+    if common:
+        staked = sum(stake for stake, _ in common)
+        for delay in DELAYS:
+            total = sum(pnls[delay] for _, pnls in common)
+            out.append(f"{delay} мс: P/L ${total:+.2f} · ROI {total / staked:+.1%}")
+        out.append("Сопоставимая выборка для сравнения цены. Пропущенные сигналы в неё не входят.")
+    else:
+        out.append("Нет общей выборки для сравнения цены.")
     out.append("Нет свежего обновления или комиссии → вход не засчитан. Это модель, не реальные исполнения.")
     return "\n".join(out)

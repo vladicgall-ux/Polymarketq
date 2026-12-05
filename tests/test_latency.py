@@ -71,3 +71,27 @@ def test_result_card_russian_labels_and_brand():
     assert {BRAND, "BTC  /  ВВЕРХ", "ВНИЗ", "РЕЗУЛЬТАТ СДЕЛКИ", "УБЫТОК"} <= set(drawn)
     # A missing glyph in a font maps both Cyrillic characters to the same mask.
     assert bytes(font(22).getmask("Ж")) != bytes(font(22).getmask("Ф"))
+
+
+def test_report_compares_delays_only_on_common_signals():
+    import json
+    from app.execution import simulate_buy
+
+    def row(stake, prices, *, won=True, status="CLOSED"):
+        data = {"frames": [[ms, [[p, 1000]]] for ms, p in prices],
+                "fee_schedule": [0.05, 1], "slippage": .01, "stake": stake,
+                "max_price": .90, "probability": .80, "needed": .06}
+        return dict(frames=json.dumps(data), side="Up", outcome="Up" if won else "Down", status=status)
+
+    both = [(250, .4), (1000, .45), (5000, .5)]
+    rows = [row(20, both), row(10, both, won=False), row(15, [(250, .6)], won=False),
+            row(30, both, status="OPEN")]
+    lines = latency.report(rows, {}, []).splitlines()
+    assert any(line.startswith("250 мс: 3/3 исполнений") for line in lines)
+    assert any(line.startswith("5000 мс: 2/3 исполнений") for line in lines)
+    assert "Одни и те же сигналы · исполнены на всех трёх задержках: 2/3" in lines
+    for delay, price in both:
+        payout = simulate_buy([(price, 1000)], 20, 0, .01, [.05, 1])["shares"]
+        pnl = payout - 30
+        assert f"{delay} мс: P/L ${pnl:+.2f} · ROI {pnl/30:+.1%}" in lines
+    assert "Нет общей выборки" in latency.report([rows[2]], {}, [])

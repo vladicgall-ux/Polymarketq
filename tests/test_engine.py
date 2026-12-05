@@ -600,3 +600,32 @@ def test_fast_paper_saves_confirmed_entry_before_research(tmp_path, monkeypatch)
 
     asyncio.run(go())
     assert events == ["open trade", "event_entry", "calibration probe", "research snapshot"]
+
+
+def test_market_source_timers_are_separate_and_work_on_pause(tmp_path):
+    from app.latency import report
+
+    class ChainlinkMarket(FakeMD):
+        async def event(self, slug):
+            return {**await super().event(slug), "chainlink": True}
+
+    class Oracle:
+        def prices(self, asset, epoch, at):
+            return 100, 100.4
+
+    db = DB(tmp_path / "source-timing.db", 300)
+    db.pause(True)
+    settings = Settings(db)
+    settings.set("assets", "ETH")
+    engine = Engine(db, settings, ChainlinkMarket(), FakeFeed(), AdaptiveStrategy(),
+                    Notes(), Runtime(), chainlink=Oracle())
+    asyncio.run(engine.step(EPOCH + 150))
+    metrics = engine.latency.metrics_snapshot()
+    expected = {"data", "market_meta", "spot_candles", "book_up", "book_down", "oracle_cache"}
+    assert metrics.keys() == {"ETH"} and metrics["ETH"].keys() == expected
+    assert all(len(values) == 1 and values[0] >= 0 for values in metrics["ETH"].values())
+    text = report([], metrics, ["ETH"])
+    for label in ("Gamma или кэш", "свечи/спот", "стакан Up", "стакан Down", "Chainlink (чтение из памяти)"):
+        assert label in text
+    assert "параллельно" in text
+    assert not db.open_trades() and db.state()["paused"] and db.state()["balance"] == 300
