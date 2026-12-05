@@ -38,7 +38,7 @@ async def main():
     spot_stream = BinanceCandles()
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
     groq_enabled = os.getenv("GROQ_SHADOW", "").strip() == "1"
-    groq = GroqReviewer(db, groq_key) if groq_enabled and groq_key else None
+    groq = GroqReviewer(db, groq_key, frame=md.cached_book_frame) if groq_enabled and groq_key else None
     if groq_enabled and not groq:
         logging.warning("Groq PAPER: GROQ_API_KEY не задан, наблюдение выключено")
     engine = Engine(db, settings, md, PriceFeed(md.client, stream=spot_stream),

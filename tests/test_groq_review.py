@@ -67,9 +67,47 @@ def test_groq_same_sample_report_ignores_unavailable_results(tmp_path):
         assert db.record_comparison(slug, "filtered", "BTC", i, "Up", shares, 10)
         db.settle_comparison(slug, "Up" if i != 2 else "Down")
         db.record_groq_review(slug, VERSION, MODEL, decision, "CALM", "TIMEOUT" if i == 3 else "OK",
-                              "", i, 50)
+                              "", i, 50, replay=("{}", 0, 60, .50, "FILLED", .625, 16))
     output = report(db.groq_review_rows(0, VERSION, MODEL), True, 0)
     assert "ответов 2/3" in output and "TIMEOUT: 1" in output
-    assert "База на сигналах с ответом: 2 · ROI +0.0%" in output
-    assert "После фильтра Groq: 1 · ROI +100.0%" in output
+    assert "Исходная цена: 2 · ROI +0.0%" in output
+    assert "После задержки, без фильтра: 2 · ROI -20.0%" in output
+    assert "После задержки, с Groq: 1 · ROI +60.0%" in output
     assert db.state()["balance"] == 300
+
+
+def test_exact_threshold_conflict():
+    from app.groq_review import threshold_conflict
+
+    payload = {"p_model": .55, "edge_after_costs": .06, "seconds_left": 41,
+               "thresholds": {"min_probability": .55, "min_edge": .06, "min_seconds_left": 40}}
+    decision = ("SKIP", "CALM", "BELOW_THRESHOLD", "Не превышен порог.")
+    assert threshold_conflict(decision, payload)
+    assert not threshold_conflict(decision, {**payload, "edge_after_costs": .055})
+    assert not threshold_conflict(("SKIP", "CALM", "UNRELIABLE_SIGNAL", "Риск."), payload)
+
+
+def test_reprice_ignores_pre_response_book_and_uses_first_post_response_price(monkeypatch):
+    from app import groq_review
+
+    monkeypatch.setattr(groq_review, "REPRICE_SECONDS", .15)
+    payload = {"asset": "BTC", "p_model": .8,
+               "thresholds": {"min_edge": .06, "min_seconds_left": 40}}
+    local = {"token": "up", "stake": 10, "slippage": .01, "fee_schedule": (.05, 1),
+             "min_price": .10, "max_price": .90}
+
+    async def go():
+        after = time.monotonic()
+        frames = iter([{"up": (after - 1, [(.40, 100)])},
+                       {"up": (after + .001, [(.60, 100)])}])
+        result = await groq_review.reprice(lambda _: next(frames), payload, local, time.time() + 60, after)
+        assert result[0] == "FILLED"
+        assert result[1] == pytest.approx(.61)
+        assert result[2] < 17
+        costly = await groq_review.reprice(lambda _: {"up": (after + .001, [(.79, 100)])},
+                                          payload, local, time.time() + 60, after)
+        assert costly == ("NO_EDGE_OR_PRICE", .80, None)
+        assert (await groq_review.reprice(None, payload, local, time.time() + 60, after))[0] == "NO_FRESH_BOOK"
+        assert (await groq_review.reprice(None, payload, local, time.time() + 20, after))[0] == "TOO_LATE"
+
+    asyncio.run(go())

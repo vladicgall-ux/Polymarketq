@@ -42,6 +42,10 @@ class DB:
                       "slug TEXT NOT NULL, version TEXT NOT NULL, model TEXT NOT NULL, "
                       "decision TEXT NOT NULL, regime TEXT NOT NULL, reason_code TEXT NOT NULL, reason TEXT NOT NULL, "
                       "reviewed_ts INTEGER NOT NULL, latency_ms INTEGER NOT NULL, PRIMARY KEY(slug, version, model))")
+            c.execute("CREATE TABLE IF NOT EXISTS groq_replays ("
+                      "slug TEXT NOT NULL, version TEXT NOT NULL, model TEXT NOT NULL, snapshot TEXT NOT NULL, "
+                      "conflict INTEGER NOT NULL, total_ms INTEGER NOT NULL, input_entry REAL, "
+                      "status TEXT NOT NULL, replay_entry REAL, replay_shares REAL, PRIMARY KEY(slug, version, model))")
             c.execute("CREATE TABLE IF NOT EXISTS market_log ("
                       "slug TEXT NOT NULL, asset TEXT NOT NULL, end_ts INTEGER NOT NULL, bucket INTEGER NOT NULL, "
                       "observed_ms INTEGER NOT NULL, p_up REAL NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(slug,bucket))")
@@ -167,15 +171,20 @@ class DB:
             return c.execute("INSERT OR IGNORE INTO paper_comparison VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
                              (slug, variant, asset, end_ts, side, shares, stake)).rowcount == 1
 
-    def record_groq_review(self, *values):
+    def record_groq_review(self, *values, replay=None):
         with self._tx() as c:
-            c.execute("INSERT OR IGNORE INTO groq_reviews VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
+            added = c.execute("INSERT OR IGNORE INTO groq_reviews VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
+            if added.rowcount == 1 and replay is not None:
+                c.execute("INSERT INTO groq_replays VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (*values[:3], *replay))
 
     def groq_review_rows(self, since, version, model):
         with self._ro() as c:
             return c.execute(
-                "SELECT p.asset, p.stake, p.pnl, g.decision, g.reason_code, g.reason "
+                "SELECT p.asset, p.stake, p.pnl, g.decision, g.reason_code, g.reason, "
+                "CASE WHEN p.pnl IS NOT NULL THEN (p.pnl + p.stake) > 0 END AS won, "
+                "x.conflict, x.total_ms, x.status AS reprice_status, x.replay_shares, x.input_entry, x.replay_entry "
                 "FROM groq_reviews g JOIN paper_comparison p ON p.slug=g.slug AND p.variant='filtered' "
+                "LEFT JOIN groq_replays x ON x.slug=g.slug AND x.version=g.version AND x.model=g.model "
                 "WHERE g.reviewed_ts>=? AND g.version=? AND g.model=? ORDER BY p.end_ts, p.slug",
                 (since, version, model),
             ).fetchall()

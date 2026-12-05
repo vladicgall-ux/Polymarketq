@@ -357,9 +357,12 @@ class Engine:
                     "seconds_left": round(snap.left, 3), "volatility_regime": snap.regime,
                     "quote_age_ms": age, "market_fee_known": cfg.get("fee_schedule") is not None,
                     "p_model": decision.p, "break_even": fill["break_even"], "depth_ok": True,
+                    "edge_after_costs": decision.p - fill["break_even"],
                     "thresholds": {"min_probability": cfg["min_model_probability"],
                                    "min_edge": decision.need, "min_seconds_left": cfg["min_seconds_left"]},
-                }, end)
+                }, end, local={"token": decision.token, "stake": 10.0, "entry": fill["entry"],
+                               "fee_schedule": cfg.get("fee_schedule"), "slippage": cfg["slippage"],
+                               "min_price": cfg["min_price"], "max_price": cfg["max_price"]})
 
     @staticmethod
     def confirmed(previous, slug, token, now, fingerprint=None):

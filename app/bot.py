@@ -245,10 +245,22 @@ class TelegramUI:
 
         @d.message(Command("groq"))
         async def groq_report(m: Message):
-            rows = await asyncio.to_thread(self.db.groq_review_rows, int(time.time()) - 7 * 86400,
-                                           groq_review.VERSION, groq_review.MODEL)
-            output = groq_review.report(rows, self.groq is not None, self.groq.dropped if self.groq else 0)
-            await m.answer(html.escape(output))
+            since = int(time.time()) - 7 * 86400
+            rows, old = await asyncio.gather(
+                asyncio.to_thread(self.db.groq_review_rows, since, groq_review.VERSION, groq_review.MODEL),
+                asyncio.to_thread(self.db.groq_review_rows, since, "paper-v1", groq_review.MODEL),
+            )
+            output = groq_review.report(rows, self.groq is not None,
+                                        self.groq.dropped if self.groq else 0, legacy_count=len(old))
+            chunk = ""
+            for line in output.splitlines(keepends=True):
+                escaped = html.escape(line)
+                if chunk and len(chunk) + len(escaped) > 3700:
+                    await m.answer(chunk)
+                    chunk = ""
+                chunk += escaped
+            if chunk:
+                await m.answer(chunk)
 
         @d.message(Command("latency"))
         async def latency_report(m: Message):

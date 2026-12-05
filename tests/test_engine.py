@@ -453,7 +453,10 @@ def test_groq_reviews_while_paper_paused_without_blocking_settlement(tmp_path):
                                   "reason_code": "UNRELIABLE_SIGNAL", "reason_ru": "Риск сигнала."})
             return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
-        worker = GroqReviewer(db, "test-secret", transport=httpx.MockTransport(handler))
+        def fresh_book(_):
+            return {"U": (time.monotonic(), [(.62, 1000)])}
+
+        worker = GroqReviewer(db, "test-secret", transport=httpx.MockTransport(handler), frame=fresh_book)
         eng = Engine(db, cfg, md, FakeFeed(), AdaptiveStrategy(), Notes(), Runtime(), groq=worker)
         task = asyncio.create_task(worker.run())
         try:
@@ -470,6 +473,9 @@ def test_groq_reviews_while_paper_paused_without_blocking_settlement(tmp_path):
                 while not (rows := db.groq_review_rows(0, VERSION, MODEL)):
                     await asyncio.sleep(.01)
             assert len(requests) == 1 and rows[0]["decision"] == "SKIP" and rows[0]["pnl"] > 0
+            assert rows[0]["reprice_status"] == "FILLED"
+            assert rows[0]["replay_entry"] == pytest.approx(.63)
+            assert rows[0]["replay_entry"] > rows[0]["input_entry"]
             req = requests[0]
             sent = json.loads(req.content)
             assert req.url.host == "api.groq.com" and req.headers["authorization"] == "Bearer test-secret"
