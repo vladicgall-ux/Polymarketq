@@ -12,7 +12,7 @@ SHADOW_STAKE = 10.0
 
 
 def pack_snapshot(*, open_price, spot, sigma, source, up_asks, down_asks, cfg,
-                  elapsed, acquisition_ms, event_ms, blocked, book_seen_ms=None, binance_flow=None):
+                  elapsed, acquisition_ms, event_ms, blocked, book_seen_ms=None, binance_flow=None, btc_impulse_bps=None):
     # Store only top ten levels per side; shadow fills still use the full book.
     payload = {
         "open_price": open_price, "spot": spot, "sigma_per_sec": sigma, "source": source,
@@ -23,6 +23,8 @@ def pack_snapshot(*, open_price, spot, sigma, source, up_asks, down_asks, cfg,
     }
     if binance_flow is not None:
         payload["binance_flow"] = binance_flow
+    if btc_impulse_bps is not None:
+        payload["btc_impulse_bps"] = btc_impulse_bps
     return json.dumps(payload, separators=(",", ":"))
 
 

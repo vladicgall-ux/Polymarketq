@@ -4,7 +4,7 @@ import math
 from . import edge, oracle_learning as learning
 
 
-def snapshot(window):
+def snapshot(window, *, with_btc=False):
     for i, row in enumerate(window):
         f = row["features"]
         flow = f.get("binance_flow")
@@ -23,7 +23,13 @@ def snapshot(window):
         up_ask, down_ask = min(up)[0], min(down)[0]
         market = up_ask / (up_ask + down_ask)
         activity = min(math.log1p(count) / 5, 1)
-        return i, row, market, (1., imbalance, imbalance * activity, imbalance * abs(2 * market - 1))
+        features = (1., imbalance, imbalance * activity, imbalance * abs(2 * market - 1))
+        if with_btc:
+            impulse = f.get("btc_impulse_bps")
+            if not isinstance(impulse, (int, float)) or not math.isfinite(impulse):
+                continue
+            features += (learning.clip(impulse / 5, 2),)
+        return i, row, market, features
     return None
 
 
@@ -46,4 +52,33 @@ def report(windows):
     misses = flow["forward_misses"]
     if misses:
         lines.append("Пропуски: " + "; ".join(f"{r}: {n}" for r, n in misses.most_common()) + ".")
+    return lines
+
+
+def btc_snapshot(window):
+    return snapshot(window, with_btc=True)
+
+
+def btc_report(windows):
+    n, checked, results = learning.evaluate(
+        windows, snapshot_fn=btc_snapshot, forward_since=0, baseline_features=4)
+    lines = [f"ETH · импульс BTC · пригодных окон: {n} · проверка: {checked}."]
+    if checked < learning.MIN_TEST:
+        lines.append(f"Нужно {learning.MIN_TRAIN} ранних закрытых окон и {learning.MIN_TEST} следующих.")
+        return lines
+    base, candidate = [m["brier"] / checked for m in results]
+    lines.append(f"Brier: стакан + поток ETH {base:.4f} · с BTC {candidate:.4f} "
+                 f"· разница {candidate - base:+.4f} (меньше лучше).")
+    lines.append("Симуляция: $10, 5 с/+2¢ сверх базового проскальзывания, с комиссией.")
+    for name, result in zip(("Без BTC", "С BTC"), results):
+        pnls = result["forward_pnl"]
+        text = f"{name}: {len(pnls)}/{result['forward_signals']} входов"
+        if pnls:
+            total = peak = drawdown = 0.0
+            for pnl in pnls:
+                total += pnl
+                peak = max(peak, total)
+                drawdown = max(drawdown, peak - total)
+            text += f" · P/L ${total:+.2f} · ROI {total/(edge.STAKE*len(pnls)):+.1%} · просадка ${drawdown:.2f}"
+        lines.append(text)
     return lines

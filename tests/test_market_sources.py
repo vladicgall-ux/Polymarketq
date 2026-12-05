@@ -179,3 +179,21 @@ def test_prefetch_warms_next_book_without_retiring_current(monkeypatch):
             await md.close()
 
     asyncio.run(go())
+
+
+def test_btc_impulse_is_bounded_in_time_and_rejects_stale_or_interrupted_stream():
+    import math
+    import pytest
+    def message(stamp, price):
+        return {"data": {"s": "BTCUSDT", "E": stamp * 1000, "k": {
+            "i": "1m", "t": 120000, "o": "100", "c": str(price), "x": False,
+        }}}
+
+    stream = BinanceCandles()
+    for stamp in range(120, 131, 2):
+        stream.ingest(message(stamp, 100 + (stamp - 120) / 100))
+    stream.ingest(message(140, 180))  # Not yet available at the snapshot time.
+    stream.ingest(message(128, 200))  # Out of order; must not replace the series.
+    assert stream.btc_impulse(131) == pytest.approx(10000 * math.log(1.001))
+    assert stream.btc_impulse(134) is None
+    assert stream.btc_impulse(141) is None

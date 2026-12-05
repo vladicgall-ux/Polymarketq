@@ -81,17 +81,18 @@ def predict(offset, x, weights, *, limited=True):
 
 def fit(training):
     # Logistic residual on top of fixed market log-odds. Shrink toward no correction.
-    weights = [0.0] * 4
     if len(training) < MIN_TRAIN:
         return None
+    width = len(training[0][1])
+    weights = [0.0] * width
     count = len(training)
     for _ in range(24):
         grad = [RIDGE * w for w in weights]
         for offset, x, won in training:
             err = (predict(offset, x, weights, limited=False) - won) / count
-            for j in range(4):
+            for j in range(width):
                 grad[j] += err * x[j]
-        for j in range(4):
+        for j in range(width):
             weights[j] = clip(weights[j] - .40 * grad[j], 1)
     return tuple(weights)
 
@@ -109,7 +110,8 @@ def weights_as_of(windows, now):
     return fit([item[2:] for item in sorted(samples)[-TRAIN_LIMIT:]])
 
 
-def evaluate(windows, *, forward_since=None, snapshot_fn=snapshot, candidate_gate=None):
+def evaluate(windows, *, forward_since=None, snapshot_fn=snapshot, candidate_gate=None,
+             baseline_features=None):
     samples = []
     for window in windows:
         found = snapshot_fn(window)
@@ -129,7 +131,7 @@ def evaluate(windows, *, forward_since=None, snapshot_fn=snapshot, candidate_gat
             metrics["forward_misses"] = Counter()
     checked = index = 0
     cohort = ()
-    weights = None
+    weights = baseline_weights = None
     for stamp, _, slug, market, x, won, window, i in samples:
         while index < len(resolved) and (resolved[index][1] + 1) * 1000 <= stamp:
             index += 1
@@ -140,12 +142,18 @@ def evaluate(windows, *, forward_since=None, snapshot_fn=snapshot, candidate_gat
         ))))
         if earlier != cohort:
             cohort = earlier
-            weights = fit([(market_logit(v[3]), v[4], v[5]) for v in cohort])
+            training = [(market_logit(v[3]), v[4], v[5]) for v in cohort]
+            weights = fit(training)
+            if baseline_features is not None:
+                baseline_weights = fit([(logit, x[:baseline_features], y) for logit, x, y in training])
         if weights is None:
             continue
         checked += 1
         forward = forward_since is not None and window[i]["end_ts"] - edge.WINDOW_SECONDS >= forward_since
-        for variant, (prob, metrics) in enumerate(zip((market, predict(market_logit(market), x, weights)), scores)):
+        logit = market_logit(market)
+        baseline = (predict(logit, x[:baseline_features], baseline_weights)
+                    if baseline_weights is not None else market)
+        for variant, (prob, metrics) in enumerate(zip((baseline, predict(logit, x, weights)), scores)):
             loss = (prob - won) ** 2
             metrics["brier"] += loss
             if forward:

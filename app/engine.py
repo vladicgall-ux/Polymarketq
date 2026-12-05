@@ -303,6 +303,9 @@ class Engine:
 
         if asset == "ETH" and self.eth_flow is not None:
             details["binance_flow"] = self.eth_flow.snapshot(observed)
+            impulse = getattr(self.feed, "btc_impulse", None)
+            if details["binance_flow"] is not None and impulse is not None:
+                details["btc_impulse_bps"] = impulse(observed)
 
         for b in reversed(PROBE_BUCKETS):
             if b <= elapsed < b + 40:

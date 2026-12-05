@@ -153,6 +153,7 @@ def summarize(path, now, assets, *, return_weights=False):
             out.extend(oracle_learning.report(windows, forward_since=forward_since))
             if asset == "ETH":
                 out.extend(flow_learning.report(windows))
+                out.extend(flow_learning.btc_report(windows))
             if return_weights and asset == "ETH":
                 weights = oracle_learning.weights_as_of(windows, now)
     out.append("\nСтавка $10 на сигнал. Не симуляция портфеля; сделки и пауза не меняются.")

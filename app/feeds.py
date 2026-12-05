@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import time
+from collections import deque
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
@@ -22,6 +23,7 @@ log = logging.getLogger(__name__)
 class BinanceCandles:
     def __init__(self, on_update=None):
         self.candles = {}
+        self._btc_ticks = deque(maxlen=32)
         self.on_update = on_update
 
     def ingest(self, message):
@@ -35,6 +37,12 @@ class BinanceCandles:
             return
         if candle.get("i") != "1m" or not all(math.isfinite(p) and p > 0 for p in (opening, close)):
             return
+        if asset == "BTC" and (not self._btc_ticks or ts > self._btc_ticks[-1][0]):
+            tick = (ts, close)
+            if self._btc_ticks and int(ts) == int(self._btc_ticks[-1][0]):
+                self._btc_ticks[-1] = tick
+            else:
+                self._btc_ticks.append(tick)
         rows = self.candles.setdefault(asset, {})
         if minute not in rows or ts >= rows[minute][0]:
             previous = rows.get(minute)
@@ -43,6 +51,21 @@ class BinanceCandles:
                 self.on_update(asset)
         for old in [old for old in rows if old < max(rows) - 120]:
             del rows[old]
+
+    def btc_impulse(self, now):
+        """BTC log return in basis points, ~10 seconds on fresh, ordered spot updates."""
+        latest = next((tick for tick in reversed(self._btc_ticks) if tick[0] <= now), None)
+        if latest is None or now - latest[0] > 3:
+            return None
+        target = latest[0] - 10
+        prior = next((tick for tick in reversed(self._btc_ticks) if tick[0] <= target), None)
+        if prior is None or target - prior[0] > 3:
+            return None
+        # Reject a stalled stream within the lookback, not just at its endpoints.
+        stamps = [ts for ts, _ in self._btc_ticks if prior[0] <= ts <= latest[0]]
+        if any(b - a > 4 for a, b in zip(stamps, stamps[1:])):
+            return None
+        return 10_000 * (math.log(latest[1]) - math.log(prior[1]))
 
     def merge(self, asset, history, now):
         minute = int(now) // 60 * 60
@@ -71,6 +94,7 @@ class BinanceCandles:
                         delay = 1
             except (OSError, WebSocketException, ValueError, TypeError, AttributeError) as exc:
                 self.candles.clear()
+                self._btc_ticks.clear()
                 log.warning("Binance WebSocket: REST fallback (%s)", type(exc).__name__)
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60)
@@ -109,6 +133,9 @@ class PriceFeed:
         self.ttl = ttl
         self._cache = {}
         self.stream = stream
+
+    def btc_impulse(self, now):
+        return self.stream.btc_impulse(now) if self.stream else None
 
     async def klines(self, asset: str):
         hit = self._cache.get(asset)
