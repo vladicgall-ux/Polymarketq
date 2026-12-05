@@ -109,7 +109,7 @@ def weights_as_of(windows, now):
     return fit([item[2:] for item in sorted(samples)[-TRAIN_LIMIT:]])
 
 
-def evaluate(windows, *, forward_since=None, snapshot_fn=snapshot):
+def evaluate(windows, *, forward_since=None, snapshot_fn=snapshot, candidate_gate=None):
     samples = []
     for window in windows:
         found = snapshot_fn(window)
@@ -145,11 +145,13 @@ def evaluate(windows, *, forward_since=None, snapshot_fn=snapshot):
             continue
         checked += 1
         forward = forward_since is not None and window[i]["end_ts"] - edge.WINDOW_SECONDS >= forward_since
-        for prob, metrics in zip((market, predict(market_logit(market), x, weights)), scores):
+        for variant, (prob, metrics) in enumerate(zip((market, predict(market_logit(market), x, weights)), scores)):
             loss = (prob - won) ** 2
             metrics["brier"] += loss
             if forward:
                 metrics["forward_losses"].append(loss)
+            if variant and candidate_gate is not None and not candidate_gate(window[i], market):
+                continue
             signal = edge.select_signal(window[i], lambda _: prob)
             if signal is None:
                 continue

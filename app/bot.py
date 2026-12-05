@@ -29,7 +29,7 @@ LOSS_STREAK_WARNING = "Авто-пауза может искажать тест.
 COMMANDS = [("status", "Состояние и рынки"), ("balance", "Баланс и equity"), ("stats", "Статистика"),
             ("trades", "Последние сделки"), ("open", "Открытые позиции"), ("calibration", "Качество модели"),
             ("timing", "Ранний и обычный вход"), ("edge", "Проверка доходности PAPER"), ("latency", "Скорость данных и уведомлений"),
-            ("adapt", "Фильтр риска ETH PAPER"), ("ethfast", "Тест ETH после задержки"), ("learn", "Самообучение стратегии PAPER"), ("groq", "Сравнение с фильтром Groq"), ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
+            ("adapt", "Фильтр риска ETH PAPER"), ("ethfast", "Тест ETH после задержки"), ("learn", "Самообучение стратегии PAPER"), ("groq", "Сравнение с фильтром Groq"), ("lab", "Эксперименты Groq PAPER"), ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
             ("pause", "Остановить торговлю"), ("resume", "Возобновить торговлю"), ("help", "Справка")]
 
 
@@ -80,6 +80,7 @@ class TelegramUI:
         self.db, self.settings, self.rt = db, settings, rt
         self.latency = None
         self.groq = None
+        self.lab = None
         self.learner = None
         self.eth_fast = None
         self.price_source = BINANCE_WARNING
@@ -300,6 +301,28 @@ class TelegramUI:
                 chunk += escaped
             if chunk:
                 await m.answer(chunk)
+
+        @d.message(Command("lab"))
+        async def lab_status(m: Message):
+            if self.lab is None:
+                return await m.answer("Лаборатория выключена. Нужны Groq и ETH в настройках при запуске.")
+            await m.answer(html.escape(await self.lab.status()))
+
+        @d.message(Command("lab_approve", "lab_stop"))
+        async def lab_decision(m: Message, command: CommandObject):
+            if self.lab is None:
+                return await m.answer("Лаборатория не запущена.")
+            raw = (command.args or "").strip()
+            if not (raw.isascii() and raw.isdecimal() and len(raw) <= 12):
+                return await m.answer("Укажи номер: /lab_approve 1 или /lab_stop 1.")
+            ident = int(raw)
+            if command.command.lower() == "lab_approve":
+                accepted = await asyncio.to_thread(self.lab.store.approve, ident, int(time.time()))
+                return await m.answer(
+                    f"Тест #{ident} одобрен. Начнётся со следующего окна ETH. Пауза и баланс не меняются."
+                    if accepted else "Этот тест не ждёт одобрения. Проверь /lab.")
+            stopped = await asyncio.to_thread(self.lab.store.stop, ident)
+            await m.answer(f"Тест #{ident} остановлен." if stopped else "Нет такого активного предложения или теста.")
 
         @d.message(Command("latency"))
         async def latency_report(m: Message):

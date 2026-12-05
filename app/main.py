@@ -18,6 +18,7 @@ from .paper_learning import PaperLearner
 from .groq_review import GroqReviewer
 from .runtime import Runtime
 from .settings import Settings
+from .strategy_lab import StrategyLab
 from .strategy import AdaptiveStrategy
 
 
@@ -72,6 +73,9 @@ async def main():
         tasks.append(asyncio.create_task(eth_flow.run()))
     if groq:
         tasks.append(asyncio.create_task(groq.run()))
+        if "ETH" in settings.get("assets").split(",") and os.getenv("GROQ_LAB", "1").strip() != "0":
+            ui.lab = StrategyLab(db, groq_key, ui.notify)
+            tasks.append(asyncio.create_task(ui.lab.run()))
     if chainlink:
         chainlink.on_update = engine.market_updated
         tasks.append(asyncio.create_task(chainlink.run()))
