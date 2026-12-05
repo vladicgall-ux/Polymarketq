@@ -149,7 +149,8 @@ def summarize(path, now, assets, *, return_weights=False):
                             drawdown = max(drawdown, peak - total)
                         out.append(f"{label}: {len(values)} входов · убытков {losses} · "
                                    f"ROI {total/(edge.STAKE*len(values)):+.1%} · просадка ${drawdown:.2f}")
-            out.extend(oracle_learning.report(windows))
+            forward_since = oracle_learning.ETH_FORWARD_START if asset == "ETH" else None
+            out.extend(oracle_learning.report(windows, forward_since=forward_since))
             if return_weights and asset == "ETH":
                 weights = oracle_learning.weights_as_of(windows, now)
     out.append("\nСтавка $10 на сигнал. Не симуляция портфеля; сделки и пауза не меняются.")

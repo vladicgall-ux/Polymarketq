@@ -105,23 +105,39 @@ def select_signal(row, adjusted, *, strict=False):
 
 
 def replay(window, signal_index, side, probability, delay, adverse, *, strict=False):
+    pnl, _ = replay_outcome(window, signal_index, side, probability, delay, adverse, strict=strict)
+    return pnl
+
+
+def replay_outcome(window, signal_index, side, probability, delay, adverse, *, strict=False):
+    """Same execution rules as /edge, with the first observed reason for a miss."""
     signal = window[signal_index]
     ts = signal["observed_ms"]
     target = ts + delay * 1000
     candidate = signal if delay == 0 else next(
         (r for r in window[signal_index + 1:] if r["observed_ms"] >= target), None)
-    if candidate is None or candidate["observed_ms"] > target + 7000 or not in_entry_window(candidate, strict):
-        return None
+    if candidate is None or candidate["observed_ms"] > target + 7000:
+        return None, "нет снимка в срок"
+    if not in_entry_window(candidate, strict):
+        return None, "снимок вне окна входа или непригоден"
     if not quote_is_fresh(candidate, side, not_before=target if delay else None):
-        return None
+        return None, "нет свежего стакана после задержки"
+    if fee_schedule(candidate) is None:
+        return None, "нет известной комиссии"
+    if candidate["features"].get("spot_guard") is not False:
+        return None, "спот-фильтр или нет его замера"
     sim = fill(candidate, side, BASE_SLIP + adverse)
-    if not sim or sim["entry"] > 0.90 or probability - sim["break_even"] < (STRICT_MIN_EDGE if strict else MIN_EDGE):
-        return None
+    if not sim:
+        return None, "нет исполнимой глубины по этой цене"
+    if sim["entry"] > 0.90:
+        return None, "цена выше лимита"
+    if probability - sim["break_even"] < (STRICT_MIN_EDGE if strict else MIN_EDGE):
+        return None, "эдж после расходов ниже порога"
     won = candidate["winner"].lower() == side
-    return (sim["shares"] if won else 0) - STAKE
+    return (sim["shares"] if won else 0) - STAKE, None
 
 
-def evaluate(windows):
+def evaluate(windows, *, on_strict_miss=None):
     # Split by whole market windows, ordered in time, not by individual snapshots.
     windows = sorted((w for w in windows if w), key=lambda w: (w[0]["end_ts"], w[0]["slug"]))
     cut = len(windows) * 3 // 5
@@ -178,7 +194,9 @@ def evaluate(windows):
                 else:
                     signals += 1
                 for scenario in EDGE_SCENARIOS:
-                    pnl = replay(window, index, side, chance, *scenario, strict=strict)
+                    pnl, reason = replay_outcome(window, index, side, chance, *scenario, strict=strict)
+                    if strict and reason is not None and on_strict_miss is not None:
+                        on_strict_miss(scenario, reason)
                     if pnl is not None:
                         records[scenario].append((row["known_ts"], row["slug"], pnl))
                 break
@@ -215,6 +233,21 @@ def edge_verdict(records, interval):
     return "эдж не подтверждён"
 
 
+def load_windows(db, now, asset):
+    rows = db.execute(
+        "WITH recent AS (SELECT o.* FROM market_log_outcomes o JOIN market_log f "
+        "ON f.slug=o.slug AND f.asset=? WHERE o.end_ts>=? AND o.known_ts<=? "
+        "GROUP BY o.slug ORDER BY o.end_ts DESC, o.slug LIMIT ?) "
+        "SELECT l.*, r.winner, r.known_ts FROM recent r JOIN market_log l ON l.slug=r.slug "
+        "ORDER BY l.end_ts, l.slug, l.observed_ms",
+        (asset, now - LOOKBACK_DAYS * 86400, now, MAX_WINDOWS),
+    )
+    windows = []
+    for _, group in groupby(rows, key=lambda row: row["slug"]):
+        windows.append([{**dict(row), "features": json.loads(row["snapshot"])} for row in group])
+    return windows
+
+
 def report(db_path, now, assets):
     uri = Path(db_path).resolve().as_uri() + "?mode=ro"
     out = [f"/edge · проверка PAPER за {LOOKBACK_DAYS} дней",
@@ -224,17 +257,7 @@ def report(db_path, now, assets):
     with closing(sqlite3.connect(uri, uri=True, timeout=1.5)) as db:
         db.row_factory = sqlite3.Row
         for asset in assets:
-            rows = db.execute(
-                "WITH recent AS (SELECT o.* FROM market_log_outcomes o JOIN market_log f "
-                "ON f.slug=o.slug AND f.asset=? WHERE o.end_ts>=? AND o.known_ts<=? "
-                "GROUP BY o.slug ORDER BY o.end_ts DESC, o.slug LIMIT ?) "
-                "SELECT l.*, r.winner, r.known_ts FROM recent r JOIN market_log l ON l.slug=r.slug "
-                "ORDER BY l.end_ts, l.slug, l.observed_ms",
-                (asset, now - LOOKBACK_DAYS * 86400, now, MAX_WINDOWS),
-            )
-            windows = []
-            for _, group in groupby(rows, key=lambda row: row["slug"]):
-                windows.append([{**dict(row), "features": json.loads(row["snapshot"])} for row in group])
+            windows = load_windows(db, now, asset)
             result = evaluate(windows)
             out.append(f"\n{asset} · закрытых рынков: {len(windows)}")
             if not result or "scores" not in result:

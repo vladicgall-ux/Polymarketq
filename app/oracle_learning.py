@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from datetime import datetime, timezone
 
 from . import edge
 
@@ -12,6 +13,8 @@ MIN_PAST_SECONDS = 5
 MAX_PAST_SECONDS = 30
 RIDGE = .08
 MAX_LOG_ODDS_CORRECTION = .90
+# Pre-registered start for the ETH forward cohort; do not move after seeing results.
+ETH_FORWARD_START = int(datetime(2026, 12, 5, 10, tzinfo=timezone.utc).timestamp())
 
 
 def clip(value, bound):
@@ -104,7 +107,7 @@ def weights_as_of(windows, now):
     return fit([item[2:] for item in sorted(samples)[-TRAIN_LIMIT:]])
 
 
-def evaluate(windows):
+def evaluate(windows, *, forward_since=None):
     samples = []
     for window in windows:
         found = snapshot(window)
@@ -116,6 +119,11 @@ def evaluate(windows):
     samples.sort(key=lambda v: (v[0], v[2]))
     resolved = sorted(samples, key=lambda v: (v[1], v[2]))
     scores = [{"brier": 0.0, "signals": 0, "scenarios": {k: [] for k in edge.SCENARIOS}} for _ in range(2)]
+    if forward_since is not None:
+        for metrics in scores:
+            metrics["forward_losses"] = []
+            metrics["forward_pnl"] = []
+            metrics["forward_signals"] = 0
     checked = index = 0
     cohort = ()
     weights = None
@@ -130,13 +138,22 @@ def evaluate(windows):
         if weights is None:
             continue
         checked += 1
+        forward = forward_since is not None and window[i]["end_ts"] - edge.WINDOW_SECONDS >= forward_since
         for prob, metrics in zip((market, predict(market_logit(market), x, weights)), scores):
-            metrics["brier"] += (prob - won) ** 2
+            loss = (prob - won) ** 2
+            metrics["brier"] += loss
+            if forward:
+                metrics["forward_losses"].append(loss)
             signal = edge.select_signal(window[i], lambda _: prob)
             if signal is None:
                 continue
             _, side, chance = signal
             metrics["signals"] += 1
+            if forward:
+                metrics["forward_signals"] += 1
+                pnl = edge.replay(window, i, side, chance, *edge.PRIMARY_SCENARIO)
+                if pnl is not None:
+                    metrics["forward_pnl"].append(pnl)
             for scenario, outcomes in metrics["scenarios"].items():
                 pnl = edge.replay(window, i, side, chance, *scenario)
                 if pnl is not None:
@@ -144,11 +161,36 @@ def evaluate(windows):
     return len(samples), checked, scores
 
 
-def report(windows):
-    total, checked, results = evaluate(windows)
+def forward_report(results, since):
+    market, corrected = results
+    losses_market = market["forward_losses"]
+    losses_corrected = corrected["forward_losses"]
+    count = len(losses_market)
+    stamp = datetime.fromtimestamp(since, tz=timezone.utc).strftime("%d.%m %H:%M UTC")
+    lines = [f"ETH · новые окна с {stamp} · парных прогнозов: {count}"]
+    if count < MIN_TEST:
+        lines.append(f"Мало новых окон ({count}/{MIN_TEST}), вывода нет.")
+    else:
+        baseline = sum(losses_market) / count
+        candidate = sum(losses_corrected) / count
+        lines.append(f"Brier: стакан {baseline:.4f} · стакан + Chainlink {candidate:.4f} "
+                     f"· разница {candidate - baseline:+.4f} (меньше лучше).")
+    lines.append("Исполнение: 5 с/+2¢ сверх базового проскальзывания, с комиссией.")
+    for name, result in zip(("Стакан", "Стакан + Chainlink"), results):
+        pnls = result["forward_pnl"]
+        text = f"{name}: {len(pnls)}/{result['forward_signals']} входов"
+        if pnls:
+            text += f" · P/L ${sum(pnls):+.2f} · ROI {sum(pnls)/(edge.STAKE*len(pnls)):+.1%}"
+        lines.append(text)
+    return lines
+
+
+def report(windows, *, forward_since=None):
+    total, checked, results = evaluate(windows, forward_since=forward_since)
     lines = [f"Chainlink · годных окон {total} · проверка {checked}."]
     if checked < MIN_TEST:
-        return lines + [f"Мало данных: нужно {MIN_TRAIN} ранних окон и ≥{MIN_TEST} проверочных."]
+        lines.append(f"Мало данных: нужно {MIN_TRAIN} ранних окон и ≥{MIN_TEST} проверочных.")
+        return lines if forward_since is None else lines + forward_report(results, forward_since)
     for name, result in zip(("Стакан на тех же окнах", "Стакан + Chainlink"), results):
         lines.append(f"{name}: ошибка {result['brier']/checked:.3f} · сигналов {result['signals']}.")
         for (delay, adverse), rows in result["scenarios"].items():
@@ -163,4 +205,4 @@ def report(windows):
                 losses = sum(pnl < 0 for pnl in pnl_values)
                 label += f" · убытков {losses} · P/L ${total:+.2f} · ROI {total/(edge.STAKE*len(rows)):+.1%} · просадка ${drawdown:.2f}"
             lines.append(label)
-    return lines
+    return lines if forward_since is None else lines + forward_report(results, forward_since)

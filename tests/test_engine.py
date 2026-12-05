@@ -552,3 +552,51 @@ def test_loss_streak_advice_shown_in_both_handlers_without_changing_pause(tmp_pa
             await ui.bot.session.close()
 
     asyncio.run(go())
+
+
+def test_fast_paper_saves_confirmed_entry_before_research(tmp_path, monkeypatch):
+    import time
+
+    class MovingFeed(FakeFeed):
+        price = 100.4
+
+        async def klines(self, asset):
+            rows = await super().klines(asset)
+            rows[-1]["c"] = self.price
+            return rows
+
+    db, feed, notes = DB(tmp_path / "fast-entry.db", 300), MovingFeed(), Notes()
+    settings = Settings(db)
+    settings.set("assets", "BTC")
+    eng = Engine(db, settings, FakeMD(), feed, AdaptiveStrategy(), notes, Runtime())
+    eng._fast_mode = True
+    events = []
+    real_observe = eng._timing.observe
+    real_probe = db.record_probe
+    real_open = db.open_trade
+    real_latency = eng.latency.observe
+
+    def track(name, call):
+        def do(*args, **kwargs):
+            events.append(name)
+            return call(*args, **kwargs)
+        return do
+
+    monkeypatch.setattr(eng._timing, "observe", track("research snapshot", real_observe))
+    monkeypatch.setattr(db, "record_probe", track("calibration probe", real_probe))
+    monkeypatch.setattr(db, "open_trade", track("open trade", real_open))
+    monkeypatch.setattr(eng.latency, "observe", lambda asset, name, ms: real_latency(asset, name, ms)
+                        if name != "event_entry" else events.append(name))
+    monkeypatch.setattr(eng.latency, "capture", lambda *args: None)
+
+    async def go():
+        await eng.step(EPOCH + 149, updates={"BTC": time.monotonic()})
+        assert not db.open_trades()
+        events.clear()
+        feed.price = 100.41
+        await eng.step(EPOCH + 150, updates={"BTC": time.monotonic()})
+        assert len(db.open_trades()) == 1
+        assert eng._entry_messages.qsize() == 1 and not notes.msgs
+
+    asyncio.run(go())
+    assert events == ["open trade", "event_entry", "calibration probe", "research snapshot"]

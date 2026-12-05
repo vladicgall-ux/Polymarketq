@@ -106,7 +106,7 @@ def replay_fill(data, delay):
 def report(rows, metrics, assets):
     out = ["Задержка PAPER · медиана / p95"]
     labels = {"queue": "очередь события", "data": "данные", "model": "расчёт модели",
-              "db": "запись сделки", "result": "конец → подтверждённый итог",
+              "db": "запись сделки", "event_entry": "событие → запись входа PAPER", "result": "конец → подтверждённый итог",
               "telegram": "итог → приём Telegram"}
     for asset in assets:
         out.append(asset)

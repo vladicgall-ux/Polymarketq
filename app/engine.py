@@ -278,16 +278,6 @@ class Engine:
                                f" · {'Chainlink' if oracle else kl[-1].get('source', 'спот REST')}"
                                f" · комиссия {'Gamma' if cfg['fee_schedule'] is not None else 'по настройке'}")
 
-        for b in reversed(PROBE_BUCKETS):
-            if b <= elapsed < b + 40:
-                key = (slug, b)
-                if key not in self._saved_probes:
-                    self.db.record_probe({"slug": slug, "asset": asset, "bucket": b, "ts": int(now),
-                                          "end_ts": epoch + config.WINDOW_SECONDS, "p_up": p_up,
-                                          "up_ask": up_ask, "down_ask": dn_ask})
-                    self._saved_probes.add(key)
-                break
-
         snap = Snapshot(asset, slug, p_up, elapsed, left, regime, meta["outcomes"][ui], up_tok, up_ask,
                         meta["outcomes"][di], dn_tok, dn_ask)
         fingerprint = (op, price, tuple(up_asks), tuple(dn_asks)) if self._fast_mode else None
@@ -299,6 +289,21 @@ class Engine:
                    "book_seen_ms": {"up": book_seen(up_tok), "down": book_seen(dn_tok)},
                    "event_ms": None if received is None else round((time.monotonic() - received) * 1000)}
         observed = now + (time.monotonic() - started)
+        # Commit eligible PAPER entries before the research-only writes.
+        if not blocked:
+            await self.try_paper_entry(meta, snap, op, epoch, now, cfg, previous_candidate,
+                                       fingerprint, up_asks, dn_asks, received)
+
+        for b in reversed(PROBE_BUCKETS):
+            if b <= elapsed < b + 40:
+                key = (slug, b)
+                if key not in self._saved_probes:
+                    self.db.record_probe({"slug": slug, "asset": asset, "bucket": b, "ts": int(now),
+                                          "end_ts": epoch + config.WINDOW_SECONDS, "p_up": p_up,
+                                          "up_ask": up_ask, "down_ask": dn_ask})
+                    self._saved_probes.add(key)
+                break
+
         self._timing.observe(snap, cfg, {up_tok: up_asks, dn_tok: dn_asks}, epoch, observed,
                              (op, price, tuple(up_asks), tuple(dn_asks)), blocked, details)
         if self.eth_fast is not None and asset == "ETH":
@@ -317,6 +322,10 @@ class Engine:
             }
         self.compare_entry(snap, cfg, up_asks, dn_asks, epoch, now, comparison_previous,
                            fingerprint, groq_context=groq_context)
+
+    async def try_paper_entry(self, meta, snap, op, epoch, now, cfg, previous_candidate,
+                              fingerprint, up_asks, dn_asks, received):
+        asset, slug = snap.asset, snap.slug
         if self.db.state()["paused"] or self.db.has_trade(slug):
             return
         block = risk.check(self.db, cfg, now)
@@ -331,8 +340,9 @@ class Engine:
         if dec.action != "BUY":
             self.rt.skip[asset] = dec.reason
             return
-        asks = up_asks if dec.token == up_tok else dn_asks
-        await self.open_paper(meta, asset, dec, asks, op, epoch, now, cfg, previous_candidate, fingerprint)
+        asks = up_asks if dec.token == snap.up_token else dn_asks
+        await self.open_paper(meta, asset, dec, asks, op, epoch, now, cfg, previous_candidate, fingerprint,
+                              received=received)
 
     def compare_entry(self, snap, cfg, up_asks, dn_asks, epoch, now, previous_candidate, fingerprint=None, *, groq_context=None):
         for variant, options in (("baseline", {**cfg, "min_model_probability": 0.0}), ("filtered", cfg)):
@@ -378,7 +388,8 @@ class Engine:
                 and 0 < now - previous[2] <= max(15, 3 * config.POLL_SECONDS)
                 and (fingerprint is None or previous[3] != fingerprint))
 
-    async def open_paper(self, meta, asset, dec, asks, open_price, epoch, now, cfg, previous_candidate=None, fingerprint=None):
+    async def open_paper(self, meta, asset, dec, asks, open_price, epoch, now, cfg, previous_candidate=None, fingerprint=None, *,
+                         received=None):
         balance = self.db.state()["balance"]
         stake = balance * cfg["stake_percent"] / 100.0
         if stake < cfg["min_stake_usd"] or stake > balance:
@@ -409,6 +420,8 @@ class Engine:
         self.latency.observe(asset, "db", (time.monotonic() - signal_at) * 1000)
         if not tid:
             return
+        if received is not None:
+            self.latency.observe(asset, "event_entry", (time.monotonic() - received) * 1000)
         if self._fast_mode:
             self.latency.capture({"id": tid, "asset": asset, "entry": sim["entry"]},
                                  signal_at, dec.token, dec, cfg, stake)

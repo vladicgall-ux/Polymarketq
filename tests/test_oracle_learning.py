@@ -81,3 +81,32 @@ def test_report_uses_existing_journal_without_writes(tmp_path):
     assert "Chainlink · годных окон 81 · проверка 31." in text
     assert "Стакан на тех же окнах" in text and "Стакан + Chainlink" in text
     assert path.read_bytes() == before and db.state()["balance"] == 300 and db.state()["paused"] == 1
+
+
+def test_eth_forward_uses_only_markets_opened_since_cutoff_and_reports_actual_costs():
+    windows = [series(i) for i in range(90)]
+    start = windows[60][0]["end_ts"] - 300
+    total, checked, (market, corrected) = oracle.evaluate(windows, forward_since=start)
+    assert (total, checked) == (90, 40)
+    assert len(market["forward_losses"]) == len(corrected["forward_losses"]) == 30
+    assert market["forward_signals"] == 0
+    assert corrected["forward_signals"] == 30
+    assert corrected["forward_pnl"][0] < corrected["scenarios"][(5, .01)][-30][-1]
+    assert len(oracle.evaluate(windows, forward_since=start + 1)[2][1]["forward_losses"]) == 29
+    text = "\n".join(oracle.report(windows, forward_since=start))
+    assert "парных прогнозов: 30" in text
+    assert "Brier: стакан 0.2500" in text
+    assert "Стакан + Chainlink: 30/30 входов" in text
+    assert "5 с/+2¢" in text
+    assert "Мало новых окон (29/30)" in "\n".join(oracle.report(windows, forward_since=start + 1))
+
+
+def test_learn_shows_forward_cohort_for_eth_only(tmp_path, monkeypatch):
+    path = tmp_path / "empty-paper.sqlite3"
+    db = DB(path, 300)
+    db.pause(True)
+    monkeypatch.setattr(oracle, "ETH_FORWARD_START", 1_800_000_000)
+    text = paper_learning.summarize(path, 1_800_000_001, ["BTC", "ETH"])
+    assert text.count("новые окна с") == 1
+    assert "ETH · новые окна с" in text and "Мало новых окон (0/30)" in text
+    assert db.state()["balance"] == 300 and db.state()["paused"]
