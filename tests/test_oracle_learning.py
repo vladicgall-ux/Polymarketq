@@ -110,3 +110,31 @@ def test_learn_shows_forward_cohort_for_eth_only(tmp_path, monkeypatch):
     assert text.count("новые окна с") == 1
     assert "ETH · новые окна с" in text and "Мало новых окон (0/30)" in text
     assert db.state()["balance"] == 300 and db.state()["paused"]
+
+
+def test_learn_counts_first_forward_miss_without_changing_paper_account(tmp_path, monkeypatch):
+    cases = [series(i) for i in range(90)]
+    start = cases[60][0]["end_ts"] - 300
+    # The signal is at 65 s and the first post-delay snapshot at 71 s.
+    cases[59][2]["features"]["fee_schedule"] = None  # Pre-cutoff; must not appear.
+    for index in (60, 61):
+        side = "up" if index % 2 else "down"
+        cases[index][2]["features"]["book_seen_ms"][side] = None
+    cases[62][2]["features"]["down_asks"] = [[.94, 1000]]
+    path = tmp_path / "eth-learn.db"
+    db = DB(path, 300)
+    db.pause(True)
+    for window in cases:
+        for row in window:
+            db.log_market(row["slug"], "ETH", row["end_ts"], row["features"]["elapsed"], row["observed_ms"],
+                          row["p_up"], json.dumps(row["features"]))
+        db.finalize_market_log(row["slug"], row["end_ts"], row["known_ts"], row["winner"])
+    before = path.read_bytes()
+    monkeypatch.setattr(oracle, "ETH_FORWARD_START", start)
+    report = paper_learning.summarize(path, cases[-1][0]["end_ts"] + 200, ["ETH"])
+    forward = report.split("ETH · новые окна", 1)[1]
+    assert "Стакан: 0/0 входов" in forward
+    assert "Стакан + Chainlink: 27/30 входов" in forward
+    assert "Причины пропуска по журналу: нет свежего стакана после задержки: 2; цена выше лимита: 1." in forward
+    assert "нет известной комиссии" not in forward
+    assert path.read_bytes() == before and db.state()["balance"] == 300 and db.state()["paused"]

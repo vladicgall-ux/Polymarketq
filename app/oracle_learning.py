@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from datetime import datetime, timezone
 
 from . import edge
@@ -124,6 +125,7 @@ def evaluate(windows, *, forward_since=None):
             metrics["forward_losses"] = []
             metrics["forward_pnl"] = []
             metrics["forward_signals"] = 0
+            metrics["forward_misses"] = Counter()
     checked = index = 0
     cohort = ()
     weights = None
@@ -151,9 +153,11 @@ def evaluate(windows, *, forward_since=None):
             metrics["signals"] += 1
             if forward:
                 metrics["forward_signals"] += 1
-                pnl = edge.replay(window, i, side, chance, *edge.PRIMARY_SCENARIO)
+                pnl, reason = edge.replay_outcome(window, i, side, chance, *edge.PRIMARY_SCENARIO)
                 if pnl is not None:
                     metrics["forward_pnl"].append(pnl)
+                else:
+                    metrics["forward_misses"][reason] += 1
             for scenario, outcomes in metrics["scenarios"].items():
                 pnl = edge.replay(window, i, side, chance, *scenario)
                 if pnl is not None:
@@ -182,6 +186,11 @@ def forward_report(results, since):
         if pnls:
             text += f" · P/L ${sum(pnls):+.2f} · ROI {sum(pnls)/(edge.STAKE*len(pnls)):+.1%}"
         lines.append(text)
+        if result["forward_misses"]:
+            reasons = "; ".join(f"{reason}: {n}" for reason, n in sorted(
+                result["forward_misses"].items(), key=lambda item: (-item[1], item[0])
+            ))
+            lines.append(f"  Причины пропуска по журналу: {reasons}.")
     return lines
 
 
