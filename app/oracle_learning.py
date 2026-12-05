@@ -1,0 +1,153 @@
+"""Experimental, market-anchored Chainlink correction. No orders or runtime side effects."""
+from __future__ import annotations
+
+import math
+
+from . import edge
+
+MIN_TRAIN = 50
+MIN_TEST = 30
+TRAIN_LIMIT = 120
+MIN_PAST_SECONDS = 5
+MAX_PAST_SECONDS = 30
+RIDGE = .08
+MAX_LOG_ODDS_CORRECTION = .90
+
+
+def clip(value, bound):
+    return min(bound, max(-bound, value))
+
+
+def spot_prices(row):
+    x = row["features"]
+    op, spot = x.get("open_price"), x.get("spot")
+    if x.get("source") != "Chainlink" or not all(
+        isinstance(p, (float, int)) and math.isfinite(p) and p > 0 for p in (op, spot)
+    ):
+        return None
+    return op, spot
+
+
+def snapshot(window):
+    """First executable-data snapshot with enough strictly earlier oracle context."""
+    previous = []
+    for i, row in enumerate(window):
+        prices = spot_prices(row)
+        if prices is None:
+            continue
+        op, spot = prices
+        ms = row["observed_ms"]
+        previous = [v for v in previous if 0 < ms - v[0] <= MAX_PAST_SECONDS * 1000]
+        prior = next((v for v in reversed(previous)
+                      if ms - v[0] >= MIN_PAST_SECONDS * 1000 and v[1] == op), None)
+        previous.append((ms, op, spot))
+        fs = row["features"]
+        if prior is None or not edge.usable(row) or fs.get("spot_guard") is not False or edge.fee_schedule(row) is None:
+            continue
+        if not all(edge.quote_is_fresh(row, side) for side in ("up", "down")):
+            continue
+        up, down = edge.levels(row, "up"), edge.levels(row, "down")
+        if not up or not down:
+            continue
+        ask_up, ask_down = min(up)[0], min(down)[0]
+        market = ask_up / (ask_up + ask_down)
+        move = 1e4 * (math.log(spot) - math.log(op))
+        speed = 1e4 * (math.log(spot) - math.log(prior[2])) / ((ms - prior[0]) / 1000)
+        left = (row["end_ts"] * 1000 - ms) / 1000
+        if not 0 < left <= 300:
+            continue
+        # The time interaction allows the same price move to mean more near expiry.
+        dist = clip(move / 20, 2)
+        return i, row, market, (1.0, dist, clip(speed / 2, 2), dist * (1 - 2 * left / 300))
+    return None
+
+
+def market_logit(prob):
+    prob = min(.995, max(.005, prob))
+    return math.log(prob / (1 - prob))
+
+
+def predict(offset, x, weights, *, limited=True):
+    correction = sum(a * b for a, b in zip(x, weights))
+    if limited:
+        correction = clip(correction, MAX_LOG_ODDS_CORRECTION)
+    return 1 / (1 + math.exp(-(offset + correction)))
+
+
+def fit(training):
+    # Logistic residual on top of fixed market log-odds. Shrink toward no correction.
+    weights = [0.0] * 4
+    if len(training) < MIN_TRAIN:
+        return None
+    count = len(training)
+    for _ in range(24):
+        grad = [RIDGE * w for w in weights]
+        for offset, x, won in training:
+            err = (predict(offset, x, weights, limited=False) - won) / count
+            for j in range(4):
+                grad[j] += err * x[j]
+        for j in range(4):
+            weights[j] = clip(weights[j] - .40 * grad[j], 1)
+    return tuple(weights)
+
+
+def evaluate(windows):
+    samples = []
+    for window in windows:
+        found = snapshot(window)
+        if found is None:
+            continue
+        i, row, market, x = found
+        samples.append((row["observed_ms"], row["known_ts"], row["slug"],
+                        market, x, row["winner"].lower() == "up", window, i))
+    samples.sort(key=lambda v: (v[0], v[2]))
+    resolved = sorted(samples, key=lambda v: (v[1], v[2]))
+    scores = [{"brier": 0.0, "signals": 0, "scenarios": {k: [] for k in edge.SCENARIOS}} for _ in range(2)]
+    checked = index = 0
+    cohort = ()
+    weights = None
+    for stamp, _, slug, market, x, won, window, i in samples:
+        while index < len(resolved) and (resolved[index][1] + 1) * 1000 <= stamp:
+            index += 1
+        # Production labels always follow their market, but enforce sample-time exclusion too.
+        earlier = tuple(v for v in resolved[:index] if v[0] < stamp and v[2] != slug)[-TRAIN_LIMIT:]
+        if earlier != cohort:
+            cohort = earlier
+            weights = fit([(market_logit(v[3]), v[4], v[5]) for v in cohort])
+        if weights is None:
+            continue
+        checked += 1
+        for prob, metrics in zip((market, predict(market_logit(market), x, weights)), scores):
+            metrics["brier"] += (prob - won) ** 2
+            signal = edge.select_signal(window[i], lambda _: prob)
+            if signal is None:
+                continue
+            _, side, chance = signal
+            metrics["signals"] += 1
+            for scenario, outcomes in metrics["scenarios"].items():
+                pnl = edge.replay(window, i, side, chance, *scenario)
+                if pnl is not None:
+                    outcomes.append((window[i]["known_ts"], slug, pnl))
+    return len(samples), checked, scores
+
+
+def report(windows):
+    total, checked, results = evaluate(windows)
+    lines = [f"Chainlink · годных окон {total} · проверка {checked}."]
+    if checked < MIN_TEST:
+        return lines + [f"Мало данных: нужно {MIN_TRAIN} ранних окон и ≥{MIN_TEST} проверочных."]
+    for name, result in zip(("Стакан на тех же окнах", "Стакан + Chainlink"), results):
+        lines.append(f"{name}: ошибка {result['brier']/checked:.3f} · сигналов {result['signals']}.")
+        for (delay, adverse), rows in result["scenarios"].items():
+            total = drawdown = peak = 0.0
+            pnl_values = [pnl for _, _, pnl in sorted(rows)]
+            for pnl in pnl_values:
+                total += pnl
+                peak = max(peak, total)
+                drawdown = max(drawdown, peak - total)
+            label = f"{delay} с/+{adverse*100:.0f}¢: {len(rows)} входов"
+            if rows:
+                losses = sum(pnl < 0 for pnl in pnl_values)
+                label += f" · убытков {losses} · P/L ${total:+.2f} · ROI {total/(edge.STAKE*len(rows)):+.1%} · просадка ${drawdown:.2f}"
+            lines.append(label)
+    return lines

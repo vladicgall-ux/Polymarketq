@@ -10,7 +10,7 @@ from contextlib import closing
 from itertools import groupby
 from pathlib import Path
 
-from . import edge
+from . import edge, oracle_learning
 
 log = logging.getLogger("paper_learning")
 INTERVAL = 15 * 60
@@ -122,7 +122,8 @@ def summarize(path, now, assets):
     with closing(sqlite3.connect(uri, uri=True, timeout=1.5)) as db:
         db.row_factory = sqlite3.Row
         for asset in assets:
-            result = evaluate(windows_for(db, asset, now), now)
+            windows = list(windows_for(db, asset, now))
+            result = evaluate(windows, now)
             weight = result["weight"]
             out.append(f"\n{asset} · годных рынков {result['sample']} · обучение {result['train']} · "
                        f"проверка {result['checks']}")
@@ -130,23 +131,24 @@ def summarize(path, now, assets):
                 out.append(f"Текущая смесь: рынок {1-weight:.0%}, старая модель {weight:.0%}.")
             if "scores" not in result:
                 out.append(f"Нужно хотя бы {MIN_TRAIN} окон для обучения и {MIN_CHECK} для проверки.")
-                continue
-            for profile, (brier, signals, scenarios) in zip(PROFILES, result["scores"]):
-                out.append(f"{profile}: ошибка {brier:.3f} · сигналов {signals}.")
-                for (delay, slip), values in scenarios.items():
-                    label = f"{delay} с/+{slip*100:.0f}¢"
-                    if not values:
-                        out.append(f"{label}: 0 входов")
-                        continue
-                    total = peak = drawdown = 0.0
-                    losses = 0
-                    for _, _, pnl in sorted(values):
-                        losses += pnl < 0
-                        total += pnl
-                        peak = max(peak, total)
-                        drawdown = max(drawdown, peak - total)
-                    out.append(f"{label}: {len(values)} входов · убытков {losses} · "
-                               f"ROI {total/(edge.STAKE*len(values)):+.1%} · просадка ${drawdown:.2f}")
+            else:
+                for profile, (brier, signals, scenarios) in zip(PROFILES, result["scores"]):
+                    out.append(f"{profile}: ошибка {brier:.3f} · сигналов {signals}.")
+                    for (delay, slip), values in scenarios.items():
+                        label = f"{delay} с/+{slip*100:.0f}¢"
+                        if not values:
+                            out.append(f"{label}: 0 входов")
+                            continue
+                        total = peak = drawdown = 0.0
+                        losses = 0
+                        for _, _, pnl in sorted(values):
+                            losses += pnl < 0
+                            total += pnl
+                            peak = max(peak, total)
+                            drawdown = max(drawdown, peak - total)
+                        out.append(f"{label}: {len(values)} входов · убытков {losses} · "
+                                   f"ROI {total/(edge.STAKE*len(values)):+.1%} · просадка ${drawdown:.2f}")
+            out.extend(oracle_learning.report(windows))
     out.append("\nСтавка $10 на сигнал. Не симуляция портфеля; сделки и пауза не меняются.")
     return "\n".join(out)
 

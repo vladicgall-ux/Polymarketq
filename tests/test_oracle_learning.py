@@ -1,0 +1,83 @@
+import json
+
+import pytest
+
+from app import oracle_learning as oracle, paper_learning
+from app.db import DB
+
+
+def observation(index, elapsed, *, source="Chainlink", sign=1):
+    end = 1_800_000_000 + (index + 1) * 300
+    ms = (end - 300 + elapsed) * 1000
+    return {"slug": f"btc-{index}", "end_ts": end, "known_ts": end + 20,
+            "observed_ms": ms, "p_up": .5, "winner": "Up" if sign == 1 else "Down",
+            "features": {"elapsed": elapsed, "source": source, "open_price": 100,
+                         "spot": 100 + sign * elapsed / 250, "spot_guard": False,
+                         "fee_schedule": [0.05, 1], "up_asks": [[.51, 1000]], "down_asks": [[.51, 1000]],
+                         "book_seen_ms": {"up": ms - 100, "down": ms - 100}}}
+
+
+def series(index):
+    return [observation(index, sec, sign=1 if index % 2 else -1) for sec in (57, 65, 71, 77)]
+
+
+def test_snapshot_only_uses_earlier_chainlink_price():
+    rows = series(1)
+    first = oracle.snapshot(rows)
+    assert first[0] == 1 and first[2] == .5 and first[3][2] > 0
+    rows[-1]["features"]["spot"] = 10000
+    assert oracle.snapshot(rows) == first
+    rows[0]["features"]["source"] = "spot"
+    assert oracle.snapshot(rows)[0] == 2
+    rows[1]["features"]["open_price"] = 110
+    assert oracle.snapshot(rows)[0] == 3
+    assert oracle.snapshot([observation(0, 65), observation(0, 95, source="spot")]) is None
+
+
+def test_weights_learn_and_delayed_comparison_remains_paper():
+    n, checked, (market, corrected) = oracle.evaluate([series(i) for i in range(90)])
+    assert (n, checked) == (90, 40)
+    assert corrected["brier"] < market["brier"]
+    assert market["signals"] == 0
+    assert len(corrected["scenarios"][(5, .01)]) == 40
+    assert max(oracle.predict(0, (1, 2, 2, 2), (1, 1, 1, 1)), .5) == pytest.approx(.7109495)
+
+
+def test_current_and_same_second_outcomes_are_excluded(monkeypatch):
+    cases = [series(i) for i in range(56)]
+    cutoff = cases[50][1]["observed_ms"] // 1000
+    for row in cases[0]:
+        row["known_ts"] = cutoff
+    real = oracle.fit
+    seen = []
+
+    def spy(training):
+        seen.append(tuple(training))
+        return real(training)
+
+    monkeypatch.setattr(oracle, "fit", spy)
+    n, checked, _ = oracle.evaluate(cases)
+    assert (n, checked) == (56, 5)
+    before = next(x for x in seen if len(x) == 51)
+    for row in cases[51]:
+        row["winner"] = "Down"
+    seen.clear()
+    oracle.evaluate(cases)
+    assert next(x for x in seen if len(x) == 51) == before
+    assert next(x for x in seen if len(x) == 52)[-1][-1] is False
+
+
+def test_report_uses_existing_journal_without_writes(tmp_path):
+    path = tmp_path / "paper.sqlite3"
+    db = DB(path, 300)
+    db.pause(True)
+    for index in range(81):
+        for row in series(index):
+            db.log_market(row["slug"], "BTC", row["end_ts"], row["features"]["elapsed"], row["observed_ms"],
+                          row["p_up"], json.dumps(row["features"]))
+        db.finalize_market_log(row["slug"], row["end_ts"], row["known_ts"], row["winner"])
+    before = path.read_bytes()
+    text = paper_learning.summarize(path, row["end_ts"] + 200, ["BTC"])
+    assert "Chainlink · годных окон 81 · проверка 31." in text
+    assert "Стакан на тех же окнах" in text and "Стакан + Chainlink" in text
+    assert path.read_bytes() == before and db.state()["balance"] == 300 and db.state()["paused"] == 1
