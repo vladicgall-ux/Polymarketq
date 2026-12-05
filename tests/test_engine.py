@@ -492,3 +492,63 @@ def test_groq_reviews_while_paper_paused_without_blocking_settlement(tmp_path):
             await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(go())
+
+
+def test_price_source_startup_warning_and_telegram_status(tmp_path, monkeypatch, caplog):
+    import logging
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.bot import BINANCE_WARNING, TelegramUI
+    from app.main import announce_price_source
+
+    monkeypatch.setattr(config, "TOKEN", "123456:fake-token")
+
+    async def go():
+        db = DB(tmp_path / "source.db", 300)
+        ui = TelegramUI(db, Settings(db), Runtime())
+        status = next(h.callback for h in ui.dp.message.handlers if h.callback.__name__ == "status")
+        source = SimpleNamespace(chainlink=None)
+        message = SimpleNamespace(answer=AsyncMock())
+        try:
+            with caplog.at_level(logging.WARNING):
+                announce_price_source(ui, source.chainlink)
+            await status(message)
+            assert BINANCE_WARNING in message.answer.await_args.args[0]
+            assert [r.message for r in caplog.records if r.message == BINANCE_WARNING] == [BINANCE_WARNING]
+            announce_price_source(ui, object())
+            await status(message)
+            assert "Источник цены: Chainlink" in message.answer.await_args.args[0]
+            assert BINANCE_WARNING not in message.answer.await_args.args[0]
+        finally:
+            await ui.bot.session.close()
+
+    asyncio.run(go())
+
+
+def test_loss_streak_advice_shown_in_both_handlers_without_changing_pause(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.bot import LOSS_STREAK_WARNING, TelegramUI
+
+    monkeypatch.setattr(config, "TOKEN", "123456:fake-token")
+
+    async def go():
+        db = DB(tmp_path / "streak.db", 300)
+        db.pause(True)
+        st = Settings(db)
+        ui = TelegramUI(db, st, Runtime())
+        handlers = {h.callback.__name__: h.callback for h in ui.dp.message.handlers}
+        message = SimpleNamespace(answer=AsyncMock())
+        try:
+            for n in (5, 0):
+                st.set("max_loss_streak", n)
+                for name in ("status", "settings"):
+                    await handlers[name](message)
+                    assert (LOSS_STREAK_WARNING in message.answer.await_args.args[0]) == (n > 0)
+                assert db.state()["paused"] == 1 and db.state()["balance"] == 300
+        finally:
+            await ui.bot.session.close()
+
+    asyncio.run(go())

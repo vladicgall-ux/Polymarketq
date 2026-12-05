@@ -22,6 +22,9 @@ from .research import timing_report
 from .settings import SPECS, Settings, parse
 
 log = logging.getLogger("bot")
+BINANCE_WARNING = "Источник цены: Binance (рынок решает Chainlink, у границы окна возможны ложные сигналы)"
+LOSS_STREAK_WARNING = "Авто-пауза может искажать тест. Для оценки эджа: /set max_loss_streak 0"
+
 
 COMMANDS = [("status", "Состояние и рынки"), ("balance", "Баланс и equity"), ("stats", "Статистика"),
             ("trades", "Последние сделки"), ("open", "Открытые позиции"), ("calibration", "Качество модели"),
@@ -79,6 +82,7 @@ class TelegramUI:
         self.groq = None
         self.learner = None
         self.eth_fast = None
+        self.price_source = BINANCE_WARNING
         self.bot = Bot(config.TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML,
                                                                   link_preview_is_disabled=True))
         self.dp = Dispatcher()
@@ -163,7 +167,10 @@ class TelegramUI:
             ago = time.time() - self.rt.last_cycle if self.rt.last_cycle else None
             lines = ["<b>Состояние:</b> " + ("⏸ ПАУЗА (сбор данных идёт)" if s["paused"] else "▶️ торговля активна") + " · PAPER",
                      f"Цикл: {f'{ago:.0f} с назад' if ago is not None else 'ещё не запускался'}",
-                     f"Открыто: {len(self.db.open_trades())}/{cfg['max_open_trades']}"]
+                     f"Открыто: {len(self.db.open_trades())}/{cfg['max_open_trades']}",
+                     self.price_source]
+            if cfg["max_loss_streak"] > 0:
+                lines.append(LOSS_STREAK_WARNING)
             if self.rt.blocked:
                 lines.append(f"Блок входов: {html.escape(self.rt.blocked)}")
             if self.rt.last_error and time.time() - self.rt.last_error_ts < 600:
@@ -308,8 +315,11 @@ class TelegramUI:
         @d.message(F.text == MENU_LABELS["settings"])
         async def settings(m: Message):
             cfg = self.settings.all()
-            await m.answer("<b>Настройки</b> (изменить: /set ключ значение)\n" + "\n".join(
-                f"<code>{k}</code> = <b>{cfg[k]}</b> — {html.escape(s.help)}" for k, s in SPECS.items()))
+            lines = ["<b>Настройки</b> (изменить: /set ключ значение)"]
+            lines.extend(f"<code>{k}</code> = <b>{cfg[k]}</b> — {html.escape(s.help)}" for k, s in SPECS.items())
+            if cfg["max_loss_streak"] > 0:
+                lines.append(LOSS_STREAK_WARNING)
+            await m.answer("\n".join(lines))
 
         async def apply(m: Message, key: str, raw: str):
             try:

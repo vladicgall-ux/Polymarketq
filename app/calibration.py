@@ -6,12 +6,28 @@ from .strategy import side_edge
 
 def report(rows: list[dict], cfg: dict) -> str:
     n = len(rows)
-    if n < 20:
-        return f"Пока мало данных: {n} проб с известным итогом (нужно минимум 20, лучше 300+)."
-    brier = sum((r["p_up"] - r["outcome_up"]) ** 2 for r in rows) / n
     markets = len({r.get("slug") for r in rows if r.get("slug")})
-    market_count = f" · отдельных рынков: {markets}" if markets else ""
-    lines = [f"Проб: {n}{market_count}", f"Brier: {brier:.4f} (0.25 = «монетка», меньше — лучше)", "", "p_up → факт Up:"]
+    if n < 20:
+        return (f"Пока мало данных: {n} проб с известным итогом, отдельных рынков: {markets} "
+                "(нужно минимум 20, лучше 300+).")
+    brier = sum((r["p_up"] - r["outcome_up"]) ** 2 for r in rows) / n
+    lines = [f"Проб: {n} · отдельных рынков: {markets}",
+             f"Brier по всем пробам: {brier:.4f} (0.25 = «монетка», меньше — лучше)"]
+    paired = []
+    for r in rows:
+        up, down = r.get("up_ask"), r.get("down_ask")
+        if up is not None and down is not None and 0 <= up <= 1 and 0 <= down <= 1 and up + down > 0:
+            y = r["outcome_up"]
+            paired.append(((r["p_up"] - y) ** 2, (up / (up + down) - y) ** 2))
+    if paired:
+        model, market = (sum(values) / len(paired) for values in zip(*paired))
+        verdict = ("модель лучше рынка" if model < market else
+                   "модель хуже рынка" if model > market else "модель наравне с рынком")
+        lines.append(f"Brier модели {model:.4f} · Brier рынка {market:.4f} · {verdict} "
+                     f"(сопоставимых проб: {len(paired)})")
+    else:
+        lines.append("Brier рынка: нет проб с обеими ценами, сравнение невозможно.")
+    lines.extend(["", "p_up → факт Up:"])
     edges = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0001]
     for lo, hi in zip(edges, edges[1:]):
         b = [r for r in rows if lo <= r["p_up"] < hi]
@@ -22,7 +38,11 @@ def report(rows: list[dict], cfg: dict) -> str:
     fee, slip = cfg["fee_pct"] / 100.0, cfg["slippage"]
     trades = wins = 0
     roi = 0.0
-    for r in rows:
+    entered = set()
+    for r in sorted(rows, key=lambda row: row.get("bucket", float("inf"))):
+        slug = r.get("slug")
+        if not slug or slug in entered:
+            continue
         best = None
         for p, ask, won in ((r["p_up"], r["up_ask"], r["outcome_up"] == 1),
                             (1 - r["p_up"], r["down_ask"], r["outcome_up"] == 0)):
@@ -32,6 +52,7 @@ def report(rows: list[dict], cfg: dict) -> str:
             if e >= cfg["min_edge"] and (best is None or e > best[0]):
                 best = (e, ask, won)
         if best:
+            entered.add(slug)
             trades += 1
             wins += best[2]
             roi += ((1 - fee) / (best[1] + slip) - 1) if best[2] else -1.0
@@ -41,7 +62,7 @@ def report(rows: list[dict], cfg: dict) -> str:
         lines.append(f"Гипотетически при текущих настройках: {trades} входов, винрейт {wins / trades:.0%}, "
                      f"ROI на ставку {roi / trades:+.1%}")
     else:
-        lines.append("При текущих настройках гипотетических входов не было.")
+        lines.append("При текущих настройках: 0 гипотетических входов.")
     return "\n".join(lines)
 
 

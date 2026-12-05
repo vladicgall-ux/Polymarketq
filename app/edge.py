@@ -1,6 +1,7 @@
 """Chronological PAPER replay. Never sends orders or modifies the local database."""
 import json
 import math
+import random
 import sqlite3
 from collections import defaultdict
 from contextlib import closing
@@ -13,7 +14,11 @@ from .execution import simulate_buy
 STAKE = 10.0
 MIN_TRAIN = 30
 MIN_TEST = 30
-MAX_WINDOWS = 300
+LOOKBACK_DAYS = 14
+MAX_WINDOWS = LOOKBACK_DAYS * 86400 // WINDOW_SECONDS
+MIN_VERDICT_MARKETS = 1000
+BOOTSTRAP_ROUNDS = 2000
+BOOTSTRAP_SEED = 42
 MIN_EDGE = 0.06
 BASE_SLIP = 0.01
 STRICT_MIN_PROBABILITY = 0.65
@@ -21,6 +26,9 @@ STRICT_MIN_EDGE = 0.08
 STRICT_ELAPSED = (90, 210)
 # delays are minimum delays; the log observes approximately once every five seconds.
 SCENARIOS = ((0, 0), (5, 0.01), (10, 0.02))
+PRIMARY_SCENARIO = (5, 0.02)
+EDGE_SCENARIOS = (PRIMARY_SCENARIO, *SCENARIOS[1:], SCENARIOS[0])
+
 
 
 def percentile(items, fraction):
@@ -131,8 +139,8 @@ def evaluate(windows):
 
     adjusted = fit(train)
     p_losses = []
-    scores = {scenario: [] for scenario in SCENARIOS}
-    strict_scores = {scenario: [] for scenario in SCENARIOS}
+    scores = {scenario: [] for scenario in EDGE_SCENARIOS}
+    strict_scores = {scenario: [] for scenario in EDGE_SCENARIOS}
     events = []
     signals = strict_signals = 0
     fresh_windows = 0
@@ -169,7 +177,7 @@ def evaluate(windows):
                     strict_signals += 1
                 else:
                     signals += 1
-                for scenario in SCENARIOS:
+                for scenario in EDGE_SCENARIOS:
                     pnl = replay(window, index, side, chance, *scenario, strict=strict)
                     if pnl is not None:
                         records[scenario].append((row["known_ts"], row["slug"], pnl))
@@ -181,10 +189,38 @@ def evaluate(windows):
             "strict_scores": strict_scores, "strict_signals": strict_signals}
 
 
+def market_records(records):
+    unique = {}
+    for record in records:
+        unique.setdefault(record[1], record)
+    return list(unique.values())
+
+
+def roi_interval(records):
+    values = [pnl / STAKE for _, _, pnl in market_records(records)]
+    n = len(values)
+    if not n:
+        return None
+    rng = random.Random(BOOTSTRAP_SEED)
+    distribution = [sum(rng.choices(values, k=n)) / n for _ in range(BOOTSTRAP_ROUNDS)]
+    return percentile(distribution, .025), percentile(distribution, .975)
+
+
+def edge_verdict(records, interval):
+    n = len(market_records(records))
+    if n < MIN_VERDICT_MARKETS:
+        return f"данных мало ({n} из {MIN_VERDICT_MARKETS}), вывода нет"
+    if interval is not None and interval[0] > 0:
+        return "эдж подтверждён на задержке 5 с"
+    return "эдж не подтверждён"
+
+
 def report(db_path, now, assets):
     uri = Path(db_path).resolve().as_uri() + "?mode=ro"
-    out = ["/edge · проверка PAPER за 7 дней",
-           "Обучение на ранних окнах, проверка на следующих. Ставка $10 на сигнал; без лимитов портфеля."]
+    out = [f"/edge · проверка PAPER за {LOOKBACK_DAYS} дней",
+           "Обучение на ранних окнах, проверка на следующих. Ставка $10 на сигнал; без лимитов портфеля.",
+           "Основной сценарий: минимум 5 с / +2¢ к цене сверх базового проскальзывания."]
+    verdicts = []
     with closing(sqlite3.connect(uri, uri=True, timeout=1.5)) as db:
         db.row_factory = sqlite3.Row
         for asset in assets:
@@ -194,7 +230,7 @@ def report(db_path, now, assets):
                 "GROUP BY o.slug ORDER BY o.end_ts DESC, o.slug LIMIT ?) "
                 "SELECT l.*, r.winner, r.known_ts FROM recent r JOIN market_log l ON l.slug=r.slug "
                 "ORDER BY l.end_ts, l.slug, l.observed_ms",
-                (asset, now - 7 * 86400, now, MAX_WINDOWS),
+                (asset, now - LOOKBACK_DAYS * 86400, now, MAX_WINDOWS),
             )
             windows = []
             for _, group in groupby(rows, key=lambda row: row["slug"]):
@@ -204,6 +240,7 @@ def report(db_path, now, assets):
             if not result or "scores" not in result:
                 train, validation = (result["train"], result["validation"]) if result else (0, 0)
                 out.append(f"Данных пока мало: обучение {train}/{MIN_TRAIN}, проверка {validation}/{MIN_TEST}.")
+                verdicts.append(f"{asset}: {edge_verdict([], None)}")
                 continue
             out.append(f"Обучение {result['train']} · проверка {result['validation']} · "
                        f"со свежими стаканами и известной комиссией {result['fresh']} · сигналов {result['signals']}")
@@ -220,7 +257,19 @@ def report(db_path, now, assets):
                 signals = result["strict_signals" if strict else "signals"]
                 out.append(heading)
                 for (delay, adverse), records in scores.items():
+                    records = market_records(records)
+                    scenario = (delay, adverse)
                     label = f"{delay} с / +{adverse*100:.0f}¢"
+                    ci = ""
+                    if scenario == PRIMARY_SCENARIO:
+                        label = "Основной: " + label
+                        if not strict:
+                            interval = roi_interval(records)
+                            if interval is not None:
+                                ci = f" · 95% ДИ ROI [{interval[0]:+.1%}; {interval[1]:+.1%}]"
+                            verdicts.append(f"{asset}: {edge_verdict(records, interval)}")
+                    elif delay == 0:
+                        label = "Оптимистичный: " + label
                     if not records:
                         out.append(f"{label}: 0/{signals} исполнений")
                         continue
@@ -230,7 +279,8 @@ def report(db_path, now, assets):
                         peak = max(peak, total)
                         drawdown = max(drawdown, peak - total)
                     out.append(f"{label}: {len(records)}/{signals} входов · P/L ${total:+.2f} · "
-                               f"ROI {total / (STAKE * len(records)):+.1%} · просадка ${drawdown:.2f}")
+                               f"ROI {total / (STAKE * len(records)):+.1%} · просадка ${drawdown:.2f}{ci}")
     out.append("\nЗадержка округлена по снимкам журнала. Нет свежей котировки или комиссии → нет исполнения.")
     out.append("Сравнение не переключает бота. Даже плюс здесь не доказывает реальную доходность.")
+    out.append("ВЕРДИКТ: " + ("; ".join(verdicts) if verdicts else "нет активов для проверки"))
     return "\n".join(out)

@@ -131,3 +131,31 @@ def test_calibration_report():
     txt = calibration.report(rows, dict(CFG))
     assert "Brier" in txt and "входов" in txt
     assert "мало данных" in calibration.report(rows[:5], dict(CFG))
+
+
+def test_calibration_first_eligible_bucket_per_market():
+    # Reverse chronological input, as supplied by SQLite.
+    rows = [
+        {"slug": "one", "bucket": 210, "p_up": .99, "up_ask": .20, "down_ask": .81, "outcome_up": 1},
+        {"slug": "one", "bucket": 150, "p_up": .90, "up_ask": .50, "down_ask": .51, "outcome_up": 1},
+        {"slug": "one", "bucket": 60, "p_up": .50, "up_ask": .50, "down_ask": .51, "outcome_up": 1},
+        {"slug": "two", "bucket": 210, "p_up": .90, "up_ask": .40, "down_ask": .61, "outcome_up": 0},
+        {"slug": "two", "bucket": 60, "p_up": .90, "up_ask": .40, "down_ask": .61, "outcome_up": 0},
+    ]
+    rows += [{"slug": f"none-{i}", "bucket": 60, "p_up": .50, "up_ask": .50,
+              "down_ask": .51, "outcome_up": 1} for i in range(15)]
+    result = calibration.report(rows, CFG)
+    assert "Проб: 20 · отдельных рынков: 17" in result
+    assert "2 входов, винрейт 50%, ROI на ставку -2.9%" in result
+    assert "n=16" in result  # The calibration table still sees all 20 snapshots.
+
+
+def test_calibration_paired_brier_has_fair_comparison_and_full_model_score():
+    paired = {"slug": "yes", "bucket": 60, "p_up": .6, "up_ask": .8,
+              "down_ask": .2, "outcome_up": 1}
+    missing = {**paired, "slug": "no", "p_up": 1, "down_ask": None}
+    result = calibration.report([paired] * 10 + [missing] * 10, CFG)
+    assert "Brier по всем пробам: 0.0800" in result
+    assert "Brier модели 0.1600 · Brier рынка 0.0400 · модель хуже рынка (сопоставимых проб: 10)" in result
+    assert "модель лучше рынка" in calibration.report([{**paired, "p_up": .9}] * 20, CFG)
+    assert "сравнение невозможно" in calibration.report([missing] * 20, CFG)

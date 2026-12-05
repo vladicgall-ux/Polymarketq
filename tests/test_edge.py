@@ -65,6 +65,10 @@ def test_edge_report_uses_read_only_journal_and_separates_assets(tmp_path):
     result = report(path, row["end_ts"] + 500, ("BTC", "ETH"))
     assert "BTC" in result and "ETH" in result
     assert "10 с / +2¢: 40/40" in result and "проверка 0/30" in result
+    assert result.index("Основной: 5 с / +2¢") < result.index("Оптимистичный: 0 с / +0¢")
+    assert "95% ДИ ROI" in result
+    assert result.splitlines()[-1].startswith("ВЕРДИКТ: BTC: данных мало (40 из 1000)")
+
     assert db.state()["balance"] == 622
 
 
@@ -94,3 +98,34 @@ def test_strict_tactic_needs_both_probabilities_and_does_not_fill_after_window()
     window = [reading(1, elapsed=208), reading(1, elapsed=214)]
     assert select_signal(window[0], lambda p: p, strict=True)
     assert replay(window, 0, "up", .8, 5, .01, strict=True) is None
+
+
+def test_primary_edge_scenario_includes_two_cents_and_uses_unique_markets():
+    from app.edge import PRIMARY_SCENARIO, market_records, roi_interval, edge_verdict
+
+    assert PRIMARY_SCENARIO == (5, .02)
+    windows = [[reading(i), reading(i, elapsed=86)] for i in range(100)]
+    result = evaluate(windows)
+    conservative = result["scores"][PRIMARY_SCENARIO]
+    lighter = result["scores"][(5, .01)]
+    assert len(conservative) == 40 and len(market_records(conservative * 2)) == 40
+    assert conservative[0][-1] < lighter[0][-1]
+    assert roi_interval(conservative) == roi_interval(conservative * 2)
+    assert edge_verdict(conservative * 2, roi_interval(conservative)) == "данных мало (40 из 1000), вывода нет"
+
+
+def test_bootstrap_seed_and_verdict_cases():
+    from app.edge import MAX_WINDOWS, edge_verdict, roi_interval
+    import pytest
+
+    good = [(i, f"x{i}", 1.0) for i in range(1000)]
+    assert MAX_WINDOWS - MAX_WINDOWS * 3 // 5 >= 1000
+    assert roi_interval([]) is None
+    assert roi_interval(good) == pytest.approx((.1, .1))
+    assert edge_verdict(good, roi_interval(good)) == "эдж подтверждён на задержке 5 с"
+    mixed = [(i, f"x{i}", 1.0 if i % 2 else -1.0) for i in range(1000)]
+    interval = roi_interval(mixed)
+    assert interval == roi_interval(mixed)
+    assert interval[0] < 0 < interval[1]
+    assert edge_verdict(mixed, interval) == "эдж не подтверждён"
+    assert edge_verdict(mixed, (0.0, .1)) == "эдж не подтверждён"
