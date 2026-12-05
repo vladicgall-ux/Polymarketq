@@ -95,3 +95,26 @@ def test_report_compares_delays_only_on_common_signals():
         pnl = payout - 30
         assert f"{delay} мс: P/L ${pnl:+.2f} · ROI {pnl/30:+.1%}" in lines
     assert "Нет общей выборки" in latency.report([rows[2]], {}, [])
+
+
+def test_spot_duration_is_grouped_by_the_candle_price_source():
+    from app.feeds import AGG_TRADE_SOURCE
+
+    async def go():
+        tracker = latency.LatencyTracker(None)
+
+        async def agg(_asset):
+            return [{"source": AGG_TRADE_SOURCE}]
+
+        async def candle(_asset):
+            return [{"source": "Binance WS"}]
+
+        await tracker.measure_spot("ETH", agg)
+        await tracker.measure_spot("ETH", candle)
+        timings = tracker.metrics_snapshot()
+        assert len(timings["ETH"]["spot_candles"]) == 2
+        lines = latency.report([], timings, ["ETH"])
+        assert "свечи/спот · aggTrade:" in lines
+        assert "свечи/спот · kline (включая REST):" in lines
+
+    asyncio.run(go())

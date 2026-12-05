@@ -621,7 +621,7 @@ def test_market_source_timers_are_separate_and_work_on_pause(tmp_path):
                     Notes(), Runtime(), chainlink=Oracle())
     asyncio.run(engine.step(EPOCH + 150))
     metrics = engine.latency.metrics_snapshot()
-    expected = {"data", "market_meta", "spot_candles", "book_up", "book_down", "oracle_cache"}
+    expected = {"data", "market_meta", "spot_candles", "spot_candles_kline", "book_up", "book_down", "oracle_cache"}
     assert metrics.keys() == {"ETH"} and metrics["ETH"].keys() == expected
     assert all(len(values) == 1 and values[0] >= 0 for values in metrics["ETH"].values())
     text = report([], metrics, ["ETH"])
@@ -629,3 +629,29 @@ def test_market_source_timers_are_separate_and_work_on_pause(tmp_path):
         assert label in text
     assert "параллельно" in text
     assert not db.open_trades() and db.state()["paused"] and db.state()["balance"] == 300
+
+
+@pytest.mark.parametrize("confirm", [None, 0, 1])
+def test_entry_confirm_changes_only_second_confirmation(tmp_path, monkeypatch, confirm):
+    monkeypatch.delenv("ENTRY_CONFIRM", raising=False)
+    db = DB(tmp_path / "entry.db", 300)
+    cfg = Settings(db)
+    cfg.set("assets", "BTC")
+    assert cfg.get("entry_confirm") == 1
+    if confirm is not None:
+        cfg.set("entry_confirm", confirm)
+    with pytest.raises(ValueError):
+        cfg.set("entry_confirm", 2)
+    eng = Engine(db, cfg, FakeMD(), FakeFeed(), AdaptiveStrategy(), Notes(), Runtime())
+
+    async def go():
+        db.pause(True)
+        await eng.step(EPOCH + 149)
+        assert not db.open_trades()
+        db.pause(False)
+        await eng.step(EPOCH + 150)
+        assert bool(db.open_trades()) == (confirm == 0)
+        await eng.step(EPOCH + 155)
+        assert len(db.open_trades()) == 1
+
+    asyncio.run(go())

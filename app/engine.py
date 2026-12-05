@@ -250,7 +250,7 @@ class Engine:
             return
         up_tok, dn_tok = meta["tokens"][ui], meta["tokens"][di]
         kl, up_asks, dn_asks = await asyncio.gather(
-            self.latency.measure(asset, "spot_candles", self.feed.klines, asset),
+            self.latency.measure_spot(asset, self.feed.klines),
             self.latency.measure(asset, "book_up", self.md.book_asks, up_tok),
             self.latency.measure(asset, "book_down", self.md.book_asks, dn_tok),
         )
@@ -396,7 +396,9 @@ class Engine:
                                "min_price": cfg["min_price"], "max_price": cfg["max_price"]})
 
     @staticmethod
-    def confirmed(previous, slug, token, now, fingerprint=None):
+    def confirmed(previous, slug, token, now, fingerprint=None, *, entry_confirm=1):
+        if entry_confirm == 0:
+            return True
         return (previous is not None and previous[:2] == (slug, token)
                 and 0 < now - previous[2] <= max(15, 3 * config.POLL_SECONDS)
                 and (fingerprint is None or previous[3] != fingerprint))
@@ -419,7 +421,8 @@ class Engine:
         if real_edge < dec.need:
             self.rt.skip[asset] = f"после симуляции исполнения edge {real_edge:+.1%} < {dec.need:.1%}"
             return
-        if not self.confirmed(previous_candidate, meta["slug"], dec.token, now, fingerprint):
+        if not self.confirmed(previous_candidate, meta["slug"], dec.token, now, fingerprint,
+                              entry_confirm=cfg.get("entry_confirm", 1)):
             self._entry_candidates[asset] = (meta["slug"], dec.token, now, fingerprint)
             self.rt.skip[asset] = "ждём повторного подтверждения входа"
             return

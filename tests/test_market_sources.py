@@ -197,3 +197,106 @@ def test_btc_impulse_is_bounded_in_time_and_rejects_stale_or_interrupted_stream(
     assert stream.btc_impulse(131) == pytest.approx(10000 * math.log(1.001))
     assert stream.btc_impulse(134) is None
     assert stream.btc_impulse(141) is None
+
+
+def test_aggtrade_replaces_only_current_binance_close_and_falls_back(monkeypatch):
+    from app import feeds
+
+    clock = [901.5]
+    monkeypatch.setattr(feeds.time, "time", lambda: clock[0])
+    rows = [[t * 1000, "100", "110", "90", str(100 + (t // 60) % 2)]
+            for t in range(240, 961, 60) if t <= 900]
+
+    def respond(request):
+        assert request.url.params["symbol"] == "ETHUSDT"
+        return httpx.Response(200, json=rows)
+
+    def event(symbol, stamp, price):
+        return {"data": {"e": "aggTrade", "s": symbol, "T": stamp, "p": str(price)}}
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            stream = BinanceCandles()
+            feed = PriceFeed(client, ttl=20, stream=stream)
+            for symbol in feeds.BINANCE_ASSETS:
+                stream.ingest_trade(event(symbol, 901000, 104))
+            stream.ingest_trade(event("ETHUSDT", 900500, 60))   # out of order
+            stream.ingest_trade(event("ETHUSDT", 999000, 900))  # too far in the future
+            assert set(stream.last_trade) == set(feeds.BINANCE_ASSETS.values())
+            initial = feeds.parse_binance(rows)
+            fresh = await feed.klines("ETH")
+            assert fresh[:-1] == initial[:-1] and fresh[-1]["o"] == initial[-1]["o"]
+            assert fresh[-1]["c"] == 104 and fresh[-1]["source"] == feeds.AGG_TRADE_SOURCE
+            assert feeds.sigma_per_sec(fresh) == feeds.sigma_per_sec(initial)
+            assert feed._cache["ETH"][1] == initial  # The override cannot pollute the fallback.
+            clock[0] = 903.0  # 2 seconds old is not fresh.
+            assert await feed.klines("ETH") == initial
+            stream.ingest_trade(event("ETHUSDT", 903000, 105))
+            assert (await feed.klines("ETH"))[-1]["c"] == 105
+            stream.last_trade.clear()  # The disconnect path clears only the trade cache.
+            assert await feed.klines("ETH") == initial
+            clock[0] = 960.2
+            stream.ingest_trade(event("ETHUSDT", 959900, 108))
+            assert stream.last_trade["ETH"] == (959.9, 108)
+            current = [{"t": 960, "o": 102, "c": 102}]
+            assert stream.with_trade("ETH", current, clock[0]) is current
+            assert stream.with_trade("ETH", initial, clock[0]) is initial
+
+    asyncio.run(go())
+
+
+def test_aggtrade_stream_subscribes_all_assets_and_clears_on_disconnect(monkeypatch):
+    from app import feeds
+
+    urls = []
+    cleared = asyncio.Event()
+    real_sleep = asyncio.sleep
+
+    class Socket:
+        def __init__(self):
+            self.sent = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def recv(self):
+            if self.sent:
+                raise OSError("network")
+            self.sent = True
+            return json.dumps({"data": {"e": "aggTrade", "s": "BTCUSDT", "p": "102",
+                                        "T": int(feeds.time.time() * 1000)}})
+
+    def connect_(url, **kwargs):
+        urls.append(url)
+        return Socket()
+
+    class Spot(BinanceCandles):
+        def ingest_trade(self, message):
+            super().ingest_trade(message)
+            assert self.last_trade["BTC"][1] == 102
+
+    async def sleep_(delay):
+        if delay:
+            cleared.set()
+            await asyncio.Event().wait()
+        else:
+            await real_sleep(0)
+
+    async def go():
+        monkeypatch.setattr(feeds, "connect", connect_)
+        monkeypatch.setattr(feeds.asyncio, "sleep", sleep_)
+        stream = Spot()
+        task = asyncio.create_task(stream._run_stream("aggTrade", stream.ingest_trade, stream.last_trade.clear))
+        try:
+            await asyncio.wait_for(cleared.wait(), 1)
+            assert not stream.last_trade
+            assert set(urls[0].split("=")[-1].split("/")) == {
+                f"{symbol.lower()}@aggTrade" for symbol in feeds.BINANCE_ASSETS}
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(go())

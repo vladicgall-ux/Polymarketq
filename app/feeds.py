@@ -17,12 +17,14 @@ BINANCE_HOSTS = ("https://data-api.binance.vision", "https://api.binance.com")
 
 BINANCE_SOCKET = "wss://stream.binance.com:443/stream?streams="
 BINANCE_ASSETS = {symbols[0]: asset for asset, symbols in SYMBOLS.items()}
+AGG_TRADE_SOURCE = "Binance aggTrade"
 log = logging.getLogger(__name__)
 
 
 class BinanceCandles:
     def __init__(self, on_update=None):
         self.candles = {}
+        self.last_trade = {}
         self._btc_ticks = deque(maxlen=32)
         self.on_update = on_update
 
@@ -82,22 +84,64 @@ class BinanceCandles:
             return None
         return ordered
 
-    async def run(self):
-        streams = "/".join(f"{symbol.lower()}@kline_1m" for symbol in BINANCE_ASSETS)
+    def ingest_trade(self, message):
+        event = message.get("data", {})
+        try:
+            if event["e"] != "aggTrade":
+                return
+            asset = BINANCE_ASSETS[event["s"]]
+            stamp = int(event["T"]) / 1000
+            price = float(event["p"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return
+        if not math.isfinite(price) or price <= 0 or stamp <= 0 or stamp > time.time() + 1:
+            return
+        previous = self.last_trade.get(asset)
+        if previous is None or stamp >= previous[0]:
+            self.last_trade[asset] = (stamp, price)
+
+    def with_trade(self, asset, candles, now):
+        tick = self.last_trade.get(asset)
+        minute = int(now) // 60 * 60
+        if not candles or not tick or candles[-1]["t"] != minute:
+            return candles
+        stamp, price = tick
+        # A fresh trade from the previous minute must not alter this minute.
+        if stamp < minute or not 0 <= now - stamp < 2:
+            return candles
+        current = {**candles[-1], "c": price, "source": AGG_TRADE_SOURCE}
+        return [*candles[:-1], current]
+
+    def _clear_candles(self):
+        self.candles.clear()
+        self._btc_ticks.clear()
+
+    async def _run_stream(self, suffix, ingest, reset):
+        streams = "/".join(f"{symbol.lower()}@{suffix}" for symbol in BINANCE_ASSETS)
         delay = 1
-        while True:
-            try:
-                async with connect(BINANCE_SOCKET + streams, open_timeout=8, close_timeout=2) as ws:
-                    while True:
-                        async with asyncio.timeout(10):
-                            self.ingest(json.loads(await ws.recv()))
-                        delay = 1
-            except (OSError, WebSocketException, ValueError, TypeError, AttributeError) as exc:
-                self.candles.clear()
-                self._btc_ticks.clear()
-                log.warning("Binance WebSocket: REST fallback (%s)", type(exc).__name__)
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 60)
+        try:
+            while True:
+                try:
+                    async with connect(BINANCE_SOCKET + streams, open_timeout=8, close_timeout=2) as ws:
+                        while True:
+                            async with asyncio.timeout(10):
+                                ingest(json.loads(await ws.recv()))
+                            if suffix == "aggTrade":
+                                # A busy spot feed must yield even when recv() has a backlog.
+                                await asyncio.sleep(0)
+                            delay = 1
+                except (OSError, WebSocketException, ValueError, TypeError, AttributeError) as exc:
+                    reset()
+                    log.warning("Binance WebSocket %s: fallback (%s)", suffix, type(exc).__name__)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60)
+        finally:
+            reset()
+
+    async def run(self):
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(self._run_stream("kline_1m", self.ingest, self._clear_candles))
+            tasks.create_task(self._run_stream("aggTrade", self.ingest_trade, self.last_trade.clear))
 
 
 def parse_binance(rows):
@@ -138,6 +182,14 @@ class PriceFeed:
         return self.stream.btc_impulse(now) if self.stream else None
 
     async def klines(self, asset: str):
+        candles = await self._klines(asset)
+        # The Binance trade is USDT-based: do not mix it into Coinbase USD candles.
+        cached = self._cache.get(asset)
+        if self.stream and cached and cached[2]:
+            return self.stream.with_trade(asset, candles, time.time())
+        return candles
+
+    async def _klines(self, asset: str):
         hit = self._cache.get(asset)
         now = time.time()
         if hit:

@@ -6,6 +6,7 @@ import time
 from collections import defaultdict, deque
 
 from .execution import simulate_buy
+from .feeds import AGG_TRADE_SOURCE
 
 log = logging.getLogger(__name__)
 DELAYS = (250, 1000, 5000)
@@ -41,6 +42,16 @@ class LatencyTracker:
         result = await request(*args)
         self.observe(asset, source, (time.monotonic() - started) * 1000)
         return result
+
+    async def measure_spot(self, asset, request):
+        started = time.monotonic()
+        candles = await request(asset)
+        millis = (time.monotonic() - started) * 1000
+        self.observe(asset, "spot_candles", millis)
+        if candles:
+            suffix = "agg" if candles[-1].get("source") == AGG_TRADE_SOURCE else "kline"
+            self.observe(asset, f"spot_candles_{suffix}", millis)
+        return candles
 
     def metrics_snapshot(self):
         return {asset: {name: tuple(values) for name, values in groups.items()}
@@ -113,6 +124,8 @@ def report(rows, metrics, assets):
     out = ["Задержка PAPER · медиана / p95"]
     labels = {"queue": "очередь события", "data": "данные",
               "market_meta": "рынок/метаданные (Gamma или кэш)", "spot_candles": "свечи/спот",
+              "spot_candles_agg": "свечи/спот · aggTrade",
+              "spot_candles_kline": "свечи/спот · kline (включая REST)",
               "book_up": "стакан Up", "book_down": "стакан Down",
               "oracle_cache": "Chainlink (чтение из памяти)", "model": "расчёт модели",
               "db": "запись сделки", "event_entry": "событие → запись входа PAPER", "result": "конец → подтверждённый итог",
