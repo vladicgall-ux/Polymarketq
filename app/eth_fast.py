@@ -7,7 +7,7 @@ import logging
 import time
 from collections import Counter
 
-from . import edge, oracle_learning
+from . import adaptive_eth, edge, oracle_learning
 from .execution import simulate_buy
 
 log = logging.getLogger("eth_fast")
@@ -28,7 +28,10 @@ def execute(asks, probability, fee):
         return {"status": "depth"}
     if not .10 <= result["entry"] <= .90 or probability - result["break_even"] < edge.MIN_EDGE:
         return {"status": "price"}
-    return {"status": "fill", "entry": result["entry"], "shares": result["shares"]}
+    stress = simulate_buy(asks, edge.STAKE, 0, edge.BASE_SLIP + .01, fee)
+    stressed_shares = stress["shares"] if stress and stress["entry"] <= .90 else None
+    return {"status": "fill", "entry": result["entry"], "shares": result["shares"],
+            "stress_shares": stressed_shares}
 
 
 async def capture(frame, token, started, probability, fee, deadline=None):
@@ -52,8 +55,9 @@ async def capture(frame, token, started, probability, fee, deadline=None):
 
 
 class EthFast:
-    def __init__(self, db, learner, frame):
+    def __init__(self, db, learner, frame, adaptive=None):
         self.db, self.learner, self.frame = db, learner, frame
+        self.adaptive = adaptive
         self.slug = None
         self.history = []
         self.evaluated = False
@@ -100,16 +104,19 @@ class EthFast:
         if initial["status"] != "fill":
             return
         token = snap.up_token if side == "up" else snap.dn_token
+        plan = self.adaptive.plan(side, chance) if self.adaptive else None
         started = time.monotonic()
         remaining = end_ts - observed - 60  # Same final entry boundary as /learn.
         task = asyncio.create_task(self.measure(snap.slug, end_ts, ms, side, chance, token, fee,
-                                                initial, started, started + max(0, remaining)))
+                                                initial, started, started + max(0, remaining), plan))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
-    async def measure(self, slug, end, ms, side, chance, token, fee, initial, started, deadline):
+    async def measure(self, slug, end, ms, side, chance, token, fee, initial, started, deadline, plan=None):
         try:
             fills = {0: initial, **await capture(self.frame, token, started, chance, fee, deadline)}
+            if plan is not None:
+                fills["_adaptive"] = {**plan, "decision": adaptive_eth.decide(plan, fills[1000], edge.STAKE)}
             await asyncio.to_thread(self.db.record_eth_fast, slug, end, ms, side, chance, json.dumps(fills))
         except Exception:
             log.exception("Не удалось записать замер ETH PAPER")

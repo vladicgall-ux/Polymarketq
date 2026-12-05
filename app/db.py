@@ -353,7 +353,7 @@ class DB:
     def eth_fast_rows(self, cutoff):
         with self._ro() as c:
             return c.execute(
-                "SELECT f.*, o.winner FROM eth_fast f LEFT JOIN market_log_outcomes o ON f.slug=o.slug "
+                "SELECT f.*, o.winner, o.known_ts FROM eth_fast f LEFT JOIN market_log_outcomes o ON f.slug=o.slug "
                 "WHERE f.end_ts>=? ORDER BY f.end_ts, f.slug", (cutoff,)).fetchall()
 
     def prune_market_log(self, cutoff):

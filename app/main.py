@@ -7,6 +7,7 @@ from .chainlink_feed import ChainlinkFeed
 
 from . import config
 from .bot import TelegramUI
+from .adaptive_eth import AdaptiveEth
 from .db import DB
 from .engine import Engine
 from .eth_fast import EthFast
@@ -30,7 +31,8 @@ async def main():
     ui = TelegramUI(db, settings, rt)
     learner = PaperLearner(db.path, settings)
     ui.learner = learner
-    eth_fast = EthFast(db, learner, md.cached_book_frame)
+    adaptive = AdaptiveEth(db)
+    eth_fast = EthFast(db, learner, md.cached_book_frame, adaptive)
     ui.eth_fast = eth_fast
     credentials = {
         "apiKey": os.getenv("POLYBOLT_CLOB_API_KEY", "").strip(),
@@ -56,7 +58,7 @@ async def main():
     tasks = [asyncio.create_task(engine.run()), asyncio.create_task(engine.run_reports()),
              asyncio.create_task(engine.send_entry_messages()), asyncio.create_task(spot_stream.run()),
              asyncio.create_task(engine.run_fast_settlement()), asyncio.create_task(engine.run_trade_outbox()),
-             asyncio.create_task(md.prefetch_next(settings)), asyncio.create_task(learner.run())]
+             asyncio.create_task(md.prefetch_next(settings)), asyncio.create_task(learner.run()), asyncio.create_task(adaptive.run())]
     if groq:
         tasks.append(asyncio.create_task(groq.run()))
     if chainlink:

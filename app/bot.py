@@ -17,7 +17,7 @@ from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup,
 )
 
-from . import calibration, config, edge, eth_fast, groq_review, latency
+from . import adaptive_eth, calibration, config, edge, eth_fast, groq_review, latency
 from .research import timing_report
 from .settings import SPECS, Settings, parse
 
@@ -26,7 +26,7 @@ log = logging.getLogger("bot")
 COMMANDS = [("status", "Состояние и рынки"), ("balance", "Баланс и equity"), ("stats", "Статистика"),
             ("trades", "Последние сделки"), ("open", "Открытые позиции"), ("calibration", "Качество модели"),
             ("timing", "Ранний и обычный вход"), ("edge", "Проверка доходности PAPER"), ("latency", "Скорость данных и уведомлений"),
-            ("ethfast", "Тест ETH после задержки"), ("learn", "Самообучение стратегии PAPER"), ("groq", "Сравнение с фильтром Groq"), ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
+            ("adapt", "Фильтр риска ETH PAPER"), ("ethfast", "Тест ETH после задержки"), ("learn", "Самообучение стратегии PAPER"), ("groq", "Сравнение с фильтром Groq"), ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
             ("pause", "Остановить торговлю"), ("resume", "Возобновить торговлю"), ("help", "Справка")]
 
 
@@ -244,6 +244,12 @@ class TelegramUI:
                 chunk += escaped
             if chunk:
                 await m.answer(chunk)
+
+        @d.message(Command("adapt"))
+        async def adaptive_report(m: Message):
+            rows = await asyncio.to_thread(self.db.eth_fast_rows, int(time.time()) - 7 * 86400)
+            output = "\n".join(adaptive_eth.summary(rows, edge.STAKE))
+            await m.answer(html.escape(output))
 
         @d.message(Command("ethfast"))
         async def eth_fast_report(m: Message):
