@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from collections import Counter
 from datetime import datetime, timezone
+from itertools import islice
 
 from . import edge
 
@@ -108,10 +109,10 @@ def weights_as_of(windows, now):
     return fit([item[2:] for item in sorted(samples)[-TRAIN_LIMIT:]])
 
 
-def evaluate(windows, *, forward_since=None):
+def evaluate(windows, *, forward_since=None, snapshot_fn=snapshot):
     samples = []
     for window in windows:
-        found = snapshot(window)
+        found = snapshot_fn(window)
         if found is None:
             continue
         i, row, market, x = found
@@ -133,7 +134,10 @@ def evaluate(windows, *, forward_since=None):
         while index < len(resolved) and (resolved[index][1] + 1) * 1000 <= stamp:
             index += 1
         # Production labels always follow their market, but enforce sample-time exclusion too.
-        earlier = tuple(v for v in resolved[:index] if v[0] < stamp and v[2] != slug)[-TRAIN_LIMIT:]
+        earlier = tuple(reversed(tuple(islice(
+            (resolved[j] for j in range(index - 1, -1, -1)
+             if resolved[j][0] < stamp and resolved[j][2] != slug), TRAIN_LIMIT
+        ))))
         if earlier != cohort:
             cohort = earlier
             weights = fit([(market_logit(v[3]), v[4], v[5]) for v in cohort])

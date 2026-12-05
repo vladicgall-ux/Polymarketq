@@ -28,12 +28,13 @@ def _local(ts: float) -> str:
 
 
 class Engine:
-    def __init__(self, db, settings, md, feed, strategy, notifier, rt, chainlink=None, groq=None, eth_fast=None):
+    def __init__(self, db, settings, md, feed, strategy, notifier, rt, chainlink=None, groq=None, eth_fast=None, eth_flow=None):
         self.db, self.settings, self.md, self.feed = db, settings, md, feed
         self.strategy, self.notifier, self.rt = strategy, notifier, rt
         self.chainlink = chainlink
         self.groq = groq
         self.eth_fast = eth_fast
+        self.eth_flow = eth_flow
         self._updates = asyncio.Event()
         self._entry_messages = asyncio.Queue()
         self._report_ready = asyncio.Event()
@@ -293,6 +294,9 @@ class Engine:
         if not blocked:
             await self.try_paper_entry(meta, snap, op, epoch, now, cfg, previous_candidate,
                                        fingerprint, up_asks, dn_asks, received)
+
+        if asset == "ETH" and self.eth_flow is not None:
+            details["binance_flow"] = self.eth_flow.snapshot(observed)
 
         for b in reversed(PROBE_BUCKETS):
             if b <= elapsed < b + 40:

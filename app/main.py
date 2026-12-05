@@ -11,6 +11,7 @@ from .adaptive_eth import AdaptiveEth
 from .db import DB
 from .engine import Engine
 from .eth_fast import EthFast
+from .binance_flow import BinanceFlow
 from .feeds import BinanceCandles, PriceFeed
 from .market_data import MarketData
 from .paper_learning import PaperLearner
@@ -50,13 +51,14 @@ async def main():
     chainlink_key = os.getenv("POLYBOLT_CHAINLINK_API_KEY", "").strip()
     chainlink = ChainlinkFeed(credentials, chainlink_key) if chainlink_key and all(credentials.values()) else None
     spot_stream = BinanceCandles()
+    eth_flow = BinanceFlow()
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
     groq_enabled = os.getenv("GROQ_SHADOW", "").strip() == "1"
     groq = GroqReviewer(db, groq_key, frame=md.cached_book_frame) if groq_enabled and groq_key else None
     if groq_enabled and not groq:
         logging.warning("Groq PAPER: GROQ_API_KEY не задан, наблюдение выключено")
     engine = Engine(db, settings, md, PriceFeed(md.client, stream=spot_stream),
-                    AdaptiveStrategy(), ui, rt, chainlink, groq=groq, eth_fast=eth_fast)
+                    AdaptiveStrategy(), ui, rt, chainlink, groq=groq, eth_fast=eth_fast, eth_flow=eth_flow)
     announce_price_source(ui, engine.chainlink)
     ui.groq = groq
     md.on_update = engine.book_updated
@@ -66,6 +68,8 @@ async def main():
              asyncio.create_task(engine.send_entry_messages()), asyncio.create_task(spot_stream.run()),
              asyncio.create_task(engine.run_fast_settlement()), asyncio.create_task(engine.run_trade_outbox()),
              asyncio.create_task(md.prefetch_next(settings)), asyncio.create_task(learner.run()), asyncio.create_task(adaptive.run())]
+    if "ETH" in settings.get("assets").split(","):
+        tasks.append(asyncio.create_task(eth_flow.run()))
     if groq:
         tasks.append(asyncio.create_task(groq.run()))
     if chainlink:

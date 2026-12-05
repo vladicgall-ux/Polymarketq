@@ -10,10 +10,10 @@ from contextlib import closing
 from itertools import groupby
 from pathlib import Path
 
-from . import edge, oracle_learning
+from . import edge, flow_learning, oracle_learning
 
 log = logging.getLogger("paper_learning")
-INTERVAL = 15 * 60
+INTERVAL = 5 * 60
 MIN_TRAIN = 50
 TRAIN_LIMIT = 120
 MIN_CHECK = 30
@@ -151,6 +151,8 @@ def summarize(path, now, assets, *, return_weights=False):
                                    f"ROI {total/(edge.STAKE*len(values)):+.1%} · просадка ${drawdown:.2f}")
             forward_since = oracle_learning.ETH_FORWARD_START if asset == "ETH" else None
             out.extend(oracle_learning.report(windows, forward_since=forward_since))
+            if asset == "ETH":
+                out.extend(flow_learning.report(windows))
             if return_weights and asset == "ETH":
                 weights = oracle_learning.weights_as_of(windows, now)
     out.append("\nСтавка $10 на сигнал. Не симуляция портфеля; сделки и пауза не меняются.")

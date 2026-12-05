@@ -12,15 +12,18 @@ SHADOW_STAKE = 10.0
 
 
 def pack_snapshot(*, open_price, spot, sigma, source, up_asks, down_asks, cfg,
-                  elapsed, acquisition_ms, event_ms, blocked, book_seen_ms=None):
+                  elapsed, acquisition_ms, event_ms, blocked, book_seen_ms=None, binance_flow=None):
     # Store only top ten levels per side; shadow fills still use the full book.
-    return json.dumps({
+    payload = {
         "open_price": open_price, "spot": spot, "sigma_per_sec": sigma, "source": source,
         "up_asks": up_asks[:10], "down_asks": down_asks[:10],
         "fee_schedule": cfg.get("fee_schedule"), "fallback_fee_pct": cfg["fee_pct"],
         "slippage": cfg["slippage"], "elapsed": elapsed, "acquisition_ms": acquisition_ms,
         "event_ms": event_ms, "spot_guard": blocked, "book_seen_ms": book_seen_ms,
-    }, separators=(",", ":"))
+    }
+    if binance_flow is not None:
+        payload["binance_flow"] = binance_flow
+    return json.dumps(payload, separators=(",", ":"))
 
 
 class TimingExperiment:
