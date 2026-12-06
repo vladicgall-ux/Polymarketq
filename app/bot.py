@@ -17,7 +17,7 @@ from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup,
 )
 
-from . import adaptive_eth, calibration, config, edge, eth_fast, groq_review, latency
+from . import adaptive_eth, calibration, config, edge, eth_fast, eth_thresholds, groq_review, latency
 from .research import timing_report
 from .settings import SPECS, Settings, parse
 
@@ -31,7 +31,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("timing", "Ранний и обычный вход"), ("edge", "Проверка доходности PAPER"), ("latency", "Скорость данных и уведомлений"),
             ("adapt", "Фильтр риска ETH PAPER"), ("ethfast", "Тест ETH после задержки"), ("learn", "Самообучение стратегии PAPER"), ("groq", "Сравнение с фильтром Groq"), ("lab", "Эксперименты Groq PAPER"), ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
             ("ethpaper", "Отдельный виртуальный счёт ETH"), ("ethpaper_start", "Запустить отдельный счёт ETH"),
-            ("ethpaper_stop", "Остановить новые входы ETH"),
+            ("eththresholds", "Сравнение порогов ETH PAPER"), ("ethpaper_stop", "Остановить новые входы ETH"),
             ("pause", "Остановить торговлю"), ("resume", "Возобновить торговлю"), ("help", "Справка")]
 
 
@@ -86,6 +86,7 @@ class TelegramUI:
         self.learner = None
         self.eth_fast = None
         self.eth_wallet = None
+        self._thresholds_running = False
         self.price_source = BINANCE_WARNING
         self.bot = Bot(config.TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML,
                                                                   link_preview_is_disabled=True))
@@ -304,6 +305,17 @@ class TelegramUI:
                 chunk += escaped
             if chunk:
                 await m.answer(chunk)
+
+        @d.message(Command("eththresholds"))
+        async def eth_threshold_report(m: Message):
+            if self._thresholds_running:
+                return await m.answer("Сравнение уже считается.")
+            self._thresholds_running = True
+            try:
+                output = await asyncio.to_thread(eth_thresholds.report, self.db.path, int(time.time()))
+                await m.answer(html.escape(output))
+            finally:
+                self._thresholds_running = False
 
         @d.message(Command("ethpaper", "ethpaper_start", "ethpaper_stop"))
         async def eth_wallet_command(m: Message, command: CommandObject):

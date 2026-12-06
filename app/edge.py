@@ -89,7 +89,7 @@ def select_signal(row, adjusted, *, strict=False, stake=STAKE):
     return signal_diagnostics(row, adjusted, strict=strict, stake=stake)[0]
 
 
-def signal_diagnostics(row, adjusted, *, strict=False, stake=STAKE):
+def signal_diagnostics(row, adjusted, *, strict=False, stake=STAKE, min_edge=None):
     """Same signal selection, plus the furthest filter reached and best net edge."""
     if not in_entry_window(row, strict):
         return None, "снимок вне периода входа", None
@@ -99,7 +99,7 @@ def signal_diagnostics(row, adjusted, *, strict=False, stake=STAKE):
     stage = 0
     reasons = ("вероятность ниже порога", "нет свежего стакана", "недостаточная глубина для ставки",
                "расчётная цена вне 10–90¢", "недостаточное преимущество после расходов")
-    threshold = STRICT_MIN_EDGE if strict else MIN_EDGE
+    threshold = (STRICT_MIN_EDGE if strict else MIN_EDGE) if min_edge is None else min_edge
     for side, probability in (("up", p), ("down", 1 - p)):
         raw = row["p_up"] if side == "up" else 1 - row["p_up"]
         if strict and min(raw, probability) < STRICT_MIN_PROBABILITY:
@@ -136,7 +136,7 @@ def replay_outcome(window, signal_index, side, probability, delay, adverse, *, s
     return (sim["shares"] if won else 0) - STAKE, None
 
 
-def replay_fill(window, signal_index, side, probability, delay, adverse, *, strict=False, stake=STAKE):
+def replay_fill(window, signal_index, side, probability, delay, adverse, *, strict=False, stake=STAKE, min_edge=None):
     """Price/depth test independent of the market's eventual outcome."""
     signal = window[signal_index]
     ts = signal["observed_ms"]
@@ -158,7 +158,8 @@ def replay_fill(window, signal_index, side, probability, delay, adverse, *, stri
         return None, "нет исполнимой глубины по этой цене"
     if sim["entry"] > 0.90:
         return None, "цена выше лимита"
-    if probability - sim["break_even"] < (STRICT_MIN_EDGE if strict else MIN_EDGE):
+    threshold = (STRICT_MIN_EDGE if strict else MIN_EDGE) if min_edge is None else min_edge
+    if probability - sim["break_even"] < threshold:
         return None, "эдж после расходов ниже порога"
     return {**sim, "observed_ms": candidate["observed_ms"]}, None
 
