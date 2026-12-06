@@ -49,16 +49,26 @@ def _forecasts(ordered, *, since=0):
         yield sample, oracle_learning.predict(market, features, weights)
 
 
-def _simulate(sample, prob, threshold):
+def _quote(sample, prob, threshold):
+    """The same accepted entry quote for all read-only ETH reports."""
     _, _, _, _, _, up_won, window, i = sample
     candidate, _, net = edge.signal_diagnostics(window[i], lambda _: prob, stake=STAKE, min_edge=threshold)
     if not candidate:
-        return (False, None, None), net
+        return False, None, None, net
     _, side, chance = candidate
     fill, reason = edge.replay_fill(window, i, side, chance, *edge.PRIMARY_SCENARIO,
                                   stake=STAKE, min_edge=threshold)
-    pnl = ((fill["shares"] if up_won == (side == "up") else 0) - STAKE) if fill else None
-    return (True, pnl, reason), net
+    return True, (fill, up_won == (side == "up")) if fill is not None else None, reason, net
+
+
+def _simulate(sample, prob, threshold):
+    signal, quoted, reason, net = _quote(sample, prob, threshold)
+    pnl = None if quoted is None else payout(*quoted) - STAKE
+    return (signal, pnl, reason), net
+
+
+def payout(fill, won):
+    return fill["shares"] if won else 0.0
 
 
 def compare(windows):
