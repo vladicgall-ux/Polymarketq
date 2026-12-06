@@ -98,11 +98,14 @@ def test_telegram_routes_eth_wallet_commands(tmp_path, monkeypatch):
         settings.set("assets", "ETH")
         ui = TelegramUI(db, settings, Runtime())
         ui.eth_wallet = eth_wallet.EthWallet(db)
+        ui.eth_wallet4 = eth_wallet.EthWallet(db, parallel=True)
         handler = next(h.callback for h in ui.dp.message.handlers if h.callback.__name__ == "eth_wallet_command")
         msg = SimpleNamespace(answer=AsyncMock())
         try:
             for name, response in (("ethpaper", "не запущен"), ("ethpaper_start", "0/50"),
-                                   ("ethpaper_stop", "Активного теста")):
+                                   ("ethpaper_stop", "Активного теста"),
+                                   ("ethpaper4", "/ethpaper4_start"), ("ethpaper4_start", "/ethpaper_start"),
+                                   ("ethpaper4_stop", "Активного теста")):
                 await handler(msg, SimpleNamespace(command=name))
                 assert response in msg.answer.call_args.args[0]
         finally:
@@ -216,3 +219,58 @@ def test_signal_reason_keeps_furthest_gate(asks, reason):
     assert candidate is None and why == reason
     assert (best is not None) == reason.startswith("недостаточное преимущество")
     assert edge.select_signal(row, lambda _: .54, stake=9) is None
+
+
+def test_parallel_four_has_independent_balance_and_same_model(tmp_path, monkeypatch):
+    db = DB(tmp_path / "paper.db", 350)
+    db.pause(True)
+    six = eth_wallet.EthWallet(db)
+    four = eth_wallet.EthWallet(db, parallel=True)
+    for i in range(60):
+        record(db, i, outcome=True)
+    partial = record(db, 60)
+    now = partial[1]["observed_ms"] // 1000
+    monkeypatch.setattr(eth_wallet.time, "time", lambda: now)
+    assert "/ethpaper_start" in four.start(now)
+    six.start(now - 300)
+    # A model prediction that passes both initial filters but only +4 after costs.
+    monkeypatch.setattr(eth_wallet.oracle_learning, "predict", lambda *args: .60)
+    assert "+4 п.п." in four.start(now)
+    four.tick(partial[2]["observed_ms"] // 1000)
+    assert "Окон с записью: 0" in four.report()
+    first = record(db, 61)
+    fill_at = first[2]["observed_ms"] // 1000
+    six.tick(fill_at)
+    four.tick(fill_at)
+    assert "Исполнено 0/1" in six.report() and "свободно $300.00" in six.report()
+    assert "Исполнено 1/1" in four.report() and "свободно $291.00" in four.report()
+    with db._ro() as c:
+        six_weights = c.execute("SELECT weights FROM eth_wallet").fetchone()[0]
+        four_weights = c.execute("SELECT weights FROM eth_wallet4").fetchone()[0]
+        assert six_weights == four_weights
+    reopened = eth_wallet.EthWallet(DB(db.path, 350), parallel=True)
+    assert "свободно $291.00" in reopened.report()
+    assert "Баланс не сброшен" in reopened.start(fill_at)
+    reopened.stop()
+    db.finalize_market_log(first[0]["slug"], first[0]["end_ts"], first[0]["known_ts"], "Up")
+    reopened.tick(first[0]["known_ts"] + 1)
+    assert "остановлен" in reopened.report() and "закрыто 1" in reopened.report()
+    assert "остановлен" not in six.report() and "свободно $300.00" in six.report()
+    assert db.state()["paused"] and db.state()["balance"] == 350
+
+
+def test_parallel_fails_if_only_initial_price_passes(tmp_path, monkeypatch):
+    db = DB(tmp_path / "paper.db", 300)
+    for i in range(60):
+        record(db, i, outcome=True)
+    now = series(60)[1]["observed_ms"] // 1000
+    monkeypatch.setattr(eth_wallet.time, "time", lambda: now)
+    six = eth_wallet.EthWallet(db)
+    six.start(now)
+    four = eth_wallet.EthWallet(db, parallel=True)
+    four.start(now)
+    monkeypatch.setattr(eth_wallet.oracle_learning, "predict", lambda *args: .58)
+    window = record(db, 61)
+    four.tick(window[2]["observed_ms"] // 1000)
+    assert "Исполнено 0/1" in four.report()
+    assert "эдж после расходов ниже порога" in four.report()

@@ -46,6 +46,7 @@ async def main():
     eth_fast = EthFast(db, learner, md.cached_book_frame, adaptive)
     ui.eth_fast = eth_fast
     ui.eth_wallet = EthWallet(db)
+    ui.eth_wallet4 = EthWallet(db, parallel=True)
     credentials = {
         "apiKey": os.getenv("POLYBOLT_CLOB_API_KEY", "").strip(),
         "secret": os.getenv("POLYBOLT_CLOB_API_SECRET", "").strip(),
@@ -71,7 +72,7 @@ async def main():
              asyncio.create_task(engine.send_entry_messages()), asyncio.create_task(spot_stream.run()),
              asyncio.create_task(engine.run_fast_settlement()), asyncio.create_task(engine.run_trade_outbox()),
              asyncio.create_task(md.prefetch_next(settings)), asyncio.create_task(learner.run()), asyncio.create_task(adaptive.run())]
-    tasks.append(asyncio.create_task(ui.eth_wallet.run()))
+    tasks.extend(asyncio.create_task(wallet.run()) for wallet in (ui.eth_wallet, ui.eth_wallet4))
     if "ETH" in settings.get("assets").split(","):
         tasks.append(asyncio.create_task(eth_flow.run()))
     if groq:

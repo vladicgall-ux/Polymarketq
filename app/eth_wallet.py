@@ -10,6 +10,7 @@ from . import edge, flow_learning, oracle_learning, paper_learning
 
 START = 300
 STAKE_PCT = 0.03
+PARALLEL_MIN_EDGE = 0.04
 LAST_TICK_FOR_ENTRY = 248
 NO_SIGNAL = "не пройдены условия входа (цена, глубина или преимущество)"
 OCCUPIED = "предыдущая позиция не рассчитана к концу периода входа"
@@ -17,63 +18,75 @@ log = logging.getLogger(__name__)
 
 
 class EthWallet:
-    def __init__(self, db):
+    def __init__(self, db, *, parallel=False):
         self.db = db
+        self.parallel = parallel
+        self.min_edge = PARALLEL_MIN_EDGE if parallel else edge.MIN_EDGE
+        self.command = "ethpaper4" if parallel else "ethpaper"
+        self._wallet, self._windows = (("eth_wallet4", "eth_wallet4_windows") if parallel
+                                       else ("eth_wallet", "eth_wallet_windows"))
         self.last_tick = None
         self.tick_failed = False
         with db._tx() as c:
-            c.execute("""CREATE TABLE IF NOT EXISTS eth_wallet (
+            c.execute(f"""CREATE TABLE IF NOT EXISTS {self._wallet} (
                 id INTEGER PRIMARY KEY CHECK(id=1), starts INTEGER NOT NULL,
                 active INTEGER NOT NULL, weights TEXT NOT NULL, cash REAL NOT NULL)""")
-            c.execute("""CREATE TABLE IF NOT EXISTS eth_wallet_windows (
+            c.execute(f"""CREATE TABLE IF NOT EXISTS {self._windows} (
                 window_end INTEGER PRIMARY KEY, slug TEXT NOT NULL, status TEXT NOT NULL,
                 side TEXT, stake REAL, shares REAL, fill_ms INTEGER, pnl REAL, release_ms INTEGER,
                 reason TEXT, signal_edge REAL)""")
-            columns = {row["name"] for row in c.execute("PRAGMA table_info(eth_wallet_windows)")}
+            columns = {row["name"] for row in c.execute(f"PRAGMA table_info({self._windows})")}
             if "reason" not in columns:
-                c.execute("ALTER TABLE eth_wallet_windows ADD COLUMN reason TEXT")
+                c.execute(f"ALTER TABLE {self._windows} ADD COLUMN reason TEXT")
             if "signal_edge" not in columns:
-                c.execute("ALTER TABLE eth_wallet_windows ADD COLUMN signal_edge REAL")
+                c.execute(f"ALTER TABLE {self._windows} ADD COLUMN signal_edge REAL")
 
     def start(self, now):
         with self.db._ro() as c:
-            if c.execute("SELECT 1 FROM eth_wallet").fetchone():
-                return "Тест уже создан. Проверь /ethpaper. Баланс не сброшен."
-            samples = []
-            for window in paper_learning.windows_for(c, "ETH", now - 1):
-                found = flow_learning.btc_snapshot(window)
-                if found is None:
-                    continue
-                _, row, market, features = found
-                if row["observed_ms"] < now * 1000:
-                    samples.append((row["known_ts"], row["slug"], oracle_learning.market_logit(market),
-                                    features[:4], row["winner"].lower() == "up"))
-        weights = oracle_learning.fit([row[2:] for row in sorted(samples)[-oracle_learning.TRAIN_LIMIT:]])
-        if weights is None:
-            return f"Нужно ещё истории ETH: {len(samples)}/{oracle_learning.MIN_TRAIN} пригодных окон."
+            if c.execute(f"SELECT 1 FROM {self._wallet}").fetchone():
+                return f"Тест уже создан. Проверь /{self.command}. Баланс не сброшен."
+            if self.parallel:
+                baseline = c.execute("SELECT active,weights FROM eth_wallet WHERE id=1").fetchone()
+                if not baseline or not baseline["active"]:
+                    return "Для сравнения сначала запусти основной тест +6 п.п.: /ethpaper_start."
+                weights = json.loads(baseline["weights"])
+            else:
+                samples = []
+                for window in paper_learning.windows_for(c, "ETH", now - 1):
+                    found = flow_learning.btc_snapshot(window)
+                    if found is None:
+                        continue
+                    _, row, market, features = found
+                    if row["observed_ms"] < now * 1000:
+                        samples.append((row["known_ts"], row["slug"], oracle_learning.market_logit(market),
+                                        features[:4], row["winner"].lower() == "up"))
+                weights = oracle_learning.fit([row[2:] for row in sorted(samples)[-oracle_learning.TRAIN_LIMIT:]])
+                if weights is None:
+                    return f"Нужно ещё истории ETH: {len(samples)}/{oracle_learning.MIN_TRAIN} пригодных окон."
         # Start no earlier than the next boundary even if the historical query ran slowly.
         start = (max(now, int(time.time())) // edge.WINDOW_SECONDS + 1) * edge.WINDOW_SECONDS
         with self.db._tx() as c:
-            inserted = c.execute("INSERT OR IGNORE INTO eth_wallet VALUES (1, ?, 1, ?, ?)",
+            inserted = c.execute(f"INSERT OR IGNORE INTO {self._wallet} VALUES (1, ?, 1, ?, ?)",
                                  (start, json.dumps(weights), START)).rowcount
         if not inserted:
-            return "Тест уже создан. Проверь /ethpaper. Баланс не сброшен."
-        return f"ETH PAPER: старт с окна {_utc(start)}. Отдельные $300, ставка 3%, основной бот не меняется."
+            return f"Тест уже создан. Проверь /{self.command}. Баланс не сброшен."
+        return (f"ETH PAPER +{self.min_edge * 100:.0f} п.п.: старт с окна {_utc(start)}. "
+                "Отдельные $300, ставка 3%, основной бот не меняется.")
 
     def stop(self):
         with self.db._tx() as c:
-            changed = c.execute("UPDATE eth_wallet SET active=0 WHERE id=1 AND active=1").rowcount
+            changed = c.execute(f"UPDATE {self._wallet} SET active=0 WHERE id=1 AND active=1").rowcount
         return ("Новые входы ETH PAPER остановлены. Открытая позиция дождётся исхода."
                 if changed else "Активного теста ETH PAPER нет.")
 
     def tick(self, now):
         with self.db._ro() as c:
-            if not c.execute("SELECT 1 FROM eth_wallet WHERE active=1 OR EXISTS "
-                             "(SELECT 1 FROM eth_wallet_windows WHERE status='OPEN')").fetchone():
+            if not c.execute(f"SELECT 1 FROM {self._wallet} WHERE active=1 OR EXISTS "
+                             f"(SELECT 1 FROM {self._windows} WHERE status='OPEN')").fetchone():
                 return
         with self.db._tx() as c:
-            session = c.execute("SELECT * FROM eth_wallet WHERE id=1").fetchone()
-            position = c.execute("SELECT * FROM eth_wallet_windows WHERE status='OPEN'").fetchone()
+            session = c.execute(f"SELECT * FROM {self._wallet} WHERE id=1").fetchone()
+            position = c.execute(f"SELECT * FROM {self._windows} WHERE status='OPEN'").fetchone()
             cash = session["cash"]
             window_start = int(now) // edge.WINDOW_SECONDS * edge.WINDOW_SECONDS
             elapsed = now - window_start
@@ -97,12 +110,12 @@ class EthWallet:
                         self._skip(c, end, "", "BLOCKED", OCCUPIED)
                     return
                 cash += payout
-                c.execute("UPDATE eth_wallet_windows SET status=?, pnl=?, release_ms=? WHERE window_end=?",
+                c.execute(f"UPDATE {self._windows} SET status=?, pnl=?, release_ms=? WHERE window_end=?",
                           (status, pnl, free_since_ms, position["window_end"]))
-                c.execute("UPDATE eth_wallet SET cash=? WHERE id=1", (cash,))
+                c.execute(f"UPDATE {self._wallet} SET cash=? WHERE id=1", (cash,))
             if not in_test or elapsed < 60:
                 return
-            if c.execute("SELECT 1 FROM eth_wallet_windows WHERE window_end=?", (end,)).fetchone():
+            if c.execute(f"SELECT 1 FROM {self._windows} WHERE window_end=?", (end,)).fetchone():
                 return
             rows = [{**dict(row), "features": json.loads(row["snapshot"])} for row in c.execute(
                 "SELECT * FROM market_log WHERE asset='ETH' AND end_ts=? AND observed_ms<=? "
@@ -124,7 +137,7 @@ class EthWallet:
                 return
             _, signal, market, features = found
             free_since_ms = c.execute(
-                "SELECT MAX(release_ms) FROM eth_wallet_windows WHERE release_ms>=?",
+                f"SELECT MAX(release_ms) FROM {self._windows} WHERE release_ms>=?",
                 (window_start * 1000,)).fetchone()[0] or 0
             # The BTC field is a coverage check only, as in the paired /learn cohort.
             # Its value never enters the baseline forecast.
@@ -135,7 +148,8 @@ class EthWallet:
             prob = oracle_learning.predict(oracle_learning.market_logit(market), features[:4],
                                           json.loads(session["weights"]))
             if stake > 0:
-                candidate, why, best_edge = edge.signal_diagnostics(signal, lambda _: prob, stake=stake)
+                candidate, why, best_edge = edge.signal_diagnostics(
+                    signal, lambda _: prob, stake=stake, min_edge=self.min_edge)
             else:
                 candidate, why, best_edge = None, "недостаточно свободного баланса", None
             if candidate is None:
@@ -147,7 +161,8 @@ class EthWallet:
                 row["observed_ms"] >= target_ms for row in window[signal_index + 1:]
             ):
                 return
-            fill, reason = edge.replay_fill(window, signal_index, side, chance, *edge.PRIMARY_SCENARIO, stake=stake)
+            fill, reason = edge.replay_fill(
+                window, signal_index, side, chance, *edge.PRIMARY_SCENARIO, stake=stake, min_edge=self.min_edge)
             # If a late poll/restart missed the execution, do not claim a stale fill.
             if (fill is None or fill["observed_ms"] < free_since_ms
                     or now * 1000 - fill["observed_ms"] > 12000):
@@ -156,14 +171,13 @@ class EthWallet:
                               if fill["observed_ms"] < free_since_ms else "снимок устарел к моменту обработки")
                 self._skip(c, end, slug, "MISSED", reason)
                 return
-            c.execute("INSERT INTO eth_wallet_windows(window_end,slug,status,side,stake,shares,fill_ms) "
+            c.execute(f"INSERT INTO {self._windows}(window_end,slug,status,side,stake,shares,fill_ms) "
                       "VALUES (?,?,'OPEN',?,?,?,?)",
                       (end, slug, side, stake, fill["shares"], fill["observed_ms"]))
-            c.execute("UPDATE eth_wallet SET cash=? WHERE id=1", (cash - stake,))
+            c.execute(f"UPDATE {self._wallet} SET cash=? WHERE id=1", (cash - stake,))
 
-    @staticmethod
-    def _skip(c, end, slug, status, reason, *, signal_edge=None):
-        c.execute("INSERT OR IGNORE INTO eth_wallet_windows(window_end,slug,status,reason,signal_edge) "
+    def _skip(self, c, end, slug, status, reason, *, signal_edge=None):
+        c.execute(f"INSERT OR IGNORE INTO {self._windows}(window_end,slug,status,reason,signal_edge) "
                   "VALUES (?,?,?,?,?)", (end, slug, status, reason, signal_edge))
 
     async def run(self):
@@ -174,15 +188,15 @@ class EthWallet:
                 self.tick_failed = False
             except Exception:
                 self.tick_failed = True
-                log.exception("Не удалось обновить отдельный счёт ETH PAPER")
+                log.exception("Не удалось обновить отдельный счёт ETH PAPER: %s", self.command)
             await asyncio.sleep(2)
 
     def report(self):
         with self.db._ro() as c:
-            session = c.execute("SELECT * FROM eth_wallet").fetchone()
+            session = c.execute(f"SELECT * FROM {self._wallet}").fetchone()
             if session is None:
-                return "Отдельный счёт ETH PAPER не запущен. Для запуска: /ethpaper_start."
-            rows = list(c.execute("SELECT * FROM eth_wallet_windows ORDER BY window_end"))
+                return f"Отдельный счёт ETH PAPER не запущен. Для запуска: /{self.command}_start."
+            rows = list(c.execute(f"SELECT * FROM {self._windows} ORDER BY window_end"))
         pnls = [row["pnl"] for row in rows if row["status"] == "CLOSED"]
         staked = sum(row["stake"] for row in rows if row["status"] == "CLOSED")
         position = next((row for row in rows if row["status"] == "OPEN"), None)
@@ -206,7 +220,7 @@ class EthWallet:
         status = "остановлен" if not session["active"] else (
             "ожидает начала" if time.time() < session["starts"] else "включён")
         lines = [
-            f"ETH без импульса BTC · PAPER · {status} · с {_utc(session['starts'])}",
+            f"ETH без импульса BTC · PAPER +{self.min_edge * 100:.0f} п.п. · {status} · с {_utc(session['starts'])}",
             f"Старт $300 · ставка 3% · свободно ${session['cash']:.2f}",
             f"Окон с записью: {len(rows)} · оценено: {checked} · без сигнала: {counts['NO_SIGNAL']}",
             f"Исполнено {trades}/{trades + misses} сигналов · закрыто {len(pnls)}",
@@ -224,8 +238,8 @@ class EthWallet:
         if gaps:
             best = max(gaps)
             lines.append(f"Ближе всего к сигналу (из {len(gaps)} замеров): преимущество {best * 100:+.2f} п.п. "
-                         f"при пороге {edge.MIN_EDGE * 100:.2f} п.п.; "
-                         f"не хватило {(edge.MIN_EDGE - best) * 100:.2f} п.п.")
+                         f"при пороге {self.min_edge * 100:.2f} п.п.; "
+                         f"не хватило {(self.min_edge - best) * 100:.2f} п.п.")
         if position:
             lines.append(f"Открыта {position['side'].upper()} · ставка ${position['stake']:.2f} · ждём исход.")
         if voids:

@@ -31,6 +31,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("timing", "Ранний и обычный вход"), ("edge", "Проверка доходности PAPER"), ("latency", "Скорость данных и уведомлений"),
             ("adapt", "Фильтр риска ETH PAPER"), ("ethfast", "Тест ETH после задержки"), ("learn", "Самообучение стратегии PAPER"), ("groq", "Сравнение с фильтром Groq"), ("lab", "Эксперименты Groq PAPER"), ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
             ("ethpaper", "Отдельный виртуальный счёт ETH"), ("ethpaper_start", "Запустить отдельный счёт ETH"),
+            ("ethpaper4", "Параллельный тест ETH +4 п.п."),
             ("eththresholds", "Сравнение порогов ETH PAPER"), ("ethpaper_stop", "Остановить новые входы ETH"),
             ("pause", "Остановить торговлю"), ("resume", "Возобновить торговлю"), ("help", "Справка")]
 
@@ -86,6 +87,7 @@ class TelegramUI:
         self.learner = None
         self.eth_fast = None
         self.eth_wallet = None
+        self.eth_wallet4 = None
         self._thresholds_running = False
         self.price_source = BINANCE_WARNING
         self.bot = Bot(config.TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML,
@@ -317,19 +319,21 @@ class TelegramUI:
             finally:
                 self._thresholds_running = False
 
-        @d.message(Command("ethpaper", "ethpaper_start", "ethpaper_stop"))
+        @d.message(Command("ethpaper", "ethpaper_start", "ethpaper_stop",
+                           "ethpaper4", "ethpaper4_start", "ethpaper4_stop"))
         async def eth_wallet_command(m: Message, command: CommandObject):
-            if self.eth_wallet is None:
-                return await m.answer("Отдельный счёт ETH PAPER недоступен.")
             name = command.command.lower()
-            if name == "ethpaper_start":
+            wallet = self.eth_wallet4 if name.startswith("ethpaper4") else self.eth_wallet
+            if wallet is None:
+                return await m.answer("Отдельный счёт ETH PAPER недоступен.")
+            if name.endswith("_start"):
                 if "ETH" not in self.settings.get("assets").split(","):
                     return await m.answer("Для теста ETH должен быть включён в сборе данных.")
-                output = await asyncio.to_thread(self.eth_wallet.start, int(time.time()))
-            elif name == "ethpaper_stop":
-                output = await asyncio.to_thread(self.eth_wallet.stop)
+                output = await asyncio.to_thread(wallet.start, int(time.time()))
+            elif name.endswith("_stop"):
+                output = await asyncio.to_thread(wallet.stop)
             else:
-                output = await asyncio.to_thread(self.eth_wallet.report)
+                output = await asyncio.to_thread(wallet.report)
             await m.answer(html.escape(output))
 
         @d.message(Command("lab"))
