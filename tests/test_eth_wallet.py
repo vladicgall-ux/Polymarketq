@@ -185,3 +185,34 @@ def test_reports_late_worker_without_backdating_fill(tmp_path, monkeypatch):
     wallet.tick(first[0]["end_ts"] - 30)
     assert "данные были, но решение в срок не записано: 1" in wallet.report()
     assert "свободно $300.00" in wallet.report()
+
+
+def test_wallet_reports_gap_to_threshold_for_new_no_signal(tmp_path, monkeypatch):
+    db = DB(tmp_path / "paper.db", 300)
+    for i in range(60):
+        record(db, i, outcome=True)
+    now = series(60)[1]["observed_ms"] // 1000
+    monkeypatch.setattr(eth_wallet.time, "time", lambda: now)
+    wallet = eth_wallet.EthWallet(db)
+    wallet.start(now)
+    first = record(db, 61)
+    monkeypatch.setattr(eth_wallet.oracle_learning, "predict", lambda *args: .55)
+    wallet.tick(first[1]["observed_ms"] // 1000)
+    report = wallet.report()
+    assert "недостаточное преимущество после расходов: 1" in report
+    assert "при пороге 6.00 п.п.; не хватило" in report
+    assert "Исполнено 0/0" in report and "свободно $300.00" in report
+
+
+@pytest.mark.parametrize(("asks", "reason"), [
+    ([[.50, .1]], "недостаточная глубина для ставки"),
+    ([[.92, 1000]], "расчётная цена вне 10–90¢"),
+    ([[.51, 1000]], "недостаточное преимущество после расходов"),
+])
+def test_signal_reason_keeps_furthest_gate(asks, reason):
+    row = series(61)[1]
+    row["features"].update(up_asks=asks, down_asks=[[.50, .1]])
+    candidate, why, best = edge.signal_diagnostics(row, lambda _: .54, stake=9)
+    assert candidate is None and why == reason
+    assert (best is not None) == reason.startswith("недостаточное преимущество")
+    assert edge.select_signal(row, lambda _: .54, stake=9) is None

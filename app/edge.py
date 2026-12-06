@@ -86,22 +86,41 @@ def in_entry_window(row, strict):
 
 
 def select_signal(row, adjusted, *, strict=False, stake=STAKE):
+    return signal_diagnostics(row, adjusted, strict=strict, stake=stake)[0]
+
+
+def signal_diagnostics(row, adjusted, *, strict=False, stake=STAKE):
+    """Same signal selection, plus the furthest filter reached and best net edge."""
     if not in_entry_window(row, strict):
-        return None
+        return None, "снимок вне периода входа", None
     p = adjusted(row["p_up"])
     best = None
+    best_net = None
+    stage = 0
+    reasons = ("вероятность ниже порога", "нет свежего стакана", "недостаточная глубина для ставки",
+               "расчётная цена вне 10–90¢", "недостаточное преимущество после расходов")
+    threshold = STRICT_MIN_EDGE if strict else MIN_EDGE
     for side, probability in (("up", p), ("down", 1 - p)):
         raw = row["p_up"] if side == "up" else 1 - row["p_up"]
         if strict and min(raw, probability) < STRICT_MIN_PROBABILITY:
             continue
+        stage = max(stage, 1)
         if not quote_is_fresh(row, side):
             continue
+        stage = max(stage, 2)
         sim = fill(row, side, BASE_SLIP, stake=stake)
-        if sim and 0.10 <= sim["entry"] <= 0.90:
-            edge = probability - sim["break_even"]
-            if edge >= (STRICT_MIN_EDGE if strict else MIN_EDGE) and (best is None or edge > best[0]):
-                best = (edge, side, probability)
-    return best
+        if sim is None:
+            continue
+        stage = max(stage, 3)
+        if not 0.10 <= sim["entry"] <= 0.90:
+            continue
+        stage = 4
+        net = probability - sim["break_even"]
+        if best_net is None or net > best_net:
+            best_net = net
+        if net >= threshold and (best is None or net > best[0]):
+            best = (net, side, probability)
+    return best, None if best is not None else reasons[stage], best_net
 
 
 def replay(window, signal_index, side, probability, delay, adverse, *, strict=False):

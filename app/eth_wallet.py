@@ -28,10 +28,12 @@ class EthWallet:
             c.execute("""CREATE TABLE IF NOT EXISTS eth_wallet_windows (
                 window_end INTEGER PRIMARY KEY, slug TEXT NOT NULL, status TEXT NOT NULL,
                 side TEXT, stake REAL, shares REAL, fill_ms INTEGER, pnl REAL, release_ms INTEGER,
-                reason TEXT)""")
+                reason TEXT, signal_edge REAL)""")
             columns = {row["name"] for row in c.execute("PRAGMA table_info(eth_wallet_windows)")}
             if "reason" not in columns:
                 c.execute("ALTER TABLE eth_wallet_windows ADD COLUMN reason TEXT")
+            if "signal_edge" not in columns:
+                c.execute("ALTER TABLE eth_wallet_windows ADD COLUMN signal_edge REAL")
 
     def start(self, now):
         with self.db._ro() as c:
@@ -132,10 +134,12 @@ class EthWallet:
             stake = round(cash * STAKE_PCT, 2)
             prob = oracle_learning.predict(oracle_learning.market_logit(market), features[:4],
                                           json.loads(session["weights"]))
-            candidate = edge.select_signal(signal, lambda _: prob, stake=stake) if stake > 0 else None
+            if stake > 0:
+                candidate, why, best_edge = edge.signal_diagnostics(signal, lambda _: prob, stake=stake)
+            else:
+                candidate, why, best_edge = None, "недостаточно свободного баланса", None
             if candidate is None:
-                self._skip(c, end, slug, "NO_SIGNAL",
-                           NO_SIGNAL if stake > 0 else "недостаточно свободного баланса")
+                self._skip(c, end, slug, "NO_SIGNAL", why, signal_edge=best_edge)
                 return
             _, side, chance = candidate
             target_ms = signal["observed_ms"] + edge.PRIMARY_SCENARIO[0] * 1000
@@ -158,9 +162,9 @@ class EthWallet:
             c.execute("UPDATE eth_wallet SET cash=? WHERE id=1", (cash - stake,))
 
     @staticmethod
-    def _skip(c, end, slug, status, reason):
-        c.execute("INSERT OR IGNORE INTO eth_wallet_windows(window_end,slug,status,reason) VALUES (?,?,?,?)",
-                  (end, slug, status, reason))
+    def _skip(c, end, slug, status, reason, *, signal_edge=None):
+        c.execute("INSERT OR IGNORE INTO eth_wallet_windows(window_end,slug,status,reason,signal_edge) "
+                  "VALUES (?,?,?,?,?)", (end, slug, status, reason, signal_edge))
 
     async def run(self):
         while True:
@@ -215,6 +219,13 @@ class EthWallet:
             lines.append(f"Последний цикл: {_utc(self.last_tick)}.")
         if reasons:
             lines.append("Причины пропусков: " + "; ".join(f"{r}: {n}" for r, n in reasons.most_common()) + ".")
+        gaps = [row["signal_edge"] for row in rows if row["status"] == "NO_SIGNAL"
+                and row["signal_edge"] is not None]
+        if gaps:
+            best = max(gaps)
+            lines.append(f"Ближе всего к сигналу (из {len(gaps)} замеров): преимущество {best * 100:+.2f} п.п. "
+                         f"при пороге {edge.MIN_EDGE * 100:.2f} п.п.; "
+                         f"не хватило {(edge.MIN_EDGE - best) * 100:.2f} п.п.")
         if position:
             lines.append(f"Открыта {position['side'].upper()} · ставка ${position['stake']:.2f} · ждём исход.")
         if voids:
