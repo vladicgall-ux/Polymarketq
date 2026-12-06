@@ -31,6 +31,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("timing", "Ранний и обычный вход"), ("edge", "Проверка доходности PAPER"), ("latency", "Скорость данных и уведомлений"),
             ("adapt", "Фильтр риска ETH PAPER"), ("ethfast", "Тест ETH после задержки"), ("learn", "Самообучение стратегии PAPER"), ("groq", "Сравнение с фильтром Groq"), ("lab", "Эксперименты Groq PAPER"), ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
             ("ethpaper", "Отдельный виртуальный счёт ETH"), ("ethpaper_start", "Запустить отдельный счёт ETH"),
+            ("ethpaper2", "Тест ETH +2 п.п. с ценой 40–60¢"),
             ("ethpaper4", "Параллельный тест ETH +4 п.п."),
             ("feeds", "Состояние источников ETH PAPER"),
             ("ethprices", "Результат по ценам входа ETH PAPER"),
@@ -91,6 +92,7 @@ class TelegramUI:
         self.eth_fast = None
         self.eth_wallet = None
         self.eth_wallet4 = None
+        self.eth_wallet2 = None
         self.feed_health = None
         self._thresholds_running = False
         self.price_source = BINANCE_WARNING
@@ -332,10 +334,12 @@ class TelegramUI:
                 self._thresholds_running = False
 
         @d.message(Command("ethpaper", "ethpaper_start", "ethpaper_stop",
-                           "ethpaper4", "ethpaper4_start", "ethpaper4_stop"))
+                           "ethpaper4", "ethpaper4_start", "ethpaper4_stop",
+                           "ethpaper2", "ethpaper2_start", "ethpaper2_stop"))
         async def eth_wallet_command(m: Message, command: CommandObject):
             name = command.command.lower()
-            wallet = self.eth_wallet4 if name.startswith("ethpaper4") else self.eth_wallet
+            wallet = {"ethpaper": self.eth_wallet, "ethpaper4": self.eth_wallet4,
+                      "ethpaper2": self.eth_wallet2}[name.split("_", 1)[0]]
             if wallet is None:
                 return await m.answer("Отдельный счёт ETH PAPER недоступен.")
             if name.endswith("_start"):

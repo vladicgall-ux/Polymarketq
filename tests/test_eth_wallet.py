@@ -99,13 +99,16 @@ def test_telegram_routes_eth_wallet_commands(tmp_path, monkeypatch):
         ui = TelegramUI(db, settings, Runtime())
         ui.eth_wallet = eth_wallet.EthWallet(db)
         ui.eth_wallet4 = eth_wallet.EthWallet(db, parallel=True)
+        ui.eth_wallet2 = eth_wallet.EthWallet(db, band=True)
         handler = next(h.callback for h in ui.dp.message.handlers if h.callback.__name__ == "eth_wallet_command")
         msg = SimpleNamespace(answer=AsyncMock())
         try:
             for name, response in (("ethpaper", "не запущен"), ("ethpaper_start", "0/50"),
                                    ("ethpaper_stop", "Активного теста"),
                                    ("ethpaper4", "/ethpaper4_start"), ("ethpaper4_start", "/ethpaper_start"),
-                                   ("ethpaper4_stop", "Активного теста")):
+                                   ("ethpaper4_stop", "Активного теста"),
+                                   ("ethpaper2", "/ethpaper2_start"), ("ethpaper2_start", "0/50"),
+                                   ("ethpaper2_stop", "Активного теста")):
                 await handler(msg, SimpleNamespace(command=name))
                 assert response in msg.answer.call_args.args[0]
         finally:
@@ -274,3 +277,54 @@ def test_parallel_fails_if_only_initial_price_passes(tmp_path, monkeypatch):
     four.tick(window[2]["observed_ms"] // 1000)
     assert "Исполнено 0/1" in four.report()
     assert "эдж после расходов ниже порога" in four.report()
+
+
+def test_band_wallet_uses_only_new_known_outcomes_and_preserves_other_balances(tmp_path, monkeypatch):
+    db = DB(tmp_path / "paper.db", 350)
+    db.pause(True)
+    for i in range(60):
+        record(db, i, outcome=True)
+    partial = record(db, 60)
+    now = partial[1]["observed_ms"] // 1000
+    monkeypatch.setattr(eth_wallet.time, "time", lambda: now)
+    six, four, band = eth_wallet.EthWallet(db), eth_wallet.EthWallet(db, parallel=True), eth_wallet.EthWallet(db, band=True)
+    six.start(now)
+    four.start(now)
+    assert "+2 п.п." in band.start(now)
+    band.tick(partial[2]["observed_ms"] // 1000)
+    assert "Окон с записью: 0" in band.report()
+    current = record(db, 61)
+    signal_at = current[1]["observed_ms"] // 1000
+    # Label known only in the signal's whole second: this must not train this prediction.
+    db.finalize_market_log(partial[0]["slug"], partial[0]["end_ts"], signal_at, "Up")
+    trained = []
+    def fit(samples):
+        trained.append(len(samples))
+        return 0, 0, 0, 0
+    monkeypatch.setattr(eth_wallet.oracle_learning, "fit", fit)
+    monkeypatch.setattr(eth_wallet.oracle_learning, "predict", lambda *args, **kwargs: .62)
+    band.tick(signal_at)
+    band.tick(current[2]["observed_ms"] // 1000)
+    assert trained == [60]
+    assert "Исполнено 1/1" in band.report() and "свободно $291.00" in band.report()
+    assert "свободно $300.00" in six.report() and "свободно $300.00" in four.report()
+    assert db.state()["paused"] and db.state()["balance"] == 350
+
+
+@pytest.mark.parametrize(("price", "fills"), [(.399999, False), (.40, True), (.599999, True), (.60, False)])
+def test_band_filters_all_in_price_after_delay(tmp_path, monkeypatch, price, fills):
+    db = DB(tmp_path / "paper.db", 300)
+    for i in range(60):
+        record(db, i, outcome=True)
+    now = series(60)[1]["observed_ms"] // 1000
+    monkeypatch.setattr(eth_wallet.time, "time", lambda: now)
+    band = eth_wallet.EthWallet(db, band=True)
+    band.start(now)
+    window = record(db, 61)
+    stamp = window[2]["observed_ms"]
+    monkeypatch.setattr(eth_wallet.oracle_learning, "predict", lambda *args, **kwargs: .62)
+    monkeypatch.setattr(edge, "replay_fill",
+                        lambda *a, **k: ({"break_even": price, "observed_ms": stamp, "shares": 9 / price}, None))
+    band.tick(stamp // 1000)
+    assert ("Исполнено 1/1" in band.report()) is fills
+    assert ("вне 40–<60¢: 1" in band.report()) is not fills

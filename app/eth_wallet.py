@@ -11,6 +11,8 @@ from . import edge, flow_learning, oracle_learning, paper_learning
 START = 300
 STAKE_PCT = 0.03
 PARALLEL_MIN_EDGE = 0.04
+BAND_MIN_EDGE = 0.02
+BAND = (0.40, 0.60)
 LAST_TICK_FOR_ENTRY = 248
 NO_SIGNAL = "не пройдены условия входа (цена, глубина или преимущество)"
 OCCUPIED = "предыдущая позиция не рассчитана к концу периода входа"
@@ -18,13 +20,20 @@ log = logging.getLogger(__name__)
 
 
 class EthWallet:
-    def __init__(self, db, *, parallel=False):
+    def __init__(self, db, *, parallel=False, band=False):
+        if parallel and band:
+            raise ValueError("Choose only one experiment.")
         self.db = db
         self.parallel = parallel
-        self.min_edge = PARALLEL_MIN_EDGE if parallel else edge.MIN_EDGE
-        self.command = "ethpaper4" if parallel else "ethpaper"
-        self._wallet, self._windows = (("eth_wallet4", "eth_wallet4_windows") if parallel
-                                       else ("eth_wallet", "eth_wallet_windows"))
+        self.band = band
+        self.min_edge = BAND_MIN_EDGE if band else (PARALLEL_MIN_EDGE if parallel else edge.MIN_EDGE)
+        self.command = "ethpaper2" if band else ("ethpaper4" if parallel else "ethpaper")
+        self._wallet, self._windows = {
+            "ethpaper": ("eth_wallet", "eth_wallet_windows"),
+            "ethpaper4": ("eth_wallet4", "eth_wallet4_windows"),
+            "ethpaper2": ("eth_wallet2", "eth_wallet2_windows"),
+        }[self.command]
+        self._cached_weights = None
         self.last_tick = None
         self.tick_failed = False
         with db._tx() as c:
@@ -51,18 +60,10 @@ class EthWallet:
                     return "Для сравнения сначала запусти основной тест +6 п.п.: /ethpaper_start."
                 weights = json.loads(baseline["weights"])
             else:
-                samples = []
-                for window in paper_learning.windows_for(c, "ETH", now - 1):
-                    found = flow_learning.btc_snapshot(window)
-                    if found is None:
-                        continue
-                    _, row, market, features = found
-                    if row["observed_ms"] < now * 1000:
-                        samples.append((row["known_ts"], row["slug"], oracle_learning.market_logit(market),
-                                        features[:4], row["winner"].lower() == "up"))
-                weights = oracle_learning.fit([row[2:] for row in sorted(samples)[-oracle_learning.TRAIN_LIMIT:]])
-                if weights is None:
+                samples = _training_rows(c, now * 1000)
+                if len(samples) < oracle_learning.MIN_TRAIN:
                     return f"Нужно ещё истории ETH: {len(samples)}/{oracle_learning.MIN_TRAIN} пригодных окон."
+                weights = () if self.band else oracle_learning.fit(samples)
         # Start no earlier than the next boundary even if the historical query ran slowly.
         start = (max(now, int(time.time())) // edge.WINDOW_SECONDS + 1) * edge.WINDOW_SECONDS
         with self.db._tx() as c:
@@ -80,17 +81,27 @@ class EthWallet:
                 if changed else "Активного теста ETH PAPER нет.")
 
     def tick(self, now):
+        window_start = int(now) // edge.WINDOW_SECONDS * edge.WINDOW_SECONDS
+        elapsed = now - window_start
+        end = window_start + edge.WINDOW_SECONDS
         with self.db._ro() as c:
-            if not c.execute(f"SELECT 1 FROM {self._wallet} WHERE active=1 OR EXISTS "
-                             f"(SELECT 1 FROM {self._windows} WHERE status='OPEN')").fetchone():
+            session = c.execute(f"SELECT active,starts FROM {self._wallet} WHERE active=1 OR EXISTS "
+                                f"(SELECT 1 FROM {self._windows} WHERE status='OPEN')").fetchone()
+            if session is None:
                 return
+            if (self.band and session["active"] and window_start >= session["starts"] and 60 <= elapsed <= LAST_TICK_FOR_ENTRY
+                    and not c.execute(f"SELECT 1 FROM {self._windows} WHERE window_end=?", (end,)).fetchone()):
+                snap = flow_learning.btc_snapshot(_journal_rows(c, end, now))
+                if snap is not None:
+                    _, row, _, _ = snap
+                    key = (row["slug"], row["observed_ms"])
+                    if self._cached_weights is None or self._cached_weights[0] != key:
+                        # Fit before acquiring the writer lock and only with outcomes known before this signal.
+                        self._cached_weights = (key, oracle_learning.fit(_training_rows(c, key[1], key[0])))
         with self.db._tx() as c:
             session = c.execute(f"SELECT * FROM {self._wallet} WHERE id=1").fetchone()
             position = c.execute(f"SELECT * FROM {self._windows} WHERE status='OPEN'").fetchone()
             cash = session["cash"]
-            window_start = int(now) // edge.WINDOW_SECONDS * edge.WINDOW_SECONDS
-            elapsed = now - window_start
-            end = window_start + edge.WINDOW_SECONDS
             in_test = session["active"] and window_start >= session["starts"] and cash >= 0
             free_since_ms = 0
             if position:
@@ -117,9 +128,7 @@ class EthWallet:
                 return
             if c.execute(f"SELECT 1 FROM {self._windows} WHERE window_end=?", (end,)).fetchone():
                 return
-            rows = [{**dict(row), "features": json.loads(row["snapshot"])} for row in c.execute(
-                "SELECT * FROM market_log WHERE asset='ETH' AND end_ts=? AND observed_ms<=? "
-                "ORDER BY observed_ms, slug", (end, int(now * 1000)))]
+            rows = _journal_rows(c, end, now)
             if elapsed > LAST_TICK_FOR_ENTRY:
                 # The worker may have restarted. Do not invent a decision or a backdated fill.
                 if free_since_ms > (window_start + LAST_TICK_FOR_ENTRY) * 1000:
@@ -145,8 +154,16 @@ class EthWallet:
             signal_index = window.index(signal)
             slug = signal["slug"]
             stake = round(cash * STAKE_PCT, 2)
-            prob = oracle_learning.predict(oracle_learning.market_logit(market), features[:4],
-                                          json.loads(session["weights"]))
+            if self.band:
+                if self._cached_weights is None or self._cached_weights[0] != (slug, signal["observed_ms"]):
+                    return
+                weights = self._cached_weights[1]
+                if weights is None:
+                    self._skip(c, end, slug, "NO_DATA", "мало известных исходов для обучения")
+                    return
+            else:
+                weights = json.loads(session["weights"])
+            prob = oracle_learning.predict(oracle_learning.market_logit(market), features[:4], weights)
             if stake > 0:
                 candidate, why, best_edge = edge.signal_diagnostics(
                     signal, lambda _: prob, stake=stake, min_edge=self.min_edge)
@@ -170,6 +187,9 @@ class EthWallet:
                     reason = ("предыдущая позиция ещё не была рассчитана"
                               if fill["observed_ms"] < free_since_ms else "снимок устарел к моменту обработки")
                 self._skip(c, end, slug, "MISSED", reason)
+                return
+            if self.band and not BAND[0] <= fill["break_even"] < BAND[1]:
+                self._skip(c, end, slug, "MISSED", "цена исполнения с комиссией вне 40–<60¢")
                 return
             c.execute(f"INSERT INTO {self._windows}(window_end,slug,status,side,stake,shares,fill_ms) "
                       "VALUES (?,?,'OPEN',?,?,?,?)",
@@ -246,8 +266,29 @@ class EthWallet:
             lines.append(f"Без исхода за 24 часа, ставка возвращена: {voids}.")
         if wins:
             lines.append(f"Без лучшей сделки: ${pnl - max(wins):+.2f}.")
+        if self.band:
+            lines.append("Только 40–<60¢ с комиссией. Модель переобучается на уже известных исходах.")
         lines.append("Комиссия + 5 с/+2¢ сверх базового проскальзывания. Основной счёт не меняется.")
         return "\n".join(lines)
+
+
+def _journal_rows(c, end, now):
+    return [{**dict(row), "features": json.loads(row["snapshot"])} for row in c.execute(
+        "SELECT * FROM market_log WHERE asset='ETH' AND end_ts=? AND observed_ms<=? "
+        "ORDER BY observed_ms, slug", (end, int(now * 1000)))]
+
+
+def _training_rows(c, stamp, exclude_slug=""):
+    samples = []
+    for window in paper_learning.windows_for(c, "ETH", stamp // 1000 - 1):
+        found = flow_learning.btc_snapshot(window)
+        if found is None:
+            continue
+        _, row, market, features = found
+        if row["observed_ms"] < stamp and row["slug"] != exclude_slug:
+            samples.append((row["known_ts"], row["slug"], oracle_learning.market_logit(market),
+                            features[:4], row["winner"].lower() == "up"))
+    return [row[2:] for row in sorted(samples)[-oracle_learning.TRAIN_LIMIT:]]
 
 
 def _utc(ts):
