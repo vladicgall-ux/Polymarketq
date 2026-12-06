@@ -3,25 +3,35 @@ import asyncio
 import json
 import logging
 import time
+from collections import Counter
 from datetime import datetime, timezone
 
 from . import edge, flow_learning, oracle_learning, paper_learning
 
 START = 300
 STAKE_PCT = 0.03
+LAST_TICK_FOR_ENTRY = 248
+NO_SIGNAL = "не пройдены условия входа (цена, глубина или преимущество)"
+OCCUPIED = "предыдущая позиция не рассчитана к концу периода входа"
 log = logging.getLogger(__name__)
 
 
 class EthWallet:
     def __init__(self, db):
         self.db = db
+        self.last_tick = None
+        self.tick_failed = False
         with db._tx() as c:
             c.execute("""CREATE TABLE IF NOT EXISTS eth_wallet (
                 id INTEGER PRIMARY KEY CHECK(id=1), starts INTEGER NOT NULL,
                 active INTEGER NOT NULL, weights TEXT NOT NULL, cash REAL NOT NULL)""")
             c.execute("""CREATE TABLE IF NOT EXISTS eth_wallet_windows (
                 window_end INTEGER PRIMARY KEY, slug TEXT NOT NULL, status TEXT NOT NULL,
-                side TEXT, stake REAL, shares REAL, fill_ms INTEGER, pnl REAL, release_ms INTEGER)""")
+                side TEXT, stake REAL, shares REAL, fill_ms INTEGER, pnl REAL, release_ms INTEGER,
+                reason TEXT)""")
+            columns = {row["name"] for row in c.execute("PRAGMA table_info(eth_wallet_windows)")}
+            if "reason" not in columns:
+                c.execute("ALTER TABLE eth_wallet_windows ADD COLUMN reason TEXT")
 
     def start(self, now):
         with self.db._ro() as c:
@@ -63,6 +73,10 @@ class EthWallet:
             session = c.execute("SELECT * FROM eth_wallet WHERE id=1").fetchone()
             position = c.execute("SELECT * FROM eth_wallet_windows WHERE status='OPEN'").fetchone()
             cash = session["cash"]
+            window_start = int(now) // edge.WINDOW_SECONDS * edge.WINDOW_SECONDS
+            elapsed = now - window_start
+            end = window_start + edge.WINDOW_SECONDS
+            in_test = session["active"] and window_start >= session["starts"] and cash >= 0
             free_since_ms = 0
             if position:
                 outcome = c.execute(
@@ -77,22 +91,32 @@ class EthWallet:
                     payout, status, pnl = position["stake"], "VOID", None
                     free_since_ms = int(now * 1000)
                 else:
+                    if in_test and elapsed > LAST_TICK_FOR_ENTRY:
+                        self._skip(c, end, "", "BLOCKED", OCCUPIED)
                     return
                 cash += payout
                 c.execute("UPDATE eth_wallet_windows SET status=?, pnl=?, release_ms=? WHERE window_end=?",
                           (status, pnl, free_since_ms, position["window_end"]))
                 c.execute("UPDATE eth_wallet SET cash=? WHERE id=1", (cash,))
-            window_start = int(now) // edge.WINDOW_SECONDS * edge.WINDOW_SECONDS
-            elapsed = now - window_start
-            if (not session["active"] or window_start < session["starts"] or cash <= 0
-                    or not 60 <= elapsed <= 248):
+            if not in_test or elapsed < 60:
                 return
-            end = window_start + edge.WINDOW_SECONDS
             if c.execute("SELECT 1 FROM eth_wallet_windows WHERE window_end=?", (end,)).fetchone():
                 return
             rows = [{**dict(row), "features": json.loads(row["snapshot"])} for row in c.execute(
                 "SELECT * FROM market_log WHERE asset='ETH' AND end_ts=? AND observed_ms<=? "
                 "ORDER BY observed_ms, slug", (end, int(now * 1000)))]
+            if elapsed > LAST_TICK_FOR_ENTRY:
+                # The worker may have restarted. Do not invent a decision or a backdated fill.
+                if free_since_ms > (window_start + LAST_TICK_FOR_ENTRY) * 1000:
+                    self._skip(c, end, "", "BLOCKED", OCCUPIED)
+                else:
+                    found, reason = flow_learning.snapshot_diagnostics(rows, with_btc=True)
+                    if found is None:
+                        self._skip(c, end, rows[0]["slug"] if rows else "", "NO_DATA", reason)
+                    else:
+                        self._skip(c, end, found[1]["slug"], "UNOBSERVED",
+                                   "данные были, но решение в срок не записано")
+                return
             found = flow_learning.btc_snapshot(rows)
             if found is None:
                 return
@@ -110,8 +134,8 @@ class EthWallet:
                                           json.loads(session["weights"]))
             candidate = edge.select_signal(signal, lambda _: prob, stake=stake) if stake > 0 else None
             if candidate is None:
-                c.execute("INSERT INTO eth_wallet_windows(window_end,slug,status) VALUES (?,?,'NO_SIGNAL')",
-                          (end, slug))
+                self._skip(c, end, slug, "NO_SIGNAL",
+                           NO_SIGNAL if stake > 0 else "недостаточно свободного баланса")
                 return
             _, side, chance = candidate
             target_ms = signal["observed_ms"] + edge.PRIMARY_SCENARIO[0] * 1000
@@ -119,22 +143,33 @@ class EthWallet:
                 row["observed_ms"] >= target_ms for row in window[signal_index + 1:]
             ):
                 return
-            fill, _ = edge.replay_fill(window, signal_index, side, chance, *edge.PRIMARY_SCENARIO, stake=stake)
+            fill, reason = edge.replay_fill(window, signal_index, side, chance, *edge.PRIMARY_SCENARIO, stake=stake)
             # If a late poll/restart missed the execution, do not claim a stale fill.
             if (fill is None or fill["observed_ms"] < free_since_ms
                     or now * 1000 - fill["observed_ms"] > 12000):
-                c.execute("INSERT INTO eth_wallet_windows(window_end,slug,status) VALUES (?,?,'MISSED')",
-                          (end, slug))
+                if fill is not None:
+                    reason = ("предыдущая позиция ещё не была рассчитана"
+                              if fill["observed_ms"] < free_since_ms else "снимок устарел к моменту обработки")
+                self._skip(c, end, slug, "MISSED", reason)
                 return
-            c.execute("INSERT INTO eth_wallet_windows VALUES (?,?,'OPEN',?,?,?,?,NULL,NULL)",
+            c.execute("INSERT INTO eth_wallet_windows(window_end,slug,status,side,stake,shares,fill_ms) "
+                      "VALUES (?,?,'OPEN',?,?,?,?)",
                       (end, slug, side, stake, fill["shares"], fill["observed_ms"]))
             c.execute("UPDATE eth_wallet SET cash=? WHERE id=1", (cash - stake,))
+
+    @staticmethod
+    def _skip(c, end, slug, status, reason):
+        c.execute("INSERT OR IGNORE INTO eth_wallet_windows(window_end,slug,status,reason) VALUES (?,?,?,?)",
+                  (end, slug, status, reason))
 
     async def run(self):
         while True:
             try:
                 await asyncio.to_thread(self.tick, time.time())
+                self.last_tick = time.time()
+                self.tick_failed = False
             except Exception:
+                self.tick_failed = True
                 log.exception("Не удалось обновить отдельный счёт ETH PAPER")
             await asyncio.sleep(2)
 
@@ -157,16 +192,29 @@ class EthWallet:
             drawdown = max(drawdown, peak - equity)
         voids = sum(row["status"] == "VOID" for row in rows)
         trades = len(pnls) + int(position is not None) + voids
-        misses = sum(row["status"] == "MISSED" for row in rows)
+        counts = Counter(row["status"] for row in rows)
+        misses = counts["MISSED"]
+        checked = trades + misses + counts["NO_SIGNAL"]
+        reasons = Counter(
+            row["reason"] or (NO_SIGNAL if row["status"] == "NO_SIGNAL" else "причина раньше не сохранялась")
+            for row in rows if row["status"] in {"NO_SIGNAL", "MISSED", "NO_DATA", "BLOCKED", "UNOBSERVED"}
+        )
         status = "остановлен" if not session["active"] else (
             "ожидает начала" if time.time() < session["starts"] else "включён")
         lines = [
             f"ETH без импульса BTC · PAPER · {status} · с {_utc(session['starts'])}",
             f"Старт $300 · ставка 3% · свободно ${session['cash']:.2f}",
+            f"Окон с записью: {len(rows)} · оценено: {checked} · без сигнала: {counts['NO_SIGNAL']}",
             f"Исполнено {trades}/{trades + misses} сигналов · закрыто {len(pnls)}",
             f"Результат ${pnl:+.2f} · просадка ${drawdown:.2f}"
             + (f" · ROI {pnl / staked:+.1%}" if staked else ""),
         ]
+        if self.tick_failed:
+            lines.append("Последний цикл завершился ошибкой. См. логи BotHost.")
+        elif self.last_tick is not None:
+            lines.append(f"Последний цикл: {_utc(self.last_tick)}.")
+        if reasons:
+            lines.append("Причины пропусков: " + "; ".join(f"{r}: {n}" for r, n in reasons.most_common()) + ".")
         if position:
             lines.append(f"Открыта {position['side'].upper()} · ставка ${position['stake']:.2f} · ждём исход.")
         if voids:

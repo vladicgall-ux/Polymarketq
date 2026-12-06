@@ -82,6 +82,7 @@ def test_wallet_misses_stale_quote_and_cannot_reopen_after_stop(tmp_path, monkey
     first = record(db, 61, rows=(1,))
     wallet.tick(first[1]["observed_ms"] // 1000 + 13)
     assert "Исполнено 0/1" in wallet.report()
+    assert "нет снимка в срок: 1" in wallet.report()
     assert "свободно $300.00" in wallet.report()
     wallet.stop()
     second = record(db, 62)
@@ -125,3 +126,62 @@ def test_unresolved_position_refunded_separately_after_polling_horizon(tmp_path,
     wallet.tick(first[0]["end_ts"] + 86400)
     assert "свободно $300.00" in wallet.report()
     assert "ставка возвращена: 1" in wallet.report() and "закрыто 0" in wallet.report()
+
+
+def test_previous_database_upgrade_exposes_no_signal_and_preserves_account(tmp_path):
+    db = DB(tmp_path / "paper.db", 350)
+    db.pause(True)
+    with db._tx() as c:
+        c.execute("CREATE TABLE eth_wallet(id INTEGER PRIMARY KEY, starts INTEGER, active INTEGER, weights TEXT, cash REAL)")
+        c.execute("INSERT INTO eth_wallet VALUES (1, 1800000000, 1, '[0,0,0,0]', 291)")
+        c.execute("CREATE TABLE eth_wallet_windows(window_end INTEGER PRIMARY KEY, slug TEXT, status TEXT, "
+                  "side TEXT, stake REAL, shares REAL, fill_ms INTEGER, pnl REAL, release_ms INTEGER)")
+        c.execute("INSERT INTO eth_wallet_windows(window_end,slug,status) VALUES "
+                  "(1800000300,'a','NO_SIGNAL'), (1800000600,'b','MISSED')")
+    wallet = eth_wallet.EthWallet(db)
+    text = wallet.report()
+    assert "Окон с записью: 2 · оценено: 2 · без сигнала: 1" in text
+    assert "Исполнено 0/1" in text
+    assert "причина раньше не сохранялась: 1" in text
+    assert "свободно $291.00" in text
+    assert db.state()["balance"] == 350 and db.state()["paused"]
+
+
+def test_reports_missing_coverage_once_after_entry_deadline(tmp_path, monkeypatch):
+    db = DB(tmp_path / "paper.db", 300)
+    for i in range(60):
+        record(db, i, outcome=True)
+    now = series(60)[1]["observed_ms"] // 1000
+    monkeypatch.setattr(eth_wallet.time, "time", lambda: now)
+    wallet = eth_wallet.EthWallet(db)
+    wallet.start(now)
+    first = record(db, 61)
+    with db._tx() as c:
+        for row in c.execute("SELECT slug,bucket,snapshot FROM market_log WHERE slug=?", (first[0]["slug"],)).fetchall():
+            f = json.loads(row["snapshot"])
+            del f["btc_impulse_bps"]
+            c.execute("UPDATE market_log SET snapshot=? WHERE slug=? AND bucket=?",
+                      (json.dumps(f), row["slug"], row["bucket"]))
+    deadline = first[0]["end_ts"] - 300 + eth_wallet.LAST_TICK_FOR_ENTRY
+    wallet.tick(deadline)
+    assert "Окон с записью: 0" in wallet.report()
+    wallet.tick(deadline + 1)
+    wallet.tick(deadline + 2)
+    result = wallet.report()
+    assert "Окон с записью: 1 · оценено: 0 · без сигнала: 0" in result
+    assert "нет замера BTC для сопоставимости: 1" in result
+    assert "Исполнено 0/0" in result
+
+
+def test_reports_late_worker_without_backdating_fill(tmp_path, monkeypatch):
+    db = DB(tmp_path / "paper.db", 300)
+    for i in range(60):
+        record(db, i, outcome=True)
+    now = series(60)[1]["observed_ms"] // 1000
+    monkeypatch.setattr(eth_wallet.time, "time", lambda: now)
+    wallet = eth_wallet.EthWallet(db)
+    wallet.start(now)
+    first = record(db, 61)
+    wallet.tick(first[0]["end_ts"] - 30)
+    assert "данные были, но решение в срок не записано: 1" in wallet.report()
+    assert "свободно $300.00" in wallet.report()
