@@ -49,8 +49,10 @@ def test_telegram_command_returns_read_only_report(tmp_path, monkeypatch):
         handler = next(h.callback for h in ui.dp.message.handlers if h.callback.__name__ == "eth_threshold_report")
         msg = SimpleNamespace(answer=AsyncMock())
         try:
-            await handler(msg)
+            await handler(msg, SimpleNamespace(command="eththresholds"))
             assert "проверено 0 общих окон" in msg.answer.call_args.args[0]
+            await handler(msg, SimpleNamespace(command="ethmodels"))
+            assert "/ethpaper4_start" in msg.answer.call_args.args[0]
             assert not ui._thresholds_running
         finally:
             await ui.bot.session.close()

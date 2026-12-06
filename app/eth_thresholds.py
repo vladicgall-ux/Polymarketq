@@ -12,7 +12,7 @@ THRESHOLDS = (0.02, 0.04, edge.MIN_EDGE)
 STAKE = 9.0  # Initial 3% of $300, fixed here to compare thresholds fairly.
 
 
-def compare(windows):
+def _samples(windows):
     samples = {}
     for window in windows:
         found = flow_learning.btc_snapshot(window)
@@ -25,12 +25,18 @@ def compare(windows):
         if previous is None or sample[0] < previous[0]:
             samples[row["slug"]] = sample
 
-    ordered = sorted(samples.values(), key=lambda s: (s[0], s[2]))
+    return sorted(samples.values(), key=lambda s: (s[0], s[2]))
+
+
+def _forecasts(ordered, *, since=0):
+    """Fit only against labels already available at the time of each prediction."""
     resolved = sorted(ordered, key=lambda s: (s[1], s[2]))
     weights = None
     prior = None
-    results = []
-    for stamp, _, slug, market, features, up_won, window, i in ordered:
+    for sample in ordered:
+        stamp, _, slug, market, features, _, window, i = sample
+        if window[i]["end_ts"] - edge.WINDOW_SECONDS < since:
+            continue
         # Labels available strictly before the prediction, including whole-second guard.
         history = tuple(row[2:6] for row in resolved
                         if (row[1] + 1) * 1000 <= stamp and row[0] < stamp and row[2] != slug)
@@ -40,20 +46,26 @@ def compare(windows):
             prior = history
         if weights is None:
             continue
-        prob = oracle_learning.predict(market, features, weights)
-        outcomes = {}
-        for threshold in THRESHOLDS:
-            candidate, _, _ = edge.signal_diagnostics(window[i], lambda _: prob, stake=STAKE, min_edge=threshold)
-            if not candidate:
-                outcomes[threshold] = (False, None, None)
-                continue
-            _, side, chance = candidate
-            fill, reason = edge.replay_fill(window, i, side, chance, *edge.PRIMARY_SCENARIO,
-                                           stake=STAKE, min_edge=threshold)
-            pnl = ((fill["shares"] if up_won == (side == "up") else 0) - STAKE) if fill else None
-            outcomes[threshold] = (True, pnl, reason)
-        results.append(outcomes)
-    return len(ordered), results
+        yield sample, oracle_learning.predict(market, features, weights)
+
+
+def _simulate(sample, prob, threshold):
+    _, _, _, _, _, up_won, window, i = sample
+    candidate, _, net = edge.signal_diagnostics(window[i], lambda _: prob, stake=STAKE, min_edge=threshold)
+    if not candidate:
+        return (False, None, None), net
+    _, side, chance = candidate
+    fill, reason = edge.replay_fill(window, i, side, chance, *edge.PRIMARY_SCENARIO,
+                                  stake=STAKE, min_edge=threshold)
+    pnl = ((fill["shares"] if up_won == (side == "up") else 0) - STAKE) if fill else None
+    return (True, pnl, reason), net
+
+
+def compare(windows):
+    samples = _samples(windows)
+    results = [{threshold: _simulate(sample, prob, threshold)[0] for threshold in THRESHOLDS}
+               for sample, prob in _forecasts(samples)]
+    return len(samples), results
 
 
 def _metrics(results, threshold):
@@ -64,9 +76,10 @@ def _metrics(results, threshold):
     return signals, pnls, misses
 
 
-def _line(threshold, values):
+def _line(threshold, values, *, name=None):
     signals, pnls, misses = values
-    label = f"+{threshold * 100:.0f} п.п.: {len(pnls)}/{signals} исполнений"
+    name = name or f"+{threshold * 100:.0f} п.п."
+    label = f"{name}: {len(pnls)}/{signals} исполнений"
     if pnls:
         total = peak = drawdown = 0.0
         for pnl in pnls:

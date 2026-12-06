@@ -17,7 +17,7 @@ from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup,
 )
 
-from . import adaptive_eth, calibration, config, edge, eth_fast, eth_thresholds, groq_review, latency
+from . import adaptive_eth, calibration, config, edge, eth_fast, eth_models, eth_thresholds, groq_review, latency
 from .research import timing_report
 from .settings import SPECS, Settings, parse
 
@@ -32,6 +32,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("adapt", "Фильтр риска ETH PAPER"), ("ethfast", "Тест ETH после задержки"), ("learn", "Самообучение стратегии PAPER"), ("groq", "Сравнение с фильтром Groq"), ("lab", "Эксперименты Groq PAPER"), ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
             ("ethpaper", "Отдельный виртуальный счёт ETH"), ("ethpaper_start", "Запустить отдельный счёт ETH"),
             ("ethpaper4", "Параллельный тест ETH +4 п.п."),
+            ("ethmodels", "Фиксированные и обновляемые веса ETH"),
             ("eththresholds", "Сравнение порогов ETH PAPER"), ("ethpaper_stop", "Остановить новые входы ETH"),
             ("pause", "Остановить торговлю"), ("resume", "Возобновить торговлю"), ("help", "Справка")]
 
@@ -308,13 +309,14 @@ class TelegramUI:
             if chunk:
                 await m.answer(chunk)
 
-        @d.message(Command("eththresholds"))
-        async def eth_threshold_report(m: Message):
+        @d.message(Command("eththresholds", "ethmodels"))
+        async def eth_threshold_report(m: Message, command: CommandObject):
             if self._thresholds_running:
                 return await m.answer("Сравнение уже считается.")
             self._thresholds_running = True
             try:
-                output = await asyncio.to_thread(eth_thresholds.report, self.db.path, int(time.time()))
+                compare = eth_models.report if command.command.lower() == "ethmodels" else eth_thresholds.report
+                output = await asyncio.to_thread(compare, self.db.path, int(time.time()))
                 await m.answer(html.escape(output))
             finally:
                 self._thresholds_running = False
