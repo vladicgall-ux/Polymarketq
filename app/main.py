@@ -13,6 +13,7 @@ from .engine import Engine
 from .eth_fast import EthFast
 from .eth_wallet import EthWallet
 from .binance_flow import BinanceFlow
+from .feed_health import FeedHealth
 from .feeds import BinanceCandles, PriceFeed
 from .market_data import MarketData
 from .paper_learning import PaperLearner
@@ -56,6 +57,7 @@ async def main():
     chainlink = ChainlinkFeed(credentials, chainlink_key) if chainlink_key and all(credentials.values()) else None
     spot_stream = BinanceCandles()
     eth_flow = BinanceFlow()
+    ui.feed_health = FeedHealth(db, eth_flow, settings, ui.notify)
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
     groq_enabled = os.getenv("GROQ_SHADOW", "").strip() == "1"
     groq = GroqReviewer(db, groq_key, frame=md.cached_book_frame) if groq_enabled and groq_key else None
@@ -74,7 +76,7 @@ async def main():
              asyncio.create_task(md.prefetch_next(settings)), asyncio.create_task(learner.run()), asyncio.create_task(adaptive.run())]
     tasks.extend(asyncio.create_task(wallet.run()) for wallet in (ui.eth_wallet, ui.eth_wallet4))
     if "ETH" in settings.get("assets").split(","):
-        tasks.append(asyncio.create_task(eth_flow.run()))
+        tasks.extend(asyncio.create_task(coro) for coro in (eth_flow.run(), ui.feed_health.run()))
     if groq:
         tasks.append(asyncio.create_task(groq.run()))
         if "ETH" in settings.get("assets").split(",") and os.getenv("GROQ_LAB", "1").strip() != "0":

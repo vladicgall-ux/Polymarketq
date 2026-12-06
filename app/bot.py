@@ -32,6 +32,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("adapt", "Фильтр риска ETH PAPER"), ("ethfast", "Тест ETH после задержки"), ("learn", "Самообучение стратегии PAPER"), ("groq", "Сравнение с фильтром Groq"), ("lab", "Эксперименты Groq PAPER"), ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
             ("ethpaper", "Отдельный виртуальный счёт ETH"), ("ethpaper_start", "Запустить отдельный счёт ETH"),
             ("ethpaper4", "Параллельный тест ETH +4 п.п."),
+            ("feeds", "Состояние источников ETH PAPER"),
             ("ethprices", "Результат по ценам входа ETH PAPER"),
             ("ethmodels", "Фиксированные и обновляемые веса ETH"),
             ("eththresholds", "Сравнение порогов ETH PAPER"), ("ethpaper_stop", "Остановить новые входы ETH"),
@@ -90,6 +91,7 @@ class TelegramUI:
         self.eth_fast = None
         self.eth_wallet = None
         self.eth_wallet4 = None
+        self.feed_health = None
         self._thresholds_running = False
         self.price_source = BINANCE_WARNING
         self.bot = Bot(config.TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML,
@@ -309,6 +311,12 @@ class TelegramUI:
                 chunk += escaped
             if chunk:
                 await m.answer(chunk)
+
+        @d.message(Command("feeds"))
+        async def feed_report(m: Message):
+            if self.feed_health is None:
+                return await m.answer("Мониторинг ETH PAPER недоступен.")
+            await m.answer(html.escape(self.feed_health.report()))
 
         @d.message(Command("eththresholds", "ethmodels", "ethprices"))
         async def eth_threshold_report(m: Message, command: CommandObject):

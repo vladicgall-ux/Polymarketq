@@ -47,6 +47,9 @@ class BinanceFlow:
         bucket[1 if event["m"] else 2] += notional  # Buyer maker means sell aggressor.
         bucket[3] += 1
 
+    def recent(self, now):
+        return self._last is not None and 0 <= now - self._last <= 10
+
     def snapshot(self, now):
         # Last 10 full seconds, with a one-second buffer for arriving events.
         end = int(now) - 1
