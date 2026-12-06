@@ -65,11 +65,11 @@ def fee_schedule(row):
     return None
 
 
-def fill(row, side, slip):
+def fill(row, side, slip, *, stake=STAKE):
     fee = fee_schedule(row)
     if fee is None or row["features"].get("spot_guard") is not False:
         return None
-    return simulate_buy(levels(row, side), STAKE, 0, slip, fee)
+    return simulate_buy(levels(row, side), stake, 0, slip, fee)
 
 
 def quote_is_fresh(row, side, *, not_before=None):
@@ -85,7 +85,7 @@ def in_entry_window(row, strict):
     return not strict or STRICT_ELAPSED[0] <= row["features"]["elapsed"] <= STRICT_ELAPSED[1]
 
 
-def select_signal(row, adjusted, *, strict=False):
+def select_signal(row, adjusted, *, strict=False, stake=STAKE):
     if not in_entry_window(row, strict):
         return None
     p = adjusted(row["p_up"])
@@ -96,7 +96,7 @@ def select_signal(row, adjusted, *, strict=False):
             continue
         if not quote_is_fresh(row, side):
             continue
-        sim = fill(row, side, BASE_SLIP)
+        sim = fill(row, side, BASE_SLIP, stake=stake)
         if sim and 0.10 <= sim["entry"] <= 0.90:
             edge = probability - sim["break_even"]
             if edge >= (STRICT_MIN_EDGE if strict else MIN_EDGE) and (best is None or edge > best[0]):
@@ -110,7 +110,15 @@ def replay(window, signal_index, side, probability, delay, adverse, *, strict=Fa
 
 
 def replay_outcome(window, signal_index, side, probability, delay, adverse, *, strict=False):
-    """Same execution rules as /edge, with the first observed reason for a miss."""
+    sim, reason = replay_fill(window, signal_index, side, probability, delay, adverse, strict=strict)
+    if sim is None:
+        return None, reason
+    won = window[signal_index]["winner"].lower() == side
+    return (sim["shares"] if won else 0) - STAKE, None
+
+
+def replay_fill(window, signal_index, side, probability, delay, adverse, *, strict=False, stake=STAKE):
+    """Price/depth test independent of the market's eventual outcome."""
     signal = window[signal_index]
     ts = signal["observed_ms"]
     target = ts + delay * 1000
@@ -126,15 +134,14 @@ def replay_outcome(window, signal_index, side, probability, delay, adverse, *, s
         return None, "нет известной комиссии"
     if candidate["features"].get("spot_guard") is not False:
         return None, "спот-фильтр или нет его замера"
-    sim = fill(candidate, side, BASE_SLIP + adverse)
+    sim = fill(candidate, side, BASE_SLIP + adverse, stake=stake)
     if not sim:
         return None, "нет исполнимой глубины по этой цене"
     if sim["entry"] > 0.90:
         return None, "цена выше лимита"
     if probability - sim["break_even"] < (STRICT_MIN_EDGE if strict else MIN_EDGE):
         return None, "эдж после расходов ниже порога"
-    won = candidate["winner"].lower() == side
-    return (sim["shares"] if won else 0) - STAKE, None
+    return {**sim, "observed_ms": candidate["observed_ms"]}, None
 
 
 def evaluate(windows, *, on_strict_miss=None):

@@ -1,0 +1,127 @@
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app import config, edge, eth_wallet
+from app.bot import TelegramUI
+from app.db import DB
+from app.runtime import Runtime
+from app.settings import Settings
+from test_oracle_learning import series
+
+
+def record(db, index, *, outcome=False, rows=(1, 2)):
+    window = series(index)
+    for i in rows:
+        row = window[i]
+        features = row["features"]
+        features["btc_impulse_bps"] = -4000 if index % 2 else 4000
+        features["binance_flow"] = {"imbalance": 1 if index % 2 else -1, "trades": 80}
+        db.log_market(row["slug"], "ETH", row["end_ts"], features["elapsed"],
+                      row["observed_ms"], row["p_up"], json.dumps(features))
+    if outcome:
+        row = window[0]
+        db.finalize_market_log(row["slug"], row["end_ts"], row["known_ts"], row["winner"])
+    return window
+
+
+def test_wallet_runs_on_pause_with_delayed_fill_and_persists(tmp_path, monkeypatch):
+    db = DB(tmp_path / "paper.db", 350)
+    db.pause(True)
+    wallet = eth_wallet.EthWallet(db)
+    assert "0/50" in wallet.start(1_800_000_000)
+    for i in range(60):
+        record(db, i, outcome=True)
+    in_progress = record(db, 60)
+    now = in_progress[1]["observed_ms"] // 1000
+    monkeypatch.setattr(eth_wallet.time, "time", lambda: now)
+    assert "Отдельные $300" in wallet.start(now)
+    wallet.tick(in_progress[2]["observed_ms"] // 1000)
+    assert "Исполнено 0/0" in wallet.report()
+
+    first = record(db, 61)
+    signal_at = first[1]["observed_ms"] // 1000
+    fill_at = first[2]["observed_ms"] // 1000
+    wallet.tick(signal_at + 4)
+    assert "свободно $300.00" in wallet.report()
+    wallet.tick(fill_at)
+    wallet.tick(fill_at + 1)
+    assert "свободно $291.00" in wallet.report()
+    with db._ro() as c:
+        trade = c.execute("SELECT * FROM eth_wallet_windows").fetchone()
+        assert trade["stake"] == 9
+        assert trade["side"] == "up"
+        assert trade["fill_ms"] == first[2]["observed_ms"]
+        expected = edge.fill(first[2], "up", .03, stake=9)
+        assert trade["shares"] == pytest.approx(expected["shares"])
+
+    reopened = eth_wallet.EthWallet(DB(db.path, 350))
+    assert "Баланс не сброшен" in reopened.start(fill_at)
+    assert "Открыта UP" in reopened.report()
+    second = record(db, 62)
+    reopened.tick(second[2]["observed_ms"] // 1000)
+    assert "Исполнено 1/1" in reopened.report()
+    db.finalize_market_log(first[0]["slug"], first[0]["end_ts"], second[2]["observed_ms"] // 1000 + 1, "Up")
+    reopened.tick(second[2]["observed_ms"] // 1000 + 4)
+    assert "Исполнено 1/2" in reopened.report()  # No backdate before the previous trade settled.
+    assert "Без лучшей сделки: $+0.00" in reopened.report()
+    assert db.state()["balance"] == 350 and db.state()["paused"] and not db.open_trades()
+
+
+def test_wallet_misses_stale_quote_and_cannot_reopen_after_stop(tmp_path, monkeypatch):
+    db = DB(tmp_path / "paper.db", 300)
+    for i in range(60):
+        record(db, i, outcome=True)
+    now = series(60)[1]["observed_ms"] // 1000
+    monkeypatch.setattr(eth_wallet.time, "time", lambda: now)
+    wallet = eth_wallet.EthWallet(db)
+    wallet.start(now)
+    first = record(db, 61, rows=(1,))
+    wallet.tick(first[1]["observed_ms"] // 1000 + 13)
+    assert "Исполнено 0/1" in wallet.report()
+    assert "свободно $300.00" in wallet.report()
+    wallet.stop()
+    second = record(db, 62)
+    wallet.tick(second[2]["observed_ms"] // 1000)
+    assert "остановлен" in wallet.report() and "Исполнено 0/1" in wallet.report()
+
+
+def test_telegram_routes_eth_wallet_commands(tmp_path, monkeypatch):
+    async def run():
+        monkeypatch.setattr(config, "TOKEN", "123456:example")
+        db = DB(tmp_path / "paper.db", 300)
+        settings = Settings(db)
+        settings.set("assets", "ETH")
+        ui = TelegramUI(db, settings, Runtime())
+        ui.eth_wallet = eth_wallet.EthWallet(db)
+        handler = next(h.callback for h in ui.dp.message.handlers if h.callback.__name__ == "eth_wallet_command")
+        msg = SimpleNamespace(answer=AsyncMock())
+        try:
+            for name, response in (("ethpaper", "не запущен"), ("ethpaper_start", "0/50"),
+                                   ("ethpaper_stop", "Активного теста")):
+                await handler(msg, SimpleNamespace(command=name))
+                assert response in msg.answer.call_args.args[0]
+        finally:
+            await ui.bot.session.close()
+    asyncio.run(run())
+
+
+def test_unresolved_position_refunded_separately_after_polling_horizon(tmp_path, monkeypatch):
+    db = DB(tmp_path / "paper.db", 300)
+    for i in range(60):
+        record(db, i, outcome=True)
+    now = series(60)[1]["observed_ms"] // 1000
+    monkeypatch.setattr(eth_wallet.time, "time", lambda: now)
+    wallet = eth_wallet.EthWallet(db)
+    wallet.start(now)
+    first = record(db, 61)
+    wallet.tick(first[2]["observed_ms"] // 1000)
+    wallet.stop()
+    wallet.tick(first[0]["end_ts"] + 86399)
+    assert "Открыта UP" in wallet.report()
+    wallet.tick(first[0]["end_ts"] + 86400)
+    assert "свободно $300.00" in wallet.report()
+    assert "ставка возвращена: 1" in wallet.report() and "закрыто 0" in wallet.report()
