@@ -17,7 +17,7 @@ from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup,
 )
 
-from . import adaptive_eth, btc_band, calibration, config, edge, eth_fast, eth_models, eth_pace, eth_prices, eth_thresholds, groq_review, latency
+from . import adaptive_eth, btc_band, calibration, config, edge, eth_depth, eth_fast, eth_models, eth_pace, eth_prices, eth_thresholds, groq_review, latency
 from .research import timing_report
 from .settings import SPECS, Settings, parse
 
@@ -36,6 +36,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("ethpaper4", "Параллельный тест ETH +4 п.п."),
             ("feeds", "Состояние источников ETH PAPER"),
             ("btcpapercheck", "Проверка BTC +2 на истории"),
+            ("ethdepth", "Проверка глубины стакана ETH"),
             ("ethpace", "Частота входов ETH PAPER"),
             ("ethprices", "Результат по ценам входа ETH PAPER"),
             ("ethmodels", "Фиксированные и обновляемые веса ETH"),
@@ -323,7 +324,7 @@ class TelegramUI:
                 return await m.answer("Мониторинг ETH PAPER недоступен.")
             await m.answer(html.escape(self.feed_health.report()))
 
-        @d.message(Command("eththresholds", "ethmodels", "ethprices", "ethpace", "btcpapercheck"))
+        @d.message(Command("eththresholds", "ethmodels", "ethprices", "ethpace", "btcpapercheck", "ethdepth"))
         async def eth_threshold_report(m: Message, command: CommandObject):
             if self._thresholds_running:
                 return await m.answer("Сравнение уже считается.")
@@ -331,7 +332,7 @@ class TelegramUI:
             try:
                 compare = {"ethmodels": eth_models.report, "ethprices": eth_prices.report,
                            "eththresholds": eth_thresholds.report, "ethpace": eth_pace.report,
-                           "btcpapercheck": btc_band.report}[command.command.lower()]
+                           "btcpapercheck": btc_band.report, "ethdepth": eth_depth.report}[command.command.lower()]
                 output = await asyncio.to_thread(compare, self.db.path, int(time.time()))
                 await m.answer(html.escape(output))
             finally:
