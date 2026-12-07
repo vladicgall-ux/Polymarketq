@@ -24,7 +24,7 @@ PENALTY = .002
 PROFILES = ("Рынок", "Старая модель", "Рынок + обучение")
 
 
-def windows_for(db, asset, now):
+def windows_for(db, asset, now, *, max_windows=MAX_WINDOWS):
     rows = db.execute(
         "WITH recent AS (SELECT o.* FROM market_log_outcomes o JOIN market_log f "
         "ON f.slug=o.slug AND f.asset=? WHERE o.end_ts>=? AND o.known_ts>=o.end_ts "
@@ -32,7 +32,7 @@ def windows_for(db, asset, now):
         "GROUP BY o.slug ORDER BY o.end_ts DESC, o.slug LIMIT ?) "
         "SELECT l.*, r.winner, r.known_ts FROM recent r JOIN market_log l ON l.slug=r.slug "
         "ORDER BY l.end_ts, l.slug, l.observed_ms",
-        (asset, now - 7 * 86400, now, MAX_WINDOWS),
+        (asset, now - 7 * 86400, now, max_windows),
     )
     for _, group in groupby(rows, key=lambda row: row["slug"]):
         yield [{**dict(row), "features": json.loads(row["snapshot"])} for row in group]

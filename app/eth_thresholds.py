@@ -12,13 +12,17 @@ THRESHOLDS = (0.02, 0.04, edge.MIN_EDGE)
 STAKE = 9.0  # Initial 3% of $300, fixed here to compare thresholds fairly.
 
 
-def _samples(windows):
+def _samples(windows, *, snapshot_fn=flow_learning.btc_snapshot, keep_ms=None):
     samples = {}
     for window in windows:
-        found = flow_learning.btc_snapshot(window)
+        found = snapshot_fn(window)
         if found is None:
             continue
         i, row, market, features = found
+        if keep_ms is not None:
+            until = row["observed_ms"] + keep_ms
+            window = [r for r in window[i:] if r["observed_ms"] <= until]
+            i = 0
         sample = (row["observed_ms"], row["known_ts"], row["slug"],
                   oracle_learning.market_logit(market), features[:4], row["winner"].lower() == "up", window, i)
         previous = samples.get(row["slug"])

@@ -57,6 +57,8 @@ def test_telegram_command_returns_read_only_report(tmp_path, monkeypatch):
             assert "разбивка по цене входа" in msg.answer.call_args.args[0]
             await handler(msg, SimpleNamespace(command="ethpace"))
             assert "частота входов PAPER" in msg.answer.call_args.args[0]
+            await handler(msg, SimpleNamespace(command="btcpapercheck"))
+            assert "BTC +2 · историческая проверка PAPER" in msg.answer.call_args.args[0]
             assert not ui._thresholds_running
         finally:
             await ui.bot.session.close()
