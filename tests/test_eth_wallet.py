@@ -108,7 +108,8 @@ def test_telegram_routes_eth_wallet_commands(tmp_path, monkeypatch):
                                    ("ethpaper4", "/ethpaper4_start"), ("ethpaper4_start", "/ethpaper_start"),
                                    ("ethpaper4_stop", "Активного теста"),
                                    ("ethpaper2", "/ethpaper2_start"), ("ethpaper2_start", "0/50"),
-                                   ("ethpaper2_stop", "Активного теста")):
+                                   ("ethpaper2_stop", "Активного теста"),
+                                   ("ethpaper2_trades", "Виртуальных сделок пока нет")):
                 await handler(msg, SimpleNamespace(command=name))
                 assert response in msg.answer.call_args.args[0]
         finally:
@@ -328,3 +329,24 @@ def test_band_filters_all_in_price_after_delay(tmp_path, monkeypatch, price, fil
     band.tick(stamp // 1000)
     assert ("Исполнено 1/1" in band.report()) is fills
     assert ("вне 40–<60¢: 1" in band.report()) is not fills
+
+
+def test_band_trade_history_is_read_only_and_excludes_other_ledgers(tmp_path):
+    db = DB(tmp_path / "paper.db", 350)
+    db.pause(True)
+    wallet = eth_wallet.EthWallet(db, band=True)
+    other = eth_wallet.EthWallet(db)
+    with db._tx() as c:
+        sql = "INSERT INTO {} (window_end, slug, status, side, stake, shares, fill_ms, pnl) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        for i, status, result in ((1, "VOID", None), (2, "CLOSED", -9), (3, "CLOSED", 9),
+                                  (4, "OPEN", None), (5, "MISSED", None)):
+            c.execute(sql.format(wallet._windows), (i, f"eth-updown-5m-{i}", status, "up", 9, 18, i * 1000, result))
+        c.execute(sql.format(other._windows), (1, "another-wallet", "CLOSED", "down", 9, 18, 1000, 9))
+    before = (tmp_path / "paper.db").read_bytes()
+    output = wallet.trades_report()
+    assert "открыта, ждём исход" in output and "выигрыш: $+9.00" in output and "проигрыш: $-9.00" in output
+    assert "ставка возвращена" in output and output.count("50.00¢ с комиссией") == 4
+    assert output.index("eth-updown-5m-4") < output.index("eth-updown-5m-1")
+    assert "https://polymarket.com/event/eth-updown-5m-1" in output
+    assert "eth-updown-5m-5" not in output and "another-wallet" not in output
+    assert (tmp_path / "paper.db").read_bytes() == before and db.state()["paused"]

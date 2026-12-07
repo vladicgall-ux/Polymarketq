@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import re
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -211,6 +212,32 @@ class EthWallet:
                 log.exception("Не удалось обновить отдельный счёт ETH PAPER: %s", self.command)
             await asyncio.sleep(2)
 
+    def trades_report(self):
+        with self.db._ro() as c:
+            rows = c.execute(
+                f"SELECT slug, side, stake, shares, fill_ms, status, pnl FROM {self._windows} "
+                "WHERE status IN ('OPEN', 'CLOSED', 'VOID') ORDER BY window_end DESC LIMIT 10"
+            ).fetchall()
+        title = f"ETH +{self.min_edge * 100:.0f} п.п. · PAPER · до 10 последних сделок"
+        if not rows:
+            return f"{title}\nВиртуальных сделок пока нет."
+        lines = [title]
+        for row in rows:
+            if row["status"] == "OPEN":
+                result = "открыта, ждём исход"
+            elif row["status"] == "VOID":
+                result = "ставка возвращена, исход не получен"
+            else:
+                result = f"{'выигрыш' if row['pnl'] > 0 else 'проигрыш'}: ${row['pnl']:+.2f}"
+            price = 100 * row["stake"] / row["shares"]
+            lines.extend((
+                f"\n{_utc(row['fill_ms'] / 1000)} · {row['side'].upper()} · {result}",
+                f"Вход {price:.2f}¢ с комиссией · ставка ${row['stake']:.2f}",
+            ))
+            if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,119}", row["slug"]):
+                lines.append(f"https://polymarket.com/event/{row['slug']}")
+        return "\n".join(lines)
+
     def report(self):
         with self.db._ro() as c:
             session = c.execute(f"SELECT * FROM {self._wallet}").fetchone()
@@ -268,6 +295,7 @@ class EthWallet:
             lines.append(f"Без лучшей сделки: ${pnl - max(wins):+.2f}.")
         if self.band:
             lines.append("Только 40–<60¢ с комиссией. Модель переобучается на уже известных исходах.")
+            lines.append("Последние сделки: /ethpaper2_trades")
         lines.append("Комиссия + 5 с/+2¢ сверх базового проскальзывания. Основной счёт не меняется.")
         return "\n".join(lines)
 

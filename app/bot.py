@@ -14,10 +14,10 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
-    BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup,
+    BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup,
 )
 
-from . import adaptive_eth, calibration, config, edge, eth_fast, eth_models, eth_prices, eth_thresholds, groq_review, latency
+from . import adaptive_eth, calibration, config, edge, eth_fast, eth_models, eth_pace, eth_prices, eth_thresholds, groq_review, latency
 from .research import timing_report
 from .settings import SPECS, Settings, parse
 
@@ -32,8 +32,10 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("adapt", "Фильтр риска ETH PAPER"), ("ethfast", "Тест ETH после задержки"), ("learn", "Самообучение стратегии PAPER"), ("groq", "Сравнение с фильтром Groq"), ("lab", "Эксперименты Groq PAPER"), ("ai", "Проверка обучаемой модели"), ("settings", "Настройки"), ("set", "Изменить настройку"), ("setstake", "Размер ставки, %"),
             ("ethpaper", "Отдельный виртуальный счёт ETH"), ("ethpaper_start", "Запустить отдельный счёт ETH"),
             ("ethpaper2", "Тест ETH +2 п.п. с ценой 40–60¢"),
+            ("ethpaper2_trades", "Последние виртуальные сделки ETH +2"),
             ("ethpaper4", "Параллельный тест ETH +4 п.п."),
             ("feeds", "Состояние источников ETH PAPER"),
+            ("ethpace", "Частота входов ETH PAPER"),
             ("ethprices", "Результат по ценам входа ETH PAPER"),
             ("ethmodels", "Фиксированные и обновляемые веса ETH"),
             ("eththresholds", "Сравнение порогов ETH PAPER"), ("ethpaper_stop", "Остановить новые входы ETH"),
@@ -320,14 +322,14 @@ class TelegramUI:
                 return await m.answer("Мониторинг ETH PAPER недоступен.")
             await m.answer(html.escape(self.feed_health.report()))
 
-        @d.message(Command("eththresholds", "ethmodels", "ethprices"))
+        @d.message(Command("eththresholds", "ethmodels", "ethprices", "ethpace"))
         async def eth_threshold_report(m: Message, command: CommandObject):
             if self._thresholds_running:
                 return await m.answer("Сравнение уже считается.")
             self._thresholds_running = True
             try:
                 compare = {"ethmodels": eth_models.report, "ethprices": eth_prices.report,
-                           "eththresholds": eth_thresholds.report}[command.command.lower()]
+                           "eththresholds": eth_thresholds.report, "ethpace": eth_pace.report}[command.command.lower()]
                 output = await asyncio.to_thread(compare, self.db.path, int(time.time()))
                 await m.answer(html.escape(output))
             finally:
@@ -335,13 +337,16 @@ class TelegramUI:
 
         @d.message(Command("ethpaper", "ethpaper_start", "ethpaper_stop",
                            "ethpaper4", "ethpaper4_start", "ethpaper4_stop",
-                           "ethpaper2", "ethpaper2_start", "ethpaper2_stop"))
+                           "ethpaper2", "ethpaper2_start", "ethpaper2_stop", "ethpaper2_trades"))
         async def eth_wallet_command(m: Message, command: CommandObject):
             name = command.command.lower()
             wallet = {"ethpaper": self.eth_wallet, "ethpaper4": self.eth_wallet4,
                       "ethpaper2": self.eth_wallet2}[name.split("_", 1)[0]]
             if wallet is None:
                 return await m.answer("Отдельный счёт ETH PAPER недоступен.")
+            if name == "ethpaper2_trades":
+                output = await asyncio.to_thread(wallet.trades_report)
+                return await m.answer(html.escape(output), link_preview_options=LinkPreviewOptions(is_disabled=True))
             if name.endswith("_start"):
                 if "ETH" not in self.settings.get("assets").split(","):
                     return await m.answer("Для теста ETH должен быть включён в сборе данных.")
