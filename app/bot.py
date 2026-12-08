@@ -36,6 +36,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("ethpaper4", "Параллельный тест ETH +4 п.п."),
             ("feeds", "Состояние источников ETH PAPER"),
             ("papercombo", "Общая проверка BTC и ETH PAPER"),
+            ("papercombocost", "Влияние задержки и цены BTC и ETH PAPER"),
             ("btcfilters", "Проверка четырёх фильтров BTC PAPER"),
             ("btcpapercheck", "Проверка BTC +2 на истории"),
             ("ethdepth", "Проверка глубины стакана ETH"),
@@ -337,7 +338,8 @@ class TelegramUI:
             finally:
                 self._thresholds_running = False
 
-        @d.message(Command("eththresholds", "ethmodels", "ethprices", "ethpace", "btcpapercheck", "ethdepth", "papercombo"))
+        @d.message(Command("eththresholds", "ethmodels", "ethprices", "ethpace", "btcpapercheck", "ethdepth", "papercombo",
+                           "papercombocost"))
         async def eth_threshold_report(m: Message, command: CommandObject):
             if self._thresholds_running:
                 return await m.answer("Сравнение уже считается.")
@@ -345,7 +347,8 @@ class TelegramUI:
             try:
                 compare = {"ethmodels": eth_models.report, "ethprices": eth_prices.report,
                            "eththresholds": eth_thresholds.report, "ethpace": eth_pace.report,
-                           "btcpapercheck": btc_band.report, "ethdepth": eth_depth.report, "papercombo": paper_combo.report}[command.command.lower()]
+                           "btcpapercheck": btc_band.report, "ethdepth": eth_depth.report,
+                           "papercombo": paper_combo.report, "papercombocost": paper_combo.cost_report}[command.command.lower()]
                 output = await asyncio.to_thread(compare, self.db.path, int(time.time()))
                 await m.answer(html.escape(output))
             finally:

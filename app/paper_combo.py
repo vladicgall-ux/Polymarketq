@@ -29,8 +29,8 @@ class Offer:
     candidate: tuple
 
 
-def candidate(window, asset):
-    """First repeated 55%/edge candidate, re-priced on its own next fresh snapshot."""
+def first_signal(window):
+    """First repeated 55%/edge signal, independent of the execution scenario."""
     previous = None
     for i, row in enumerate(window):
         active = filters._input(row, EARLY)
@@ -39,13 +39,21 @@ def candidate(window, asset):
         if not (pick and old and 0 < row["observed_ms"] - old[0] <= 15000
                 and old[1][0].side == pick[0].side and old[1][1] != pick[1]):
             continue
-        target, quote = filters.delayed_quote(row, window[i+1:], pick)
-        if quote is None:
-            return None
-        won = row["winner"].lower() == pick[0].side
-        return Offer(asset, row["slug"], quote["observed_ms"], (row["known_ts"] + 1)*1000,
-                     won, target, quote, pick)
+        return i, row, pick
     return None
+
+
+def candidate(window, asset):
+    signal = first_signal(window)
+    if signal is None:
+        return None
+    i, row, pick = signal
+    target, quote = filters.delayed_quote(row, window[i+1:], pick)
+    if quote is None:
+        return None
+    won = row["winner"].lower() == pick[0].side
+    return Offer(asset, row["slug"], quote["observed_ms"], (row["known_ts"] + 1)*1000,
+                 won, target, quote, pick)
 
 
 def simulate(offers):
@@ -71,12 +79,7 @@ def simulate(offers):
     return fills, skips
 
 
-def report(path, now):
-    shift = config.DAY_UTC_OFFSET * 3600
-    end = (now + shift) // DAY * DAY - shift
-    start = end - DAYS * DAY
-    periods = [start + DAY*i for i in range(DAYS)]
-    offers, coverage, fallback = defaultdict(list), defaultdict(set), defaultdict(set)
+def _windows(path, now):
     uri = Path(path).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=1.5)) as conn:
         conn.row_factory = sqlite3.Row
@@ -84,21 +87,31 @@ def report(path, now):
             # Load a bounded range with room for the current partial day as well.
             windows = paper_learning.windows_for(conn, asset, now, max_windows=(DAYS+1)*288)
             for window in windows:
-                close = window[0]["end_ts"]
-                opens = close - edge.WINDOW_SECONDS
-                if not start <= opens < end:
-                    continue
-                day = start + (opens-start)//DAY*DAY
-                valid = [r for r in window if filters._input(r, EARLY) is not None
-                         and EARLY["min_elapsed"] <= r["features"]["elapsed"] <= edge.WINDOW_SECONDS-EARLY["min_seconds_left"]]
-                if not valid:
-                    continue
-                coverage[day, asset].add(close)
-                if any("regime" not in r["features"] for r in valid):
-                    fallback[day].add((asset, close))
-                chosen = candidate(window, asset)
-                if chosen is not None:
-                    offers[day].append(chosen)
+                yield asset, window
+
+
+def report(path, now):
+    shift = config.DAY_UTC_OFFSET * 3600
+    end = (now + shift) // DAY * DAY - shift
+    start = end - DAYS * DAY
+    periods = [start + DAY*i for i in range(DAYS)]
+    offers, coverage, fallback = defaultdict(list), defaultdict(set), defaultdict(set)
+    for asset, window in _windows(path, now):
+        close = window[0]["end_ts"]
+        opens = close - edge.WINDOW_SECONDS
+        if not start <= opens < end:
+            continue
+        day = start + (opens-start)//DAY*DAY
+        valid = [r for r in window if filters._input(r, EARLY) is not None
+                 and EARLY["min_elapsed"] <= r["features"]["elapsed"] <= edge.WINDOW_SECONDS-EARLY["min_seconds_left"]]
+        if not valid:
+            continue
+        coverage[day, asset].add(close)
+        if any("regime" not in r["features"] for r in valid):
+            fallback[day].add((asset, close))
+        chosen = candidate(window, asset)
+        if chosen is not None:
+            offers[day].append(chosen)
     lines = [
         "BTC + ETH · ранние правила · общий PAPER-портфель",
         "Прежние значения по умолчанию: 55%, повторное подтверждение, преимущество +6 п.п., цена 10–90¢, окно 60–260 с.",
@@ -122,4 +135,78 @@ def report(path, now):
         if btc == eth == 288 and len(fills) >= 30 and wins * 30 >= len(fills)*25 and total-best > 0:
             lines.append("  Цель достигнута в расчёте за этот день; это не подтверждение стабильности.")
     lines.append("Только исторический расчёт, не сделки счёта. Настройки и баланс не меняются.")
+    return "\n".join(lines)
+
+
+
+COST_STAKE = 9.
+COST_CASES = ("Сразу", "5 с / +0¢", "5 с / +2¢")
+
+
+def cost_fills(row, after, pick):
+    """Keep side, probability and signal fixed while re-pricing the same stake."""
+    target, later = filters.delayed_quote(row, after, pick)
+    return [
+        filters.delayed_fill(quote, stamp, pick, EARLY, stake=COST_STAKE, extra_slip=extra)
+        for quote, stamp, extra in ((row, None, 0.), (later, target, 0.),
+                                    (later, target, filters.EXTRA_SLIP))
+    ]
+
+
+def _cost_line(label, signals):
+    rows = []
+    paired = [scenario for scenario in signals if all(pnl is not None for pnl in scenario)]
+    for i, name in enumerate(COST_CASES):
+        values = [row[i] for row in signals if row[i] is not None]
+        wins = sum(pnl > 0 for pnl in values)
+        rows.append(f"  {name}: {len(values)}/{len(signals)} входов · {wins} побед · P/L ${sum(values):+.2f}")
+    rows.append(f"  Одни и те же исполнения: {len(paired)}/{len(signals)}.")
+    if paired:
+        totals = [sum(row[i] for row in paired) for i in range(3)]
+        rows.append("  P/L на общих входах: " + " → ".join(f"${v:+.2f}" for v in totals) + ".")
+        rows.append(f"  Разница: задержка ${totals[1]-totals[0]:+.2f}; ещё +2¢ ${totals[2]-totals[1]:+.2f}.")
+    return [label, *rows]
+
+
+def cost_report(path, now):
+    shift = config.DAY_UTC_OFFSET * 3600
+    end = (now + shift) // DAY * DAY - shift
+    start = end - DAYS * DAY
+    by_asset, by_day = defaultdict(list), defaultdict(list)
+    missing = [Counter() for _ in COST_CASES]
+    for asset, window in _windows(path, now):
+        opens = window[0]["end_ts"] - edge.WINDOW_SECONDS
+        if not start <= opens < end:
+            continue
+        signal = first_signal(window)
+        if signal is None:
+            continue
+        i, row, pick = signal
+        won = row["winner"].lower() == pick[0].side
+        pnl = []
+        for j, (fill, reason) in enumerate(cost_fills(row, window[i+1:], pick)):
+            if fill is None:
+                missing[j][reason] += 1
+            pnl.append(None if fill is None else (fill["shares"] if won else 0) - COST_STAKE)
+        by_asset[asset].append(pnl)
+        by_day[start + (opens-start)//DAY*DAY].append(pnl)
+    lines = [
+        "BTC + ETH · влияние исполнения · PAPER",
+        "Три завершённых дня. Те же ранние правила и первый подтверждённый сигнал на рынок. Ставка $9, комиссия и базовое проскальзывание во всех вариантах.",
+        "Через 5 с: один и тот же первый снимок для обеих цен; без свежего стакана входа нет. Для окон без записи режима действует более строгий порог.",
+        "Это сравнение сигналов, не портфель: без общей позиции и изменения размера ставки.",
+        *_cost_line("BTC + ETH · всего", by_asset["BTC"] + by_asset["ETH"]),
+    ]
+    for asset in ASSETS:
+        lines += _cost_line(asset, by_asset[asset])
+    for day in range(start, end, DAY):
+        label = datetime.fromtimestamp(day, timezone(timedelta(seconds=shift))).strftime("%d.%m")
+        results = by_day[day]
+        counts = [sum(row[j] is not None for row in results) for j in range(3)]
+        lines.append(f"{label} · входы сразу / 5 с / 5 с +2¢: " + " / ".join(map(str, counts)))
+    for name, misses in zip(COST_CASES, missing):
+        if misses:
+            reason, count = misses.most_common(1)[0]
+            lines.append(f"Частый пропуск ({name}): {reason} ({count}).")
+    lines.append("Разница на общих входах не учитывает пропущенные сигналы. Счета и пауза не меняются.")
     return "\n".join(lines)

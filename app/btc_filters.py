@@ -53,7 +53,7 @@ def delayed_quote(row, after, candidate):
     return (target, quote) if quote is not None and quote["observed_ms"] <= target + 7000 else (target, None)
 
 
-def delayed_fill(quote, target, candidate, cfg, *, stake=STAKE):
+def delayed_fill(quote, target, candidate, cfg, *, stake=STAKE, extra_slip=EXTRA_SLIP):
     dec, _, slippage = candidate
     if quote is None:
         return None, "нет снимка после задержки"
@@ -67,7 +67,7 @@ def delayed_fill(quote, target, candidate, cfg, *, stake=STAKE):
     book = edge.levels(quote, dec.side)
     if not book or not cfg["min_price"] <= min(book)[0] <= cfg["max_price"]:
         return None, "цена вне диапазона"
-    fill = simulate_buy(book, stake, 0, slippage + EXTRA_SLIP, fee)
+    fill = simulate_buy(book, stake, 0, slippage + extra_slip, fee)
     if not fill or fill["entry"] > cfg["max_price"] or dec.p - fill["break_even"] < dec.need:
         return None, "недостаточно преимущества или глубины после расходов"
     return fill, None

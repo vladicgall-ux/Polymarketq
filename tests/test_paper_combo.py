@@ -48,4 +48,31 @@ def test_report_reads_shared_cohort_without_writing_to_db(tmp_path):
     assert "1 сделок, 1 побед · BTC 1, ETH 0" in result
     assert "из-за открытой позиции: 1" in result
     assert "Цель достигнута" not in result
+    costs = paper_combo.cost_report(path, rows[0]["known_ts"] + 86400)
+    assert "Одни и те же исполнения: 2/2" in costs
+    assert "BTC + ETH · всего" in costs and "без общей позиции" in costs
     assert before == path.read_bytes() and db.state()["paused"]
+
+
+def test_cost_cases_keep_signal_and_reprice_exact_same_delayed_book():
+    rows = window(1, .65)
+    i, row, pick = paper_combo.first_signal(rows)
+    assert i == 1
+    later = rows[i+1]
+    later["features"]["up_asks"] = [[.34, 1000]]
+    fills = [fill for fill, _ in paper_combo.cost_fills(row, rows[i+1:], pick)]
+    assert [f["entry"] for f in fills] == pytest.approx([.31, .35, .37])
+    assert fills[0]["shares"] > fills[1]["shares"] > fills[2]["shares"]
+    later["features"]["book_seen_ms"]["up"] = later["observed_ms"] - 3000
+    again = paper_combo.cost_fills(row, rows[i+1:], pick)
+    assert again[0][0] == fills[0]
+    assert again[1:] == [(None, "нет свежего стакана")] * 2
+
+
+def test_cost_comparison_separates_all_and_common_executions():
+    lines = "\n".join(paper_combo._cost_line("BTC", [(3., 2., 1.), (8., None, None)]))
+    assert "Сразу: 2/2 входов" in lines and "P/L $+11.00" in lines
+    assert "5 с / +2¢: 1/2 входов" in lines
+    assert "Одни и те же исполнения: 1/2" in lines
+    assert "P/L на общих входах: $+3.00 → $+2.00 → $+1.00" in lines
+    assert "задержка $-1.00; ещё +2¢ $-1.00" in lines
