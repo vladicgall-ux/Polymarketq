@@ -19,6 +19,7 @@ from .market_data import MarketData
 from .paper_learning import PaperLearner
 from .groq_review import GroqReviewer
 from .research15 import Research15
+from .pair15_ws import Pair15WS
 from .runtime import Runtime
 from .settings import Settings
 from .strategy_lab import StrategyLab
@@ -60,6 +61,8 @@ async def main():
     spot_stream = BinanceCandles()
     ui.research15 = Research15(db.path, spot_stream.last_trade.get,
                                enabled=os.getenv("PAPER_15M_COLLECT", "1").strip() != "0")
+    ui.pair15_ws = Pair15WS(ui.research15, enabled=ui.research15.enabled and
+                            os.getenv("PAPER_15M_WS", "1").strip() != "0")
     eth_flow = BinanceFlow()
     ui.feed_health = FeedHealth(db, eth_flow, settings, ui.notify)
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
@@ -83,6 +86,8 @@ async def main():
         tasks.extend(asyncio.create_task(coro) for coro in (eth_flow.run(), ui.feed_health.run()))
     if ui.research15.enabled:
         tasks.append(asyncio.create_task(ui.research15.run()))
+    if ui.pair15_ws.enabled:
+        tasks.append(asyncio.create_task(ui.pair15_ws.run()))
     if groq:
         tasks.append(asyncio.create_task(groq.run()))
         if "ETH" in settings.get("assets").split(",") and os.getenv("GROQ_LAB", "1").strip() != "0":

@@ -41,6 +41,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("papercandidate", "Два новых кандидата BTC и ETH PAPER"),
             ("paper15", "Сбор 15-минутных рынков BTC и ETH"),
             ("paper15arb", "Парный арбитраж BTC и ETH 15 минут PAPER"),
+            ("paper15ws", "Парные котировки BTC и ETH через WebSocket PAPER"),
             ("btcfilters", "Проверка четырёх фильтров BTC PAPER"),
             ("btcpapercheck", "Проверка BTC +2 на истории"),
             ("ethdepth", "Проверка глубины стакана ETH"),
@@ -106,6 +107,7 @@ class TelegramUI:
         self.eth_wallet2 = None
         self.feed_health = None
         self.research15 = None
+        self.pair15_ws = None
         self._thresholds_running = False
         self.price_source = BINANCE_WARNING
         self.bot = Bot(config.TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML,
@@ -338,6 +340,13 @@ class TelegramUI:
             if self.research15 is None:
                 return await m.answer("Журнал 15 минут не подключён.")
             output = await asyncio.to_thread(pair15.report, self.research15.path)
+            await m.answer(html.escape(output))
+
+        @d.message(Command("paper15ws"))
+        async def paper15ws_report(m: Message):
+            if self.pair15_ws is None:
+                return await m.answer("WebSocket-журнал 15 минут не подключён.")
+            output = await asyncio.to_thread(self.pair15_ws.report)
             await m.answer(html.escape(output))
 
         @d.message(Command("feeds"))
