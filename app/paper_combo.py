@@ -79,13 +79,13 @@ def simulate(offers):
     return fills, skips
 
 
-def _windows(path, now):
+def _windows(path, now, *, max_windows=(DAYS+1)*288):
     uri = Path(path).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=1.5)) as conn:
         conn.row_factory = sqlite3.Row
         for asset in ASSETS:
             # Load a bounded range with room for the current partial day as well.
-            windows = paper_learning.windows_for(conn, asset, now, max_windows=(DAYS+1)*288)
+            windows = paper_learning.windows_for(conn, asset, now, max_windows=max_windows)
             for window in windows:
                 yield asset, window
 

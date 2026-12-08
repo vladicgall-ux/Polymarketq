@@ -66,6 +66,8 @@ def test_telegram_command_returns_read_only_report(tmp_path, monkeypatch):
             await handler(msg, SimpleNamespace(command="papercombocost"))
             assert "влияние исполнения" in msg.answer.call_args.args[0]
             assert "Одни и те же исполнения: 0/0" in msg.answer.call_args.args[0]
+            await handler(msg, SimpleNamespace(command="papersignal"))
+            assert "точность на сигналах" in msg.answer.call_args.args[0]
             assert not ui._thresholds_running
         finally:
             await ui.bot.session.close()
