@@ -28,7 +28,7 @@ def _input(row, cfg):
         return None
     # Old records lack regime. Use the stricter volatile surcharge and label the replay.
     regime = f.get("regime") or "volatile"
-    snap = Snapshot("BTC", row["slug"], row["p_up"], f["elapsed"],
+    snap = Snapshot(row.get("asset", "BTC"), row["slug"], row["p_up"], f["elapsed"],
                     row["end_ts"] - row["observed_ms"] / 1000, regime,
                     "up", "up", asks["up"], "down", "down", asks["down"])
     config = {**cfg, "fee_schedule": edge.fee_schedule(row), "slippage": f.get("slippage", cfg["slippage"])}
@@ -47,11 +47,15 @@ def _initial(active, probability):
     return None
 
 
-def _execute(row, after, candidate, cfg):
-    dec, _, slippage = candidate
+def delayed_quote(row, after, candidate):
     target = row["observed_ms"] + DELAY * 1000
     quote = next((r for r in after if r["observed_ms"] >= target), None)
-    if quote is None or quote["observed_ms"] > target + 7000:
+    return (target, quote) if quote is not None and quote["observed_ms"] <= target + 7000 else (target, None)
+
+
+def delayed_fill(quote, target, candidate, cfg, *, stake=STAKE):
+    dec, _, slippage = candidate
+    if quote is None:
         return None, "нет снимка после задержки"
     if quote["end_ts"] - quote["observed_ms"] / 1000 < cfg["min_seconds_left"]:
         return None, "истёк период входа"
@@ -63,10 +67,18 @@ def _execute(row, after, candidate, cfg):
     book = edge.levels(quote, dec.side)
     if not book or not cfg["min_price"] <= min(book)[0] <= cfg["max_price"]:
         return None, "цена вне диапазона"
-    fill = simulate_buy(book, STAKE, 0, slippage + EXTRA_SLIP, fee)
+    fill = simulate_buy(book, stake, 0, slippage + EXTRA_SLIP, fee)
     if not fill or fill["entry"] > cfg["max_price"] or dec.p - fill["break_even"] < dec.need:
         return None, "недостаточно преимущества или глубины после расходов"
-    won = row["winner"].lower() == dec.side
+    return fill, None
+
+
+def _execute(row, after, candidate, cfg):
+    target, quote = delayed_quote(row, after, candidate)
+    fill, reason = delayed_fill(quote, target, candidate, cfg)
+    if fill is None:
+        return None, reason
+    won = row["winner"].lower() == candidate[0].side
     return (won, (fill["shares"] if won else 0) - STAKE), None
 
 
