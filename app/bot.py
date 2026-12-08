@@ -17,7 +17,7 @@ from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup,
 )
 
-from . import adaptive_eth, btc_band, btc_filters, calibration, config, edge, eth_depth, eth_fast, eth_models, eth_pace, eth_prices, eth_thresholds, groq_review, latency, paper_combo, paper_signal
+from . import adaptive_eth, btc_band, btc_filters, calibration, config, edge, eth_depth, eth_fast, eth_models, eth_pace, eth_prices, eth_thresholds, groq_review, latency, paper_candidate, paper_combo, paper_signal
 from .research import timing_report
 from .settings import SPECS, Settings, parse
 
@@ -38,6 +38,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("papercombo", "Общая проверка BTC и ETH PAPER"),
             ("papercombocost", "Влияние задержки и цены BTC и ETH PAPER"),
             ("papersignal", "Точность модели и стакана на сигналах PAPER"),
+            ("papercandidate", "Два новых кандидата BTC и ETH PAPER"),
             ("btcfilters", "Проверка четырёх фильтров BTC PAPER"),
             ("btcpapercheck", "Проверка BTC +2 на истории"),
             ("ethdepth", "Проверка глубины стакана ETH"),
@@ -340,7 +341,7 @@ class TelegramUI:
                 self._thresholds_running = False
 
         @d.message(Command("eththresholds", "ethmodels", "ethprices", "ethpace", "btcpapercheck", "ethdepth", "papercombo",
-                           "papercombocost", "papersignal"))
+                           "papercombocost", "papersignal", "papercandidate"))
         async def eth_threshold_report(m: Message, command: CommandObject):
             if self._thresholds_running:
                 return await m.answer("Сравнение уже считается.")
@@ -350,7 +351,7 @@ class TelegramUI:
                            "eththresholds": eth_thresholds.report, "ethpace": eth_pace.report,
                            "btcpapercheck": btc_band.report, "ethdepth": eth_depth.report,
                            "papercombo": paper_combo.report, "papercombocost": paper_combo.cost_report,
-                           "papersignal": paper_signal.report}[command.command.lower()]
+                           "papersignal": paper_signal.report, "papercandidate": paper_candidate.report}[command.command.lower()]
                 output = await asyncio.to_thread(compare, self.db.path, int(time.time()))
                 await m.answer(html.escape(output))
             finally:
