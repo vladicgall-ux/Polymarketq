@@ -18,6 +18,7 @@ from .feeds import BinanceCandles, PriceFeed
 from .market_data import MarketData
 from .paper_learning import PaperLearner
 from .groq_review import GroqReviewer
+from .research15 import Research15
 from .runtime import Runtime
 from .settings import Settings
 from .strategy_lab import StrategyLab
@@ -57,6 +58,8 @@ async def main():
     chainlink_key = os.getenv("POLYBOLT_CHAINLINK_API_KEY", "").strip()
     chainlink = ChainlinkFeed(credentials, chainlink_key) if chainlink_key and all(credentials.values()) else None
     spot_stream = BinanceCandles()
+    ui.research15 = Research15(db.path, spot_stream.last_trade.get,
+                               enabled=os.getenv("PAPER_15M_COLLECT", "1").strip() != "0")
     eth_flow = BinanceFlow()
     ui.feed_health = FeedHealth(db, eth_flow, settings, ui.notify)
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
@@ -78,6 +81,8 @@ async def main():
     tasks.extend(asyncio.create_task(wallet.run()) for wallet in (ui.eth_wallet, ui.eth_wallet4, ui.eth_wallet2))
     if "ETH" in settings.get("assets").split(","):
         tasks.extend(asyncio.create_task(coro) for coro in (eth_flow.run(), ui.feed_health.run()))
+    if ui.research15.enabled:
+        tasks.append(asyncio.create_task(ui.research15.run()))
     if groq:
         tasks.append(asyncio.create_task(groq.run()))
         if "ETH" in settings.get("assets").split(",") and os.getenv("GROQ_LAB", "1").strip() != "0":

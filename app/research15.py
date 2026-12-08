@@ -1,0 +1,253 @@
+"""Read-only 15-minute sampler; has no engine, settings, or order access."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+import logging
+import math
+from pathlib import Path
+import sqlite3
+import time
+
+from .market_data import CLOB, GAMMA, _jl, market_fee, parse_asks
+
+ASSETS = ("BTC", "ETH")
+WINDOW = 900
+CADENCE = 60
+LAG_MS = 5000
+MAX_LAG_MS = 12000
+KEEP = 14 * 86400
+log = logging.getLogger(__name__)
+
+
+def slug_for(asset, start):
+    return f"{asset.lower()}-updown-15m-{start}"
+
+
+def metadata(events, asset, start):
+    """Accept exact series and advertised Chainlink 60-second TWAP, not 5m spot."""
+    slug = slug_for(asset, start)
+    source = f"https://data.chain.link/streams/{asset.lower()}-usd-twap-60s-streams"
+    for event in events if isinstance(events, list) else ():
+        if event.get("slug") != slug:
+            continue
+        for market in event.get("markets") or ():
+            if market.get("slug") != slug:
+                continue
+            declared = market.get("resolutionSource") or event.get("resolutionSource") or ""
+            if declared.rstrip("/") != source:
+                return None
+            sides = [str(x).lower() for x in _jl(market.get("outcomes"), [])]
+            tokens = [str(x) for x in _jl(market.get("clobTokenIds"), [])]
+            if len(sides) != 2 or len(tokens) != 2 or set(sides) != {"up", "down"} or len(set(tokens)) != 2:
+                return None
+            result = None
+            prices = _jl(market.get("outcomePrices"), [])
+            if market.get("closed") is True and len(prices) == 2:
+                try:
+                    values = [float(p) for p in prices]
+                    if sorted(values) == [0., 1.]:
+                        result = sides[values.index(1.)]
+                except (TypeError, ValueError):
+                    pass
+            return {"tokens": dict(zip(sides, tokens)), "fee": market_fee(market),
+                    "source": source, "closed": market.get("closed") is True, "winner": result}
+    return None
+
+
+def compact_book(raw):
+    try:
+        stamp = int(raw["timestamp"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        stamp = None
+    asks = parse_asks(raw)[:12]
+    bids = sorted(parse_asks({"asks": raw.get("bids")}), reverse=True)[:12]
+    return {"stamp_ms": stamp, "asks": [(p, n) for p, n in asks if math.isfinite(n)],
+            "bids": [(p, n) for p, n in bids if math.isfinite(n)]}
+
+
+def pair_ready(first, second, fee):
+    if second is None or fee is None:
+        return False
+    gap = second["received_ms"] - first["received_ms"]
+    if not LAG_MS <= gap <= MAX_LAG_MS:
+        return False
+    for side in ("up", "down"):
+        for frame in (first, second):
+            book = frame["books"].get(side)
+            if not book or book["stamp_ms"] is None or not book["asks"]:
+                return False
+            age = frame["received_ms"] - book["stamp_ms"]
+            if not 0 <= age <= 2000:
+                return False
+        if second["books"][side]["stamp_ms"] < first["received_ms"] + LAG_MS:
+            return False
+    return True
+
+
+class Research15:
+    def __init__(self, main_db, spot_tick=None, *, enabled=True):
+        self.path = Path(main_db).with_name("research15.sqlite3")
+        self.spot_tick = spot_tick
+        self.enabled = enabled
+        self.cache = {}
+        self.errors = dict.fromkeys(ASSETS)
+        self.last_cycle = None
+
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=2)
+        db.execute("PRAGMA foreign_keys=ON")
+        return db
+
+    def setup(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self.connect()) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS markets (
+                    asset TEXT, start INT, source TEXT, winner TEXT, known_ts INT,
+                    retry_at INT NOT NULL, PRIMARY KEY(asset, start));
+                CREATE TABLE IF NOT EXISTS snapshots (
+                    asset TEXT, start INT, minute INT, received_ms INT,
+                    ready INT NOT NULL, payload TEXT NOT NULL,
+                    PRIMARY KEY(asset, start, minute),
+                    FOREIGN KEY(asset,start) REFERENCES markets(asset,start) ON DELETE CASCADE);
+            """)
+
+    def save(self, asset, start, minute, meta, first, second):
+        ready = pair_ready(first, second, meta["fee"])
+        payload = json.dumps({"fee": meta["fee"], "first": first, "after": second}, separators=(",", ":"))
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT OR IGNORE INTO markets(asset,start,source,retry_at) VALUES (?,?,?,?)",
+                       (asset, start, meta["source"], start + WINDOW))
+            db.execute("""INSERT OR IGNORE INTO snapshots
+                          (asset,start,minute,received_ms,ready,payload) VALUES (?,?,?,?,?,?)""",
+                       (asset, start, minute, first["received_ms"], ready, payload))
+
+    def pending(self, now):
+        with closing(self.connect()) as db, db:
+            db.execute("DELETE FROM markets WHERE start<?", (now-KEEP,))
+            return db.execute("""SELECT asset,start FROM markets
+                                 WHERE winner IS NULL AND retry_at<=? ORDER BY retry_at LIMIT 4""", (now,)).fetchall()
+
+    def update_result(self, asset, start, winner, observed):
+        if observed < start + WINDOW:
+            return
+        age = observed - start - WINDOW
+        retry = 60 if age < 900 else 600 if age < 3600 else 3600
+        with closing(self.connect()) as db, db:
+            db.execute("""UPDATE markets SET winner=?,known_ts=?,retry_at=?
+                          WHERE asset=? AND start=? AND winner IS NULL""",
+                       (winner, observed if winner else None, observed+retry, asset, start))
+
+    async def get_meta(self, client, asset, start):
+        r = await client.get(f"{GAMMA}/events", params={"slug": slug_for(asset, start)})
+        r.raise_for_status()
+        return metadata(r.json(), asset, start)
+
+    async def frame(self, client, asset, meta):
+        async def get(side, token):
+            r = await client.get(f"{CLOB}/book", params={"token_id": token})
+            r.raise_for_status()
+            raw = r.json()
+            if str(raw.get("asset_id")) != token:
+                raise ValueError("unexpected book token")
+            return side, compact_book(raw)
+        books = dict(await asyncio.gather(*(get(s, t) for s, t in meta["tokens"].items())))
+        now = time.time()
+        tick = self.spot_tick(asset) if self.spot_tick else None
+        reference = {"source": "Binance aggTrade", "ts": tick[0], "price": tick[1]} if tick and 0 <= now-tick[0] <= 2 else None
+        return {"received_ms": int(now*1000), "books": books, "reference_spot": reference}
+
+    async def sample(self, client, asset, now):
+        start = now // WINDOW * WINDOW
+        if now >= start + WINDOW - 15:
+            return
+        entry = self.cache.get(asset)
+        meta = entry[1] if entry and entry[0] == start else None
+        if meta is None:
+            meta = await self.get_meta(client, asset, start)
+            if meta is None or meta["closed"]:
+                self.errors[asset] = "нет открытого рынка с правилами Chainlink TWAP"
+                return
+            if meta["fee"] is not None:
+                self.cache[asset] = (start, meta)
+        first = await self.frame(client, asset, meta)
+        if not start * 1000 <= first["received_ms"] < (start + WINDOW) * 1000:
+            return
+        second = None
+        error = None
+        await asyncio.sleep(LAG_MS/1000)
+        if time.time() < start + WINDOW:
+            try:
+                second = await self.frame(client, asset, meta)
+                if second["received_ms"] >= (start + WINDOW)*1000:
+                    second = None
+            except Exception as exc:
+                error = type(exc).__name__
+        await asyncio.to_thread(self.save, asset, start, now//CADENCE, meta, first, second)
+        self.errors[asset] = error
+
+    async def run(self):
+        import httpx
+
+        async def collect(client, asset, now):
+            try:
+                await self.sample(client, asset, now)
+            except Exception as exc:
+                self.errors[asset] = type(exc).__name__
+
+        async def settle(client, asset, start):
+            result = None
+            try:
+                meta = await self.get_meta(client, asset, start)
+                result = meta["winner"] if meta else None
+            except Exception as exc:
+                log.debug("15m resolution: %s", type(exc).__name__)
+            await asyncio.to_thread(self.update_result, asset, start, result, int(time.time()))
+
+        async with httpx.AsyncClient(timeout=4, limits=httpx.Limits(max_connections=6),
+                                     headers={"User-Agent": "gallyam-ai-poly/15m-research"}) as client:
+            while True:
+                now = int(time.time())
+                try:
+                    await asyncio.to_thread(self.setup)
+                    await asyncio.gather(*(collect(client, asset, now) for asset in ASSETS))
+                    await asyncio.gather(*(settle(client, asset, start) for asset, start in
+                                           await asyncio.to_thread(self.pending, int(time.time()))))
+                    self.last_cycle = now
+                except Exception as exc:
+                    log.warning("15m research: %s", type(exc).__name__)
+                await asyncio.sleep(max(1., (now//CADENCE+1)*CADENCE-time.time()))
+
+    def report(self, now=None):
+        now = int(time.time()) if now is None else now
+        mode = "сбор включён" if self.enabled else "сбор выключен"
+        lines = [f"BTC + ETH · 15-минутные рынки · {mode} · PAPER",
+                 "Два замера стаканов: исходный и через ≥5 с, комиссия, метки времени, исход Polymarket. Binance — справочная цена, не источник исхода."]
+        rows = {}
+        try:
+            uri = self.path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+                rows = {asset: (markets, closed, samples, usable) for asset, markets, closed, samples, usable in
+                        db.execute("""SELECT m.asset,COUNT(DISTINCT m.start),
+                                             COUNT(DISTINCT CASE WHEN m.winner IS NOT NULL THEN m.start END),
+                                             COUNT(*), SUM(s.ready)
+                                      FROM snapshots s JOIN markets m USING(asset,start)
+                                      WHERE s.received_ms>=? GROUP BY m.asset""", ((now-86400)*1000,))}
+        except sqlite3.OperationalError:
+            if self.path.exists():
+                lines.append("Журнал пока недоступен.")
+        for asset in ASSETS:
+            markets, closed, count, usable = rows.get(asset, (0, 0, 0, 0))
+            lines.append(f"{asset} · 24 ч: рынков {markets}, исходов {closed}, замеров {count}, пригодных пар {usable}.")
+            if self.errors[asset]:
+                lines.append(f"  Последний сбой: {self.errors[asset]}.")
+        if self.last_cycle:
+            stamp = datetime.fromtimestamp(self.last_cycle, timezone.utc).strftime("%d.%m %H:%M:%S UTC")
+            lines.append(f"Последний цикл: {stamp}.")
+        lines += ["Пригодная пара: свежие обе стороны до и после задержки, известна комиссия. Это не исполнение.",
+                  "Журнал отдельный, хранение 14 дней. Счета, пауза и 5-минутная стратегия не меняются."]
+        return "\n".join(lines)
