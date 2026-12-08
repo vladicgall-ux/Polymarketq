@@ -12,7 +12,7 @@ SHADOW_STAKE = 10.0
 
 
 def pack_snapshot(*, open_price, spot, sigma, source, up_asks, down_asks, cfg,
-                  elapsed, acquisition_ms, event_ms, blocked, book_seen_ms=None, binance_flow=None, btc_impulse_bps=None):
+                  elapsed, acquisition_ms, event_ms, blocked, book_seen_ms=None, binance_flow=None, btc_impulse_bps=None, regime=None):
     # Store only top ten levels per side; shadow fills still use the full book.
     payload = {
         "open_price": open_price, "spot": spot, "sigma_per_sec": sigma, "source": source,
@@ -21,6 +21,8 @@ def pack_snapshot(*, open_price, spot, sigma, source, up_asks, down_asks, cfg,
         "slippage": cfg["slippage"], "elapsed": elapsed, "acquisition_ms": acquisition_ms,
         "event_ms": event_ms, "spot_guard": blocked, "book_seen_ms": book_seen_ms,
     }
+    if regime is not None:
+        payload["regime"] = regime
     if binance_flow is not None:
         payload["binance_flow"] = binance_flow
     if btc_impulse_bps is not None:
@@ -49,7 +51,7 @@ class TimingExperiment:
         bucket = int(snap.elapsed // SAMPLE_SECONDS)
         sample = (snap.slug, bucket)
         if sample not in self.samples:
-            payload = pack_snapshot(cfg=cfg, elapsed=snap.elapsed, blocked=blocked, **details)
+            payload = pack_snapshot(cfg=cfg, elapsed=snap.elapsed, blocked=blocked, regime=snap.regime, **details)
             self.db.log_market(snap.slug, snap.asset, end, bucket, int(observed * 1000), snap.p_up, payload)
             self.samples.add(sample)
 
