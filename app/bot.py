@@ -17,7 +17,7 @@ from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup,
 )
 
-from . import adaptive_eth, btc_band, btc_filters, calibration, config, edge, eth_depth, eth_fast, eth_models, eth_pace, eth_prices, eth_thresholds, groq_review, latency, paper_candidate, paper_combo, paper_signal
+from . import adaptive_eth, btc_band, btc_filters, calibration, config, edge, eth_depth, eth_fast, eth_models, eth_pace, eth_prices, eth_thresholds, groq_review, latency, paper_candidate, paper_combo, paper_signal, pair15
 from .research import timing_report
 from .settings import SPECS, Settings, parse
 
@@ -40,6 +40,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("papersignal", "Точность модели и стакана на сигналах PAPER"),
             ("papercandidate", "Два новых кандидата BTC и ETH PAPER"),
             ("paper15", "Сбор 15-минутных рынков BTC и ETH"),
+            ("paper15arb", "Парный арбитраж BTC и ETH 15 минут PAPER"),
             ("btcfilters", "Проверка четырёх фильтров BTC PAPER"),
             ("btcpapercheck", "Проверка BTC +2 на истории"),
             ("ethdepth", "Проверка глубины стакана ETH"),
@@ -330,6 +331,13 @@ class TelegramUI:
             if self.research15 is None:
                 return await m.answer("Журнал 15 минут не подключён.")
             output = await asyncio.to_thread(self.research15.report)
+            await m.answer(html.escape(output))
+
+        @d.message(Command("paper15arb"))
+        async def paper15arb_report(m: Message):
+            if self.research15 is None:
+                return await m.answer("Журнал 15 минут не подключён.")
+            output = await asyncio.to_thread(pair15.report, self.research15.path)
             await m.answer(html.escape(output))
 
         @d.message(Command("feeds"))
