@@ -27,6 +27,31 @@ PHASES = ("raw", "fee", "net")
 log = logging.getLogger(__name__)
 
 
+REASONS = {
+    "future": "метка времени из будущего",
+    "pre_window": "метка до начала рынка",
+    "stale": "задержка ≥2 с",
+    "ask": "расхождение лучшей цены",
+    "pong": "нет PONG",
+    "socket": "сеть/WebSocket",
+    "invalid": "некорректное сообщение",
+}
+
+
+class BookReject(ValueError):
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
+def reconnect_reason(exc):
+    if isinstance(exc, BookReject):
+        return exc.reason
+    if isinstance(exc, (OSError, httpx.HTTPError, WebSocketException)):
+        return "socket"
+    return "invalid"
+
+
 def now_ms():
     return time.time_ns() // 1_000_000
 
@@ -42,6 +67,12 @@ class Watch:
         self.opened = {}
         self.cursor = self.start_ms
         self.until = None
+        self.connected = False
+        self.tallies["diagnostic_version"] = 1
+
+    def begin(self, stamp):
+        self.advance(stamp)
+        self.connected = True
 
     def _close(self, phase, stamp, censored):
         if phase not in self.opened:
@@ -54,9 +85,14 @@ class Watch:
 
     def advance(self, stamp):
         stamp = min(max(stamp, self.cursor), self.end_ms)
+        if self.connected:
+            self.tallies["connected_ms"] += stamp - self.cursor
         if self.until is not None:
             end = min(self.until, stamp)
-            self.tallies["covered_ms"] += max(0, end - self.cursor)
+            covered = max(0, end - self.cursor)
+            self.tallies["covered_ms"] += covered
+            if self.connected:
+                self.tallies["connected_covered_ms"] += covered
             if stamp >= self.until:
                 for phase in PHASES:
                     self._close(phase, end, True)
@@ -65,6 +101,7 @@ class Watch:
 
     def disconnect(self, stamp):
         self.advance(stamp)
+        self.connected = False
         self.books.clear()
         self.costs.clear()
         self.until = None
@@ -107,9 +144,13 @@ class Watch:
             if kind not in {"book", "price_change"}:
                 continue
             exchange_ms = int(event["timestamp"])
-            if not self.start_ms <= exchange_ms <= stamp or stamp - exchange_ms >= FRESH_MS:
-                # Never apply an old delta and then bless the book with a newer one.
-                raise ValueError("stale order-book update")
+            # Never apply an old delta and then bless the book with a newer one.
+            if exchange_ms < self.start_ms:
+                raise BookReject("pre_window", "stale update before window")
+            if exchange_ms > stamp:
+                raise BookReject("future", "future order-book update")
+            if stamp - exchange_ms >= FRESH_MS:
+                raise BookReject("stale", "stale order-book update")
             if kind == "book":
                 token = event["asset_id"]
                 if token in self.tokens and exchange_ms >= self.books.get(token, (0,))[0]:
@@ -128,9 +169,9 @@ class Watch:
                         raise ValueError("invalid best ask")
                     levels = self.books[token][1]
                     if 0 < best < 1 and (not levels or abs(min(levels) - best) > EPS):
-                        raise ValueError("order-book ask mismatch")
+                        raise BookReject("ask", "order-book ask mismatch")
                     if best == 1 and levels:
-                        raise ValueError("expected no ask below $1")
+                        raise BookReject("ask", "expected no ask below $1")
         if touched:
             self._measure(stamp)
 
@@ -195,37 +236,41 @@ class Pair15WS:
     async def _session(self, asset, start, watch):
         async with connect(URL, open_timeout=8, close_timeout=2, ping_interval=None, max_queue=16) as ws:
             await ws.send(json.dumps({"type": "market", "assets_ids": sorted(watch.tokens)}))
-            clock = asyncio.get_running_loop().time
-            ping_at = clock() + 10
-            pong_by = None
-            flush_at = clock() + FLUSH_S
-            while now_ms() < watch.end_ms:
-                stamp = now_ms()
-                now = clock()
-                watch.advance(stamp)
-                if pong_by is not None and now >= pong_by:
-                    raise TimeoutError("No PONG")
-                if pong_by is None and now >= ping_at:
-                    await ws.send("PING")
-                    pong_by = now + 10
-                if now >= flush_at:
-                    await self._flush(asset, start, watch)
-                    flush_at = clock() + FLUSH_S
-                try:
-                    message = await asyncio.wait_for(ws.recv(), timeout=min(
-                        1., max(.001, (watch.end_ms - now_ms()) / 1000)))
-                except TimeoutError:
-                    continue
-                if message in ("PONG", b"PONG"):
-                    pong_by, ping_at = None, clock() + 10
-                else:
-                    previous = watch.tallies["updates"]
+            watch.begin(now_ms())
+            try:
+                clock = asyncio.get_running_loop().time
+                ping_at = clock() + 10
+                pong_by = None
+                flush_at = clock() + FLUSH_S
+                while now_ms() < watch.end_ms:
                     stamp = now_ms()
-                    watch.ingest(json.loads(message), stamp)
-                    if watch.tallies["updates"] > previous:
-                        self.last[asset] = stamp
-                        self.status[asset] = "есть свежие котировки"
-                await asyncio.sleep(0)
+                    now = clock()
+                    watch.advance(stamp)
+                    if pong_by is not None and now >= pong_by:
+                        raise BookReject("pong", "No PONG")
+                    if pong_by is None and now >= ping_at:
+                        await ws.send("PING")
+                        pong_by = now + 10
+                    if now >= flush_at:
+                        await self._flush(asset, start, watch)
+                        flush_at = clock() + FLUSH_S
+                    try:
+                        message = await asyncio.wait_for(ws.recv(), timeout=min(
+                            1., max(.001, (watch.end_ms - now_ms()) / 1000)))
+                    except TimeoutError:
+                        continue
+                    if message in ("PONG", b"PONG"):
+                        pong_by, ping_at = None, clock() + 10
+                    else:
+                        previous = watch.tallies["updates"]
+                        stamp = now_ms()
+                        watch.ingest(json.loads(message), stamp)
+                        if watch.tallies["updates"] > previous:
+                            self.last[asset] = stamp
+                            self.status[asset] = "есть свежие котировки"
+                    await asyncio.sleep(0)
+            finally:
+                watch.disconnect(now_ms())
 
     async def _flow(self, client, asset):
         start = None
@@ -262,7 +307,9 @@ class Pair15WS:
                     self.status[asset] = "переподключение"
                     if watch is not None:
                         watch.tallies["reconnects"] += 1
-                    log.debug("15m pair WS %s: %s", asset, type(exc).__name__)
+                        watch.tallies["reconnect_" + reconnect_reason(exc)] += 1
+                        await self._flush(asset, start, watch)
+                    log.debug("15m pair WS %s: %s", asset, reconnect_reason(exc))
                     remaining = max(.01, start + WINDOW - now_ms() / 1000)
                     await asyncio.sleep(min(delay, remaining))
                     delay = min(2 * delay, 15)
@@ -309,6 +356,14 @@ class Pair15WS:
                 status += f"; последний свежий замер {age} с назад"
             lines.append(f"{asset} · рынков {len(markets[asset])}, покрытие {s['covered_ms']/60000:.1f} мин, переподключений {s['reconnects']}; {status}.")
             lines.append(f"  Замеров с глубиной {s['has_depth']}/{s['updates']}; дешевле $1: без расходов {s['raw_updates']}, с комиссиями {s['fee_updates']}, с комиссиями и резервом {s['net_updates']} ({len(net_markets[asset])} рынков).")
+            if s["diagnostic_version"]:
+                connected = s["connected_ms"]
+                covered = s["connected_covered_ms"]
+                lines.append(f"  После обновления: соединение {connected/60000:.1f} мин, обе стороны свежие "
+                             f"{covered/60000:.1f} мин; без свежей пары {(connected-covered)/60000:.1f} мин.")
+                reasons = [f"{label}: {s['reconnect_'+key]}" for key, label in REASONS.items()
+                           if s["reconnect_"+key]]
+                lines.append("  Причины переподключений после обновления: " + ("; ".join(reasons) if reasons else "нет") + ".")
             for phase, label in zip(PHASES, ("Без расходов", "С комиссиями", "С комиссиями и резервом")):
                 if s[f"{phase}_count"]:
                     lines.append(f"  {label}: эпизодов {s[f'{phase}_count']}; ≥250 мс / ≥1 с / ≥5 с: "

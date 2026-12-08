@@ -105,7 +105,7 @@ def test_socket_sends_public_subscription_and_reads_real_event_shape(tmp_path, m
     async def run():
         monitor = pair15_ws.Pair15WS(Research15(tmp_path/"main.sqlite3"))
         w = watcher()
-        clock = iter([T, T, T, T+1, w.end_ms])
+        clock = iter([T, T, T, T, T+1, w.end_ms, w.end_ms])
         monkeypatch.setattr(pair15_ws, "now_ms", lambda: next(clock))
         ws = SimpleNamespace(send=AsyncMock(), recv=AsyncMock(return_value=json.dumps([
             book("u", T, .4), book("d", T, .4),
@@ -144,3 +144,44 @@ def test_telegram_ws_report(tmp_path, monkeypatch):
         finally:
             await ui.bot.session.close()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("source,receive,reason", [
+    (T+1, T, "future"), (START*1000-1, T, "pre_window"),
+    (T, T+2000, "stale"),
+])
+def test_diagnostic_timestamp_reasons(source, receive, reason):
+    w = watcher()
+    with pytest.raises(pair15_ws.BookReject) as exc:
+        w.ingest(book("u", source, .4), receive)
+    assert pair15_ws.reconnect_reason(exc.value) == reason
+    assert not w.books and not w.tallies["updates"]
+
+
+def test_connected_time_includes_missing_pair_but_not_disconnect():
+    w = watcher()
+    w.begin(T)
+    w.ingest(book("u", T, .4), T)
+    w.ingest(book("d", T+500, .4), T+500)
+    w.disconnect(T+5000)
+    w.advance(T+6000)
+    assert w.tallies["connected_ms"] == 5000
+    assert w.tallies["connected_covered_ms"] == 1500
+    assert w.tallies["covered_ms"] == 1500
+    w.begin(T+7000)
+    w.disconnect(T+8000)
+    assert w.tallies["connected_ms"] == 6000
+
+
+def test_old_rollup_not_subtracted_from_new_coverage(tmp_path, monkeypatch):
+    monkeypatch.setattr(pair15_ws.time, "time", lambda: START+60)
+    feed = pair15_ws.Pair15WS(Research15(tmp_path/"main.sqlite3"))
+    feed.save("BTC", START, {"covered_ms": 60000, "reconnects": 10, "updates": 1})
+    feed.run_id = "new"
+    feed.save("BTC", START, {"diagnostic_version": 1, "covered_ms": 30000,
+                            "connected_ms": 60000, "connected_covered_ms": 30000,
+                            "reconnects": 2, "reconnect_ask": 2})
+    report = feed.report()
+    assert "покрытие 1.5 мин, переподключений 12" in report
+    assert "соединение 1.0 мин, обе стороны свежие 0.5 мин; без свежей пары 0.5 мин" in report
+    assert "расхождение лучшей цены: 2" in report
