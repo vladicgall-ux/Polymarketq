@@ -41,6 +41,9 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("papercandidate", "Два новых кандидата BTC и ETH PAPER"),
             ("paper15", "Сбор 15-минутных рынков BTC и ETH"),
             ("paper15model", "Единая модель BTC и ETH 15m PAPER"),
+            ("eth15", "Виртуальный счёт ETH 15m"),
+            ("eth15_start", "Запустить ETH 15m PAPER"),
+            ("eth15_stop", "Остановить ETH 15m PAPER"),
             ("paper15arb", "Парный арбитраж BTC и ETH 15 минут PAPER"),
             ("paper15ws", "Парные котировки BTC и ETH через WebSocket PAPER"),
             ("btcfilters", "Проверка четырёх фильтров BTC PAPER"),
@@ -341,6 +344,18 @@ class TelegramUI:
             if self.research15 is None:
                 return await m.answer("Журнал 15 минут не подключён.")
             output = await asyncio.to_thread(unified15.report, self.research15.path)
+            await m.answer(html.escape(output))
+
+        @d.message(Command("eth15", "eth15_start", "eth15_stop"))
+        async def eth15_wallet_report(m: Message, command: CommandObject):
+            wallet = getattr(self.research15, "wallet", None)
+            if wallet is None:
+                return await m.answer("Счёт ETH 15m недоступен.")
+            name = command.command.lower()
+            if name == "eth15_start" and not self.research15.enabled:
+                return await m.answer("Сбор 15m выключен.")
+            output = await asyncio.to_thread(wallet.report if name == "eth15" else
+                                             lambda: wallet.toggle(name == "eth15_start"))
             await m.answer(html.escape(output))
 
         @d.message(Command("paper15arb"))

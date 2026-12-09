@@ -19,6 +19,7 @@ from .market_data import MarketData
 from .paper_learning import PaperLearner
 from .groq_review import GroqReviewer
 from .research15 import Research15
+from .eth15_wallet import Eth15Wallet
 from .pair15_ws import Pair15WS
 from .runtime import Runtime
 from .settings import Settings
@@ -61,6 +62,7 @@ async def main():
     spot_stream = BinanceCandles()
     ui.research15 = Research15(db.path, spot_stream.last_trade.get,
                                enabled=os.getenv("PAPER_15M_COLLECT", "1").strip() != "0")
+    ui.research15.wallet = Eth15Wallet(ui.research15)
     ui.pair15_ws = Pair15WS(ui.research15, enabled=ui.research15.enabled and
                             os.getenv("PAPER_15M_WS", "1").strip() != "0")
     eth_flow = BinanceFlow()

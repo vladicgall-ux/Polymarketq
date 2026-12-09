@@ -95,6 +95,7 @@ class Research15:
         self.cache = {}
         self.errors = dict.fromkeys(ASSETS)
         self.last_cycle = None
+        self.wallet = None
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=2)
@@ -188,6 +189,8 @@ class Research15:
             except Exception as exc:
                 error = type(exc).__name__
         await asyncio.to_thread(self.save, asset, start, now//CADENCE, meta, first, second)
+        if self.wallet:
+            await asyncio.to_thread(self.wallet.observe, asset, start, first, second)
         self.errors[asset] = error
 
     async def run(self):
@@ -217,6 +220,8 @@ class Research15:
                     await asyncio.gather(*(collect(client, asset, now) for asset in ASSETS))
                     await asyncio.gather(*(settle(client, asset, start) for asset, start in
                                            await asyncio.to_thread(self.pending, int(time.time()))))
+                    if self.wallet:
+                        await asyncio.to_thread(self.wallet.settle)
                     self.last_cycle = now
                 except Exception as exc:
                     log.warning("15m research: %s", type(exc).__name__)

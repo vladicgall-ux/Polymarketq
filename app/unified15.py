@@ -41,8 +41,8 @@ def sample(start, payloads):
     return None
 
 
-def shares(frame, side, fee):
-    cash, qty = STAKE, 0.
+def shares(frame, side, fee, stake=STAKE):
+    cash, qty = stake, 0.
     for p, depth in sorted(frame["books"][side]["asks"]):
         price = p+SLIPPAGE
         if not 0 < price < 1 or depth <= 0:
@@ -56,23 +56,31 @@ def shares(frame, side, fee):
     return None
 
 
-def execution(start, payload, prob, winner):
+def entry(start, payload, prob, stake=STAKE):
     fee = pair15.schedule(payload["fee"])
     first, after = payload["first"], payload.get("after")
     choices = []
     for side, p in (("up",prob),("down",1-prob)):
-        q = shares(first, side, fee)
-        if q and p-STAKE/q >= EDGE:
-            choices.append((p-STAKE/q, side, p))
+        q = shares(first, side, fee, stake)
+        if q and p-stake/q >= EDGE:
+            choices.append((p-stake/q, side, p))
     if not choices:
         return False, None
     _, side, p = max(choices)
     if not pair_ready(first, after, fee) or not pair15.fresh(after, start):
         return True, None
-    q = shares(after, side, fee)
-    if not q or p-STAKE/q < EDGE:
+    q = shares(after, side, fee, stake)
+    if not q or p-stake/q < EDGE:
         return True, None
-    return True, (q if side == winner else 0.)-STAKE
+    return True, (side,q)
+
+
+def execution(start, payload, prob, winner):
+    signal, fill = entry(start,payload,prob)
+    if fill is None:
+        return signal,None
+    side,q = fill
+    return signal,(q if side == winner else 0.)-STAKE
 
 
 VARIANTS = ("Стакан", "Обученный стакан", "Стакан + Binance")
