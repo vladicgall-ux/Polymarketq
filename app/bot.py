@@ -44,6 +44,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("eth15", "Виртуальный счёт ETH 15m"),
             ("eth15_start", "Запустить ETH 15m PAPER"),
             ("eth15_stop", "Остановить ETH 15m PAPER"),
+            ("eth15_audit", "Разбор сделок ETH 15m PAPER"),
             ("paper15arb", "Парный арбитраж BTC и ETH 15 минут PAPER"),
             ("paper15ws", "Парные котировки BTC и ETH через WebSocket PAPER"),
             ("btcfilters", "Проверка четырёх фильтров BTC PAPER"),
@@ -346,7 +347,7 @@ class TelegramUI:
             output = await asyncio.to_thread(unified15.report, self.research15.path)
             await m.answer(html.escape(output))
 
-        @d.message(Command("eth15", "eth15_start", "eth15_stop"))
+        @d.message(Command("eth15", "eth15_start", "eth15_stop", "eth15_audit"))
         async def eth15_wallet_report(m: Message, command: CommandObject):
             wallet = getattr(self.research15, "wallet", None)
             if wallet is None:
@@ -354,8 +355,10 @@ class TelegramUI:
             name = command.command.lower()
             if name == "eth15_start" and not self.research15.enabled:
                 return await m.answer("Сбор 15m выключен.")
-            output = await asyncio.to_thread(wallet.report if name == "eth15" else
-                                             lambda: wallet.toggle(name == "eth15_start"))
+            action = {"eth15": wallet.report, "eth15_audit": wallet.audit}.get(name)
+            if action is None:
+                action = lambda: wallet.toggle(name == "eth15_start")
+            output = await asyncio.to_thread(action)
             await m.answer(html.escape(output))
 
         @d.message(Command("paper15arb"))

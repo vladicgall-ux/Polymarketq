@@ -69,36 +69,94 @@ class Eth15Wallet:
                 reason="предыдущая позиция не рассчитана"
             else:
                 with closing(self.research.connect()) as src:
-                    payloads=[json.loads(r[0]) for r in src.execute("SELECT payload FROM snapshots WHERE asset='ETH' AND start=? AND received_ms<=? ORDER BY received_ms",(start,stamp))]
-                    found=u.sample(start,payloads)
-                    if found:
-                        _,market,x,payload=found
-                        rows=src.execute("""SELECT m.start,m.winner,m.known_ts,s.payload FROM markets m
-                          JOIN snapshots s USING(asset,start) WHERE m.asset='ETH' AND m.start<? AND
-                          m.winner IN ('up','down') AND m.known_ts+1<=? ORDER BY m.start,s.received_ms""",(start,stamp/1000))
-                        groups={}
-                        for old,winner,known,raw in rows:
-                            groups.setdefault((old,winner,known),[]).append(json.loads(raw))
-                        train=[]
-                        for (old,winner,known),frames in groups.items():
-                            sample=u.sample(old,frames)
-                            if sample and known>=old+WINDOW:
-                                _,m,v,_=sample
-                                train.append((known,u.lr.market_logit(m),(v[0],v[2]),winner=="up"))
-                        train.sort(key=lambda r:r[0])
-                        weights=u.lr.fit([r[1:] for r in train[-u.lr.TRAIN_LIMIT:]])
-                        reason="мало истории"
-                        if weights is not None:
-                            p=u.lr.predict(u.lr.market_logit(market),(x[0],x[2]),weights)
-                            stake=cash*FRACTION
-                            signal,fill=u.entry(start,payload,p,stake) if stake>0 else (False,None)
-                            reason="нет преимущества" if not signal else "нет исполнения после задержки"
-                            if fill:
-                                side,qty=fill
-                                reason="открыто"
-                                db.execute("UPDATE state SET cash=cash-? WHERE id=1",(stake,))
+                    forecast = self.forecast(src, start, stamp)
+                if forecast:
+                    market, p, payload = forecast
+                    reason = "мало истории"
+                    if p is not None:
+                        stake = cash * FRACTION
+                        signal, fill = u.entry(start, payload, p, stake) if stake > 0 else (False, None)
+                        reason = "нет преимущества" if not signal else "нет исполнения после задержки"
+                        if fill:
+                            side, qty = fill
+                            reason = "открыто"
+                            db.execute("UPDATE state SET cash=cash-? WHERE id=1", (stake,))
             db.execute("INSERT INTO decisions(start,stamp,reason,side,stake,qty) VALUES(?,?,?,?,?,?)",
                        (start,stamp,reason,side,stake if side else None,qty))
+
+    @staticmethod
+    def forecast(src, start, stamp, exact=False):
+        payloads = [json.loads(r[0]) for r in src.execute(
+            "SELECT payload FROM snapshots WHERE asset='ETH' AND start=? AND received_ms<=? ORDER BY received_ms",
+            (start, stamp))]
+        found = u.sample(start, payloads)
+        if not found or (exact and found[0] != stamp):
+            return None
+        _, market, x, payload = found
+        rows = src.execute("""SELECT m.start,m.winner,m.known_ts,s.payload FROM markets m
+            JOIN snapshots s USING(asset,start) WHERE m.asset='ETH' AND m.start<? AND
+            m.winner IN ('up','down') AND m.known_ts+1<=? ORDER BY m.start,s.received_ms""",
+            (start, stamp/1000))
+        groups = {}
+        for old, winner, known, raw in rows:
+            groups.setdefault((old, winner, known), []).append(json.loads(raw))
+        train = []
+        for (old, winner, known), frames in groups.items():
+            sample = u.sample(old, frames)
+            if sample and known >= old + WINDOW:
+                _, m, v, _ = sample
+                train.append((known, u.lr.market_logit(m), (v[0], v[2]), winner == "up"))
+        train.sort(key=lambda r: r[0])
+        weights = u.lr.fit([r[1:] for r in train[-u.lr.TRAIN_LIMIT:]])
+        p = None if weights is None else u.lr.predict(u.lr.market_logit(market), (x[0], x[2]), weights)
+        return market, p, payload
+
+    @staticmethod
+    def readonly(path):
+        return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+
+    def audit(self):
+        from datetime import datetime, timezone, timedelta
+        from math import isclose
+
+        if not self.path.exists():
+            return "ETH 15m PAPER: сделки ещё не записаны."
+        with closing(self.readonly(self.path)) as db:
+            rows = db.execute("""SELECT start,stamp,side,stake,qty,winner,pnl FROM decisions
+                WHERE side IS NOT NULL AND winner IS NOT NULL ORDER BY start DESC LIMIT 12""").fetchall()
+        if not rows:
+            return "ETH 15m PAPER: закрытых сделок пока нет."
+        lines = ["ETH 15m · разбор PAPER · последние закрытые сделки",
+                 "UTC+5 · вероятности для купленной стороны. Цена — безубыточность с расходами.",
+                 "Прогноз пересчитан из сохранённого журнала, не взят из записи сделки."]
+        pairs = []
+        try:
+            src = self.readonly(self.research.path)
+        except sqlite3.OperationalError:
+            src = None
+        from contextlib import nullcontext
+        with closing(src) if src else nullcontext():
+            for start, stamp, side, stake, qty, winner, pnl in reversed(rows):
+                when = datetime.fromtimestamp(stamp/1000, timezone(timedelta(hours=5))).strftime("%d.%m %H:%M")
+                cost = stake / qty
+                line = f"{when} {side.upper()} · цена {cost:.1%} · исход {winner.upper()} · ${pnl:+.2f}"
+                replay = self.forecast(src, start, stamp, exact=True) if src else None
+                if replay and replay[1] is not None:
+                    market, p, payload = replay
+                    _, fill = u.entry(start, payload, p, stake)
+                    if fill and fill[0] == side and isclose(fill[1], qty, rel_tol=1e-8):
+                        if side == "down":
+                            market, p = 1-market, 1-p
+                        pairs.append((p, market, side == winner))
+                        lines.append(line + f" · модель {p:.1%} / стакан {market:.1%} · запас {100*(p-cost):+.1f} п.п.")
+                        continue
+                lines.append(line + " · прогноз не восстановлен")
+        if pairs:
+            model = sum((p-y)**2 for p, _, y in pairs)/len(pairs)
+            book = sum((m-y)**2 for _, m, y in pairs)/len(pairs)
+            lines.append(f"Brier на совпавших исполнениях ({len(pairs)}/{len(rows)}): модель {model:.4f}, стакан {book:.4f}. Меньше лучше.")
+        lines.append("История могла измениться после очистки журнала. Совпадение исполнения не гарантирует точный исходный прогноз. Счета не меняются.")
+        return "\n".join(lines)
 
     def report(self):
         with closing(self.connect()) as db:

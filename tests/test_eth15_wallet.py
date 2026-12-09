@@ -35,3 +35,34 @@ def test_wallet_start_no_backfill_settle_once(tmp_path, monkeypatch):
     w.toggle(False)
     assert "остановлен" in w.report()
     assert not (tmp_path/"main.sqlite3").exists()
+
+
+def test_audit_replays_closed_fill_without_mutating_wallet(tmp_path, monkeypatch):
+    research = Research15(tmp_path/"main.sqlite3")
+    research.setup()
+    w = Eth15Wallet(research)
+    assert "ещё не записаны" in w.audit()
+    assert not w.path.exists()
+    w.toggle(True, now=1)
+    assert "закрытых сделок пока нет" in w.audit()
+    monkeypatch.setattr(u.lr, "fit", lambda rows: (0., 0.))
+    monkeypatch.setattr(u.lr, "predict", lambda *a: .2)
+    start = 1800
+    for t in range(start, start+360, 60):
+        first, after = frame(t), frame(t+5)
+        research.save("ETH", start, t//60, {"fee":[0,1],"source":"test"}, first, after)
+        w.observe("ETH", start, first, after)
+    research.update_result("ETH", start, "up", start+901)
+    w.settle()
+    before = w.report()
+    audit = w.audit()
+    assert "DOWN · цена 42.0% · исход UP · $-9.00" in audit
+    assert "модель 80.0% / стакан 50.0% · запас +38.0 п.п." in audit
+    assert "Brier на совпавших исполнениях (1/1): модель 0.6400, стакан 0.2500" in audit
+    assert w.report() == before
+    with closing(research.connect()) as db, db:
+        db.execute("DELETE FROM snapshots WHERE asset='ETH' AND start=?", (start,))
+    audit = w.audit()
+    assert "DOWN · цена 42.0% · исход UP · $-9.00 · прогноз не восстановлен" in audit
+    assert "Brier" not in audit
+    assert w.report() == before
