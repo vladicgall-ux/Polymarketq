@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import sqlite3
 import time
+from datetime import datetime, timezone, timedelta
 
 from . import oracle_learning as lr, pair15, paper_signal
 from .research15 import ASSETS, WINDOW, pair_ready
@@ -74,22 +75,51 @@ def execution(start, payload, prob, winner):
     return True, (q if side == winner else 0.)-STAKE
 
 
+VARIANTS = ("Стакан", "Обученный стакан", "Стакан + Binance")
+
+
 def evaluate(samples):
-    result = {"pairs": [], "fills": [], "signals": 0}
-    # Fit separately by asset; same fixed rule and cost assumptions.
+    results = [{"pairs": [], "fills": [], "signals": 0} for _ in VARIANTS]
     for start, known, winner, stamp, market, x, payload in samples:
         earlier = sorted((r for r in samples if r[0] < start and (r[1]+1)*1000 <= stamp),
                          key=lambda r:r[1])[-lr.TRAIN_LIMIT:]
-        weights = lr.fit([(lr.market_logit(r[4]),r[5],r[2]=="up") for r in earlier])
+        train = [(lr.market_logit(r[4]),r[5],r[2]=="up") for r in earlier]
+        weights = lr.fit(train)
         if weights is None:
             continue
-        p = lr.predict(lr.market_logit(market), x, weights)
-        result["pairs"].append((stamp//3600000,p,market,winner=="up"))
-        signal, pnl = execution(start,payload,p,winner)
-        result["signals"] += signal
-        if pnl is not None:
-            result["fills"].append((stamp,pnl))
-    return result
+        control = lr.fit([(off,(v[0],v[2]),y) for off,v,y in train])
+        if control is None:
+            continue
+        offset = lr.market_logit(market)
+        predictions = (market, lr.predict(offset,(x[0],x[2]),control),
+                       lr.predict(offset,x,weights))
+        for p,result in zip(predictions,results):
+            result["pairs"].append((stamp//3600000,p,market,winner=="up"))
+            signal,pnl = execution(start,payload,p,winner)
+            result["signals"] += signal
+            if pnl is not None:
+                result["fills"].append((stamp,pnl))
+    return results
+
+
+def metrics(fills):
+    pnl = [p for _,p in sorted(fills)]
+    if not pnl:
+        return "0 входов"
+    balance = peak = drawdown = 0.
+    for p in pnl:
+        balance += p
+        peak = max(peak,balance)
+        drawdown = max(drawdown,peak-balance)
+    return (f"{len(pnl)} входов, {sum(p>0 for p in pnl)} побед; P/L ${balance:+.2f}; "
+            f"ROI {balance/(STAKE*len(pnl)):+.1%}; просадка ${drawdown:.2f}; "
+            f"без лучшей ${balance-max(pnl):+.2f}.")
+
+
+def day(stamp):
+    return datetime.fromtimestamp(stamp/1000,timezone(timedelta(hours=5))).strftime("%d.%m")
+
+
 
 
 def report(path, now=None):
@@ -114,19 +144,32 @@ def report(path, now=None):
     lines = ["BTC + ETH · единая модель 15m · PAPER",
              "Стакан + движение Binance относительно первой минуты, масштабированное волатильностью и оставшимся временем. Binance не источник исхода.",
              "Один прогноз на 5-й минуте каждого рынка, обучение только на ранее известных исходах. $9, комиссия, 5–12 с, +2¢, преимущество ≥2 п.п. до и после задержки."]
-    all_fills = []
+    combined = [[] for _ in VARIANTS]
     for asset in ASSETS:
-        r = evaluate(sorted(data[asset]))
-        fills = r["fills"]
-        all_fills.extend(fills)
-        lines.append(f"{asset}: пригодно {len(data[asset])}; проверено {len(r['pairs'])}; входов {len(fills)}/{r['signals']}.")
-        if r["pairs"]:
-            model, baseline = paper_signal.scores(r["pairs"])
-            lines.append(f"Brier модель {model:.4f}, стакан {baseline:.4f}.")
-        else:
+        variants = evaluate(sorted(data[asset]))
+        n = len(variants[0]["pairs"])
+        lines.append(f"{asset}: пригодно {len(data[asset])}; общих проверочных рынков {n}.")
+        if not n:
             lines.append(f"Нужно {lr.MIN_TRAIN} ранее известных пригодных исходов.")
-    pnl = [p for _,p in sorted(all_fills)]
-    if pnl:
-        lines.append(f"Общий итог: {len(pnl)} входов, {sum(p>0 for p in pnl)} побед; P/L ${sum(pnl):+.2f}; ROI {sum(pnl)/(STAKE*len(pnl)):+.1%}; без лучшей ${sum(pnl)-max(pnl):+.2f}.")
+            continue
+        for i,(name,r) in enumerate(zip(VARIANTS,variants)):
+            combined[i].extend(r["fills"])
+            model,_ = paper_signal.scores(r["pairs"])
+            lines.append(f"{name}: Brier {model:.4f}; {len(r['fills'])}/{r['signals']} исполнений; {metrics(r['fills'])}")
+        pairs = [(h,p,c,y) for (h,p,_,y),(_,c,_,_) in zip(variants[2]["pairs"],variants[1]["pairs"])]
+        bounds = paper_signal.interval(pairs)
+        delta = sum((p-y)**2-(c-y)**2 for _,p,c,y in pairs)/n
+        lines.append(f"Вклад Binance в Brier: {delta:+.4f} (меньше лучше). " +
+                     (f"95% ДИ по часам [{bounds[0]:+.4f}; {bounds[1]:+.4f}]." if bounds else "Мало окон/часов для 95% ДИ."))
+    lines.append("Общий итог BTC + ETH:")
+    for name,fills in zip(VARIANTS,combined):
+        lines.append(f"{name}: {metrics(fills)}")
+    days = sorted({day(t) for fills in combined for t,_ in fills})[-3:]
+    for d in days:
+        lines.append(f"{d} (UTC+5, только закрытые входы; сутки могут быть неполными):")
+        for name,fills in zip(VARIANTS,combined):
+            bucket = [(t,p) for t,p in fills if day(t)==d]
+            lines.append(f"{name}: {len(bucket)} входов из цели 30; {metrics(bucket)}")
+    lines.append("Сравнение на общих окнах и одинаковых расходах. Без подбора порогов по итогам проверки.")
     lines.append("Это исследование сигналов, не портфель. Groq не включён: прежний фильтр не улучшил результаты. Счета и пауза не меняются; доходность не подтверждена.")
     return "\n".join(lines)
