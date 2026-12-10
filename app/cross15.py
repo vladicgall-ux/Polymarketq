@@ -13,33 +13,69 @@ from .research15 import compact_book, LAG_MS, MAX_LAG_MS
 from .unified15 import SLIPPAGE
 
 
-def parse(event, asset, duration, end):
-    slug = f"{asset.lower()}-updown-{duration}m-{end-duration*60}"
+def _market_slug(asset, duration, end):
+    return f"{asset.lower()}-updown-{duration}m-{end-duration*60}"
+
+
+def diagnose(event, asset, duration, end):
+    """Return (validated market, reason); missing metadata never enables a check."""
+    slug = _market_slug(asset, duration, end)
     source = f"https://data.chain.link/streams/{asset.lower()}-usd-twap-60s-streams"
-    if event.get("slug") != slug:
-        return None
-    for m in event.get("markets") or ():
-        if m.get("slug") != slug or m.get("closed") is not False:
+    if not isinstance(event, dict) or event.get("slug") != slug:
+        return None, "не найден нужный рынок Gamma"
+    markets = event.get("markets")
+    if not isinstance(markets, list):
+        return None, "нет списка контрактов Gamma"
+    for m in markets:
+        if not isinstance(m, dict) or m.get("slug") != slug:
             continue
-        description = m.get("description") or ""
-        if ((m.get("resolutionSource") or "").rstrip("/") != source
+        if m.get("closed") is not False:
+            return None, "рынок закрыт или его статус неизвестен"
+        reasons = []
+        description = m.get("description")
+        resolution = m.get("resolutionSource")
+        if (not isinstance(resolution, str) or resolution.rstrip("/") != source
+                or not isinstance(description, str)
                 or "60-second time-weighted average price (TWAP)" not in description
                 or 'at the end of the specified time range is greater than or equal to the 60-second TWAP at the beginning of that range. Otherwise, it will resolve to "Down".' not in description):
-            return None
+            reasons.append("не подтверждены одинаковые правила расчёта Chainlink TWAP")
         try:
-            expiry = datetime.fromisoformat(m["endDate"].replace("Z", "+00:00")).timestamp()
-            threshold = float(event["eventMetadata"]["priceToBeat"])
-        except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
-            return None
-        if expiry != end or not math.isfinite(threshold) or threshold <= 0:
-            return None
-        sides = [str(x).lower() for x in _jl(m.get("outcomes"), [])]
-        tokens = [str(x) for x in _jl(m.get("clobTokenIds"), [])]
-        fee = pair15.schedule(market_fee(m))
-        if set(sides) != {"up", "down"} or len(sides) != 2 or len(set(tokens)) != 2 or len(tokens) != 2 or fee is None:
-            return None
-        return threshold, dict(zip(sides,tokens)), fee
-    return None
+            expiry = datetime.fromisoformat(m["endDate"].replace("Z", "+00:00"))
+            end_ok = expiry.tzinfo is not None and expiry.timestamp() == end
+        except (KeyError, ValueError, TypeError, AttributeError, OSError, OverflowError):
+            end_ok = False
+        if not end_ok:
+            reasons.append("не подтверждено общее время закрытия")
+        metadata = event.get("eventMetadata")
+        raw_threshold = metadata.get("priceToBeat") if isinstance(metadata, dict) else None
+        try:
+            threshold = float(raw_threshold)
+            if isinstance(raw_threshold, bool) or not math.isfinite(threshold) or threshold <= 0:
+                raise ValueError
+        except (ValueError, TypeError, OverflowError):
+            threshold = None
+            reasons.append("нет действительного официального порога priceToBeat")
+        raw_sides = _jl(m.get("outcomes"), [])
+        raw_tokens = _jl(m.get("clobTokenIds"), [])
+        sides = [str(x).lower() for x in raw_sides] if isinstance(raw_sides, list) else []
+        tokens = [str(x) for x in raw_tokens] if isinstance(raw_tokens, list) else []
+        if (len(sides) != 2 or set(sides) != {"up", "down"} or len(tokens) != 2
+                or len(set(tokens)) != 2 or not all(t.isascii() and t.isdecimal() for t in tokens)):
+            reasons.append("не подтверждены токены UP/DOWN")
+        try:
+            fee = pair15.schedule(market_fee(m))
+        except OverflowError:
+            fee = None
+        if fee is None:
+            reasons.append("не подтверждена комиссия")
+        if reasons:
+            return None, "; ".join(reasons)
+        return (threshold, dict(zip(sides, tokens)), fee), None
+    return None, "в Gamma нет контракта для этого окна"
+
+
+def parse(event, asset, duration, end):
+    return diagnose(event, asset, duration, end)[0]
 
 
 def cost(book, fee):
@@ -50,15 +86,24 @@ def cost(book, fee):
 
 async def inspect(client, asset, end):
     async def meta(duration):
-        slug = f"{asset.lower()}-updown-{duration}m-{end-duration*60}"
-        r = await client.get(f"{GAMMA}/events/slug/{slug}")
-        r.raise_for_status()
-        return parse(r.json(), asset, duration, end)
+        slug = _market_slug(asset, duration, end)
+        try:
+            r = await client.get(f"{GAMMA}/events/slug/{slug}")
+            r.raise_for_status()
+            return diagnose(r.json(), asset, duration, end)
+        except httpx.HTTPStatusError as exc:
+            return None, f"Gamma HTTP {exc.response.status_code}"
+        except httpx.RequestError as exc:
+            return None, f"Gamma недоступна ({type(exc).__name__})"
+        except (ValueError, TypeError, KeyError):
+            return None, "некорректные данные Gamma"
 
     try:
-        a, b = await asyncio.gather(meta(5), meta(15))
-        if not a or not b:
-            return f"{asset}: не подтверждены правила, пороги или комиссии обоих открытых рынков."
+        (a, a_reason), (b, b_reason) = await asyncio.gather(meta(5), meta(15))
+        if a is None or b is None:
+            why = " | ".join(f"{lag}m: {reason or 'метаданные подтверждены'}"
+                             for lag, reason in ((5, a_reason), (15, b_reason)))
+            return f"{asset}: до проверки цен не дошли. {why}."
         low, high = sorted((a,b), key=lambda x:x[0])
         legs = [(low[1]["up"],low[2]), (high[1]["down"],high[2])]
 
