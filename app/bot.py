@@ -17,7 +17,7 @@ from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup,
 )
 
-from . import adaptive_eth, btc_band, btc_filters, calibration, config, edge, eth15_forward, eth_depth, eth_fast, eth_models, eth_pace, eth_prices, eth_thresholds, groq_review, latency, paper_candidate, paper_combo, paper_signal, pair15, unified15
+from . import adaptive_eth, btc_band, btc_filters, calibration, config, edge, eth15_exit, eth15_forward, eth_depth, eth_fast, eth_models, eth_pace, eth_prices, eth_thresholds, groq_review, latency, paper_candidate, paper_combo, paper_signal, pair15, unified15
 from .research import timing_report
 from .settings import SPECS, Settings, parse
 
@@ -46,6 +46,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("eth15_stop", "Остановить ETH 15m PAPER"),
             ("eth15_forward", "Сравнение моделей ETH 15m PAPER"),
             ("eth15_audit", "Разбор сделок ETH 15m PAPER"),
+            ("eth15_exit", "Сравнение раннего выхода ETH 15m"),
             ("paper15arb", "Парный арбитраж BTC и ETH 15 минут PAPER"),
             ("paper15ws", "Парные котировки BTC и ETH через WebSocket PAPER"),
             ("btcfilters", "Проверка четырёх фильтров BTC PAPER"),
@@ -353,6 +354,14 @@ class TelegramUI:
             if self.research15 is None:
                 return await m.answer("Журнал 15 минут не подключён.")
             output = await asyncio.to_thread(eth15_forward.report, self.research15.path)
+            await m.answer(html.escape(output))
+
+        @d.message(Command("eth15_exit"))
+        async def eth15_exit_report(m: Message):
+            wallet = getattr(self.research15, "wallet", None)
+            if wallet is None:
+                return await m.answer("Счёт ETH 15m недоступен.")
+            output = await asyncio.to_thread(eth15_exit.report, self.research15.path, wallet.path)
             await m.answer(html.escape(output))
 
         @d.message(Command("eth15", "eth15_start", "eth15_stop", "eth15_audit"))
