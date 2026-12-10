@@ -118,3 +118,40 @@ def test_telegram_status_returns_separate_summary(tmp_path, monkeypatch):
         finally:
             await ui.bot.session.close()
     asyncio.run(run())
+
+
+def test_chainlink_research_tick_rejects_missing_stale_and_future():
+    from app.chainlink_feed import ChainlinkFeed
+
+    feed = ChainlinkFeed({}, "")
+    assert feed.research_snapshot("ETH", 1800, 2100) == {"opening": None, "decision": None}
+    feed.opening["ETH", 1800] = (1801, 2000)
+    feed.latest["ETH"] = (2096, 2010)
+    assert feed.research_snapshot("ETH", 1800, 2100) == {
+        "opening": (1801, 2000), "decision": (2096, 2010)}
+    assert feed.research_snapshot("ETH", 1800, 2095)["decision"] is None
+    assert feed.research_snapshot("ETH", 1800, 2102)["decision"] is None
+    assert feed.research_snapshot("ETH", 900, 2100)["opening"] is None
+
+
+def test_research_report_counts_chainlink_coverage_without_backfill(tmp_path, monkeypatch):
+    async def run():
+        def tick(asset, start, stamp):
+            assert (asset, start, stamp) == ("ETH", 1800, 2100)
+            return {"opening": (1801, 2000), "decision": (2099, 2010)}
+
+        store = r15.Research15(tmp_path/"main.sqlite3", chainlink_tick=tick)
+        store.setup()
+        meta = r15.metadata(event(), "ETH", 1800)
+        store.get_meta = AsyncMock(return_value=meta)
+        store.frame = AsyncMock(side_effect=[frame(2100000), frame(2105200)])
+        monkeypatch.setattr(r15.time, "time", lambda: 2105)
+        monkeypatch.setattr(r15.asyncio, "sleep", AsyncMock())
+        store.save("ETH", 900, 20, meta, frame(1200000), frame(1205200))
+        await store.sample(None, "ETH", 2100)
+        store.update_result("ETH", 1800, "up", 2701)
+        result = store.report(2701)
+        assert "старт 1/1, на отметке 5 минут 1/1, обе цены 1/1" in result
+        assert "с исходом, комиссией и парой стаканов: 1" in result
+        assert not (tmp_path/"main.sqlite3").exists()
+    asyncio.run(run())

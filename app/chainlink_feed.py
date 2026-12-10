@@ -56,6 +56,15 @@ class ChainlinkFeed:
             return None
         return opening[1], latest[1]
 
+    def research_snapshot(self, asset, epoch, observed):
+        """Return only already received, timestamped reference ticks for research."""
+        opening = self.opening.get((asset, epoch))
+        latest = self.latest.get(asset)
+        return {
+            "opening": opening if opening and epoch <= opening[0] <= min(epoch + 2, observed) else None,
+            "decision": latest if latest and latest[0] >= epoch and 0 <= observed - latest[0] <= 5 else None,
+        }
+
     async def run(self):
         delay = 1
         while True:

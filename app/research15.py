@@ -19,6 +19,7 @@ CADENCE = 60
 LAG_MS = 5000
 MAX_LAG_MS = 12000
 KEEP = 14 * 86400
+DECISION_SEC = 300
 log = logging.getLogger(__name__)
 
 
@@ -88,9 +89,10 @@ def pair_ready(first, second, fee):
 
 
 class Research15:
-    def __init__(self, main_db, spot_tick=None, *, enabled=True):
+    def __init__(self, main_db, spot_tick=None, *, enabled=True, chainlink_tick=None):
         self.path = Path(main_db).with_name("research15.sqlite3")
         self.spot_tick = spot_tick
+        self.chainlink_tick = chainlink_tick
         self.enabled = enabled
         self.cache = {}
         self.errors = dict.fromkeys(ASSETS)
@@ -178,6 +180,8 @@ class Research15:
         first = await self.frame(client, asset, meta)
         if not start * 1000 <= first["received_ms"] < (start + WINDOW) * 1000:
             return
+        if asset == "ETH" and self.chainlink_tick and DECISION_SEC <= first["received_ms"]/1000-start < DECISION_SEC+CADENCE:
+            first["chainlink_probe"] = self.chainlink_tick(asset, start, first["received_ms"]/1000)
         second = None
         error = None
         await asyncio.sleep(LAG_MS/1000)
@@ -233,6 +237,7 @@ class Research15:
         lines = [f"BTC + ETH · 15-минутные рынки · {mode} · PAPER",
                  "Два замера стаканов: исходный и через ≥5 с, комиссия, метки времени, исход Polymarket. Binance — справочная цена, не источник исхода."]
         rows = {}
+        attempted = opening = decision = paired = matched = 0
         try:
             uri = self.path.resolve().as_uri() + "?mode=ro"
             with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
@@ -242,6 +247,25 @@ class Research15:
                                              COUNT(*), SUM(s.ready)
                                       FROM snapshots s JOIN markets m USING(asset,start)
                                       WHERE s.received_ms>=? GROUP BY m.asset""", ((now-86400)*1000,))}
+                probes = db.execute("""SELECT s.payload, s.ready, m.winner
+                    FROM snapshots s JOIN markets m USING(asset,start)
+                    WHERE s.asset='ETH' AND s.received_ms>=?
+                      AND s.received_ms-s.start*1000>=? AND s.received_ms-s.start*1000<?""",
+                    ((now-86400)*1000, DECISION_SEC*1000, (DECISION_SEC+CADENCE)*1000))
+                counted = set()
+                for raw, ready, winner in probes:
+                    first = json.loads(raw)["first"]
+                    probe = first.get("chainlink_probe")
+                    start = first["received_ms"]//(WINDOW*1000)
+                    if probe is None or start in counted:
+                        continue
+                    counted.add(start)
+                    attempted += 1
+                    opening += probe["opening"] is not None
+                    decision += probe["decision"] is not None
+                    has_pair = probe["opening"] is not None and probe["decision"] is not None
+                    paired += has_pair
+                    matched += has_pair and bool(ready) and winner in ("up", "down")
         except sqlite3.OperationalError:
             if self.path.exists():
                 lines.append("Журнал пока недоступен.")
@@ -250,6 +274,13 @@ class Research15:
             lines.append(f"{asset} · 24 ч: рынков {markets}, исходов {closed}, замеров {count}, пригодных пар {usable}.")
             if self.errors[asset]:
                 lines.append(f"  Последний сбой: {self.errors[asset]}.")
+        if self.chainlink_tick or attempted:
+            lines.append(f"ETH Chainlink · 24 ч: старт {opening}/{attempted}, "
+                         f"на отметке 5 минут {decision}/{attempted}, обе цены {paired}/{attempted}; "
+                         f"с исходом, комиссией и парой стаканов: {matched}.")
+            lines.append("Chainlink здесь справочный поток; исход берётся у Polymarket. Старые окна не дополняются.")
+        else:
+            lines.append("ETH Chainlink: сбор справочных точек не подключён.")
         if self.last_cycle:
             stamp = datetime.fromtimestamp(self.last_cycle, timezone.utc).strftime("%d.%m %H:%M:%S UTC")
             lines.append(f"Последний цикл: {stamp}.")

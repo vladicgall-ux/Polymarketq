@@ -61,6 +61,7 @@ async def main():
     chainlink = ChainlinkFeed(credentials, chainlink_key) if chainlink_key and all(credentials.values()) else None
     spot_stream = BinanceCandles()
     ui.research15 = Research15(db.path, spot_stream.last_trade.get,
+                               chainlink_tick=chainlink.research_snapshot if chainlink else None,
                                enabled=os.getenv("PAPER_15M_COLLECT", "1").strip() != "0")
     ui.research15.wallet = Eth15Wallet(ui.research15)
     ui.pair15_ws = Pair15WS(ui.research15, enabled=ui.research15.enabled and
