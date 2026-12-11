@@ -20,6 +20,7 @@ from .paper_learning import PaperLearner
 from .groq_review import GroqReviewer
 from .research15 import Research15
 from .eth15_wallet import Eth15Wallet
+from .lag15 import Lag15Wallet
 from .pair15_ws import Pair15WS
 from .runtime import Runtime
 from .settings import Settings
@@ -64,6 +65,7 @@ async def main():
                                chainlink_tick=chainlink.research_snapshot if chainlink else None,
                                enabled=os.getenv("PAPER_15M_COLLECT", "1").strip() != "0")
     ui.research15.wallet = Eth15Wallet(ui.research15)
+    ui.research15.lag_wallet = Lag15Wallet(ui.research15)
     ui.pair15_ws = Pair15WS(ui.research15, enabled=ui.research15.enabled and
                             os.getenv("PAPER_15M_WS", "1").strip() != "0")
     eth_flow = BinanceFlow()

@@ -27,6 +27,26 @@ def slug_for(asset, start):
     return f"{asset.lower()}-updown-15m-{start}"
 
 
+def official_threshold(event, market, start, source):
+    """Use only the open market's announced threshold and matching rules."""
+    description = market.get("description")
+    resolution = market.get("resolutionSource") or event.get("resolutionSource")
+    if (market.get("closed") is not False or not isinstance(resolution, str)
+            or resolution.rstrip("/") != source or not isinstance(description, str)
+            or "60-second time-weighted average price (TWAP)" not in description
+            or 'at the end of the specified time range is greater than or equal to the 60-second TWAP at the beginning of that range. Otherwise, it will resolve to "Down".' not in description):
+        return None
+    try:
+        expiry = datetime.fromisoformat(market["endDate"].replace("Z", "+00:00"))
+        if expiry.tzinfo is None or expiry.timestamp() != start+WINDOW:
+            return None
+        raw = event["eventMetadata"]["priceToBeat"]
+        value = float(raw)
+        return value if not isinstance(raw, bool) and math.isfinite(value) and value > 0 else None
+    except (KeyError, AttributeError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
 def metadata(events, asset, start):
     """Accept exact series and advertised Chainlink 60-second TWAP, not 5m spot."""
     slug = slug_for(asset, start)
@@ -54,7 +74,8 @@ def metadata(events, asset, start):
                 except (TypeError, ValueError):
                     pass
             return {"tokens": dict(zip(sides, tokens)), "fee": market_fee(market),
-                    "source": source, "closed": market.get("closed") is True, "winner": result}
+                    "source": source, "closed": market.get("closed") is True, "winner": result,
+                    "official_threshold": official_threshold(event, market, start, source)}
     return None
 
 
@@ -98,6 +119,8 @@ class Research15:
         self.errors = dict.fromkeys(ASSETS)
         self.last_cycle = None
         self.wallet = None
+        self.lag_wallet = None
+        self.lag_prior = {}
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=2)
@@ -177,11 +200,34 @@ class Research15:
                 return
             if meta["fee"] is not None:
                 self.cache[asset] = (start, meta)
+        lag = self.lag_wallet
+        try:
+            lag_active = lag and await asyncio.to_thread(lag.collecting, now)
+        except sqlite3.Error:
+            lag_active = False
+            log.warning("15m lag: ledger unavailable", exc_info=True)
+        if lag_active and 600 <= now-start < 840 and meta["official_threshold"] is None:
+            # The opening event cache may predate the official threshold publication.
+            # Failure must not break the existing collector.
+            try:
+                response = await client.get(f"{GAMMA}/events/slug/{slug_for(asset,start)}")
+                response.raise_for_status()
+                refreshed = metadata([response.json()], asset, start)
+                if (refreshed and refreshed["tokens"] == meta["tokens"]
+                        and refreshed["official_threshold"] is not None):
+                    meta = {**meta, "official_threshold": refreshed["official_threshold"]}
+                    self.cache[asset] = (start, meta)
+            except Exception:
+                log.debug("15m lag: official threshold unavailable for %s", asset)
         first = await self.frame(client, asset, meta)
         if not start * 1000 <= first["received_ms"] < (start + WINDOW) * 1000:
             return
         if asset == "ETH" and self.chainlink_tick and DECISION_SEC <= first["received_ms"]/1000-start < DECISION_SEC+CADENCE:
             first["chainlink_probe"] = self.chainlink_tick(asset, start, first["received_ms"]/1000)
+        previous = self.lag_prior.get(asset)
+        prior = previous[1] if previous and previous[0] == start else None
+        if lag_active:
+            self.lag_prior[asset] = (start, first)
         second = None
         error = None
         await asyncio.sleep(LAG_MS/1000)
@@ -195,6 +241,11 @@ class Research15:
         await asyncio.to_thread(self.save, asset, start, now//CADENCE, meta, first, second)
         if self.wallet:
             await asyncio.to_thread(self.wallet.observe, asset, start, first, second)
+        if lag_active:
+            try:
+                await asyncio.to_thread(lag.observe, asset, start, meta, prior, first, second)
+            except sqlite3.Error:
+                log.warning("15m lag: observation not saved", exc_info=True)
         self.errors[asset] = error
 
     async def run(self):
@@ -226,6 +277,11 @@ class Research15:
                                            await asyncio.to_thread(self.pending, int(time.time()))))
                     if self.wallet:
                         await asyncio.to_thread(self.wallet.settle)
+                    if self.lag_wallet:
+                        try:
+                            await asyncio.to_thread(self.lag_wallet.settle)
+                        except sqlite3.Error:
+                            log.warning("15m lag: settlement unavailable", exc_info=True)
                     self.last_cycle = now
                 except Exception as exc:
                     log.warning("15m research: %s", type(exc).__name__)
