@@ -60,9 +60,12 @@ async def main():
     }
     chainlink_key = os.getenv("POLYBOLT_CHAINLINK_API_KEY", "").strip()
     chainlink = ChainlinkFeed(credentials, chainlink_key) if chainlink_key and all(credentials.values()) else None
+    twap = (ChainlinkFeed(credentials, chainlink_key, twap=True)
+            if chainlink and os.getenv("PAPER_15M_TWAP", "1").strip() != "0" else None)
     spot_stream = BinanceCandles()
     ui.research15 = Research15(db.path, spot_stream.last_trade.get,
                                chainlink_tick=chainlink.research_snapshot if chainlink else None,
+                               twap_tick=twap.research_snapshot if twap else None,
                                enabled=os.getenv("PAPER_15M_COLLECT", "1").strip() != "0")
     ui.research15.wallet = Eth15Wallet(ui.research15)
     ui.research15.lag_wallet = Lag15Wallet(ui.research15)
@@ -91,6 +94,8 @@ async def main():
         tasks.extend(asyncio.create_task(coro) for coro in (eth_flow.run(), ui.feed_health.run()))
     if ui.research15.enabled:
         tasks.append(asyncio.create_task(ui.research15.run()))
+        if twap:
+            tasks.append(asyncio.create_task(twap.run()))
     if ui.pair15_ws.enabled:
         tasks.append(asyncio.create_task(ui.pair15_ws.run()))
     if groq:

@@ -11,6 +11,7 @@ from . import unified15 as u
 
 # Predeclared test boundary; history before this may train, not score.
 START = int(datetime(2026, 12, 10, 14, tzinfo=timezone.utc).timestamp())
+TWAP_START = int(datetime(2026, 12, 12, 15, 30, tzinfo=timezone.utc).timestamp())
 MIN_FILLS = 30
 VARIANTS = ("Стакан", "Калибровка стакана", "Калибровка + Chainlink")
 
@@ -23,16 +24,16 @@ def tick(raw):
     return raw
 
 
-def sample(start, payload):
+def sample(start, payload, *, twap=False):
     try:
         first = payload["first"]
         stamp = first["received_ms"]
         observed = stamp / 1000
         if not start + 300 <= observed < start + 360:
             return None
-        probe = first["chainlink_probe"]
+        probe = first["chainlink_twap60" if twap else "chainlink_probe"]
         opening, latest = tick(probe["opening"]), tick(probe["decision"])
-        if (not opening or not latest or not start <= opening[0] <= start + 2
+        if (not opening or not latest or not start <= opening[0] <= start + (0 if twap else 2)
                 or not 0 <= observed - latest[0] <= 5):
             return None
         if u.pair15.schedule(payload.get("fee")) is None or not u.pair15.fresh(first, start):
@@ -71,10 +72,13 @@ def evaluate(samples, cutoff=START):
     return results
 
 
-def report(path, now=None):
+def report(path, now=None, *, twap=False):
     now = time.time() if now is None else now
+    start_after = TWAP_START if twap else START
+    source = "Chainlink TWAP 60 с" if twap else "Chainlink"
     data = []
     seen = set()
+    attempted = start_ready = decision_ready = 0
     try:
         with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
             rows = db.execute("""SELECT m.start,m.known_ts,m.winner,s.payload
@@ -88,25 +92,37 @@ def report(path, now=None):
                     continue
                 seen.add(start)
                 try:
-                    row = sample(start, json.loads(raw))
-                except (TypeError, ValueError):
+                    payload = json.loads(raw)
+                    if twap:
+                        if start < start_after:
+                            continue
+                        probe = payload.get("first", {}).get("chainlink_twap60")
+                        if isinstance(probe, dict):
+                            attempted += 1
+                            start_ready += tick(probe.get("opening")) is not None
+                            decision_ready += tick(probe.get("decision")) is not None
+                    row = sample(start, payload, twap=twap)
+                except (TypeError, ValueError, AttributeError):
                     continue
                 if row:
                     data.append((start, known, winner, *row))
     except sqlite3.Error:
-        return "ETH 15m Chainlink · PAPER: журнал недоступен."
-    results = evaluate(data)
+        return f"ETH 15m {source} · PAPER: журнал недоступен."
+    results = evaluate(data, cutoff=start_after)
     scores = results[2]["scores"]
     n = len(scores)
-    cutoff = datetime.fromtimestamp(START, timezone(timedelta(hours=5))).strftime("%d.%m %H:%M")
-    lines = [f"ETH 15m · Chainlink против стакана · PAPER · с {cutoff} UTC+5",
-             f"Пригодных исходов: {len(data)}, из них новых после отсечки: {sum(r[0] >= START for r in data)}; проверено на общих окнах: {n}.",
-             "Один прогноз на 5-й минуте. Chainlink — справочная цена; исход только Polymarket.",
+    cutoff = datetime.fromtimestamp(start_after, timezone(timedelta(hours=5))).strftime("%d.%m %H:%M")
+    lines = [f"ETH 15m · {source} против стакана · PAPER · с {cutoff} UTC+5",
+             f"Пригодных исходов: {len(data)}, из них новых после отсечки: {sum(r[0] >= start_after for r in data)}; проверено на общих окнах: {n}.",
+             "Один прогноз на 5-й минуте. Chainlink — входные данные; исход только Polymarket.",
              "9 долларов, комиссия, 5–12 с, +2¢, преимущество ≥2 п.п. до и после задержки."]
+    if twap:
+        lines.append(f"Из закрытых окон с попыткой записи TWAP: старт {start_ready}/{attempted}, "
+                     f"цена на 5-й минуте {decision_ready}/{attempted}. Обычный спот не подставляется.")
     if not n:
         lines.append(f"Нужно {u.lr.MIN_TRAIN} пригодных исходов, известных до прогноза, и следующее закрытое окно.")
     else:
-        for name, r in zip(VARIANTS, results):
+        for name, r in zip((*VARIANTS[:2], f"Калибровка + {source}"), results):
             brier = sum((p-y)**2 for _, p, _, y, _ in r["scores"]) / n
             lines.append(f"{name}: Brier {brier:.4f}; {len(r['fills'])}/{r['signals']} исполнений; {u.metrics(r['fills'])}")
         bounds = []
@@ -116,7 +132,7 @@ def report(path, now=None):
             bounds.append(interval)
             delta = sum((p-y)**2-(q-y)**2 for _, p, q, y in pairs) / n
             detail = f"95% ДИ [{interval[0]:+.4f}; {interval[1]:+.4f}]" if interval else "мало окон или часов для ДИ"
-            lines.append(f"Chainlink минус «{name}»: Brier {delta:+.4f}, {detail}. Меньше лучше.")
+            lines.append(f"{source} минус «{name}»: Brier {delta:+.4f}, {detail}. Меньше лучше.")
         fills = results[2]["fills"]
         midpoint = scores[n//2][4]
         early = sum(p for stamp, p in fills if stamp < midpoint)

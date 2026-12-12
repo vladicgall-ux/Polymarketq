@@ -46,6 +46,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("eth15_start", "Запустить ETH 15m PAPER"),
             ("eth15_stop", "Остановить ETH 15m PAPER"),
             ("eth15_forward", "Сравнение моделей ETH 15m PAPER"),
+            ("eth15_twap", "Расчётная цена Chainlink ETH 15m PAPER"),
             ("eth15_chainlink", "Проверка Chainlink ETH 15m PAPER"),
             ("lag15", "BTC + ETH 15m: итог PAPER"),
             ("impulse15", "Краткий импульс BTC + ETH 15m PAPER"),
@@ -386,11 +387,12 @@ class TelegramUI:
                                              lambda: wallet.toggle(name == "lag15_start"))
             await m.answer(html.escape(output))
 
-        @d.message(Command("eth15_chainlink"))
-        async def eth15_chainlink_report(m: Message):
+        @d.message(Command("eth15_chainlink", "eth15_twap"))
+        async def eth15_chainlink_report(m: Message, command: CommandObject):
             if self.research15 is None:
                 return await m.answer("Журнал 15 минут не подключён.")
-            output = await asyncio.to_thread(eth15_chainlink.report, self.research15.path)
+            output = await asyncio.to_thread(eth15_chainlink.report, self.research15.path,
+                                             twap=command.command == "eth15_twap")
             await m.answer(html.escape(output))
 
         @d.message(Command("eth15_forward"))

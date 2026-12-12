@@ -110,10 +110,11 @@ def pair_ready(first, second, fee):
 
 
 class Research15:
-    def __init__(self, main_db, spot_tick=None, *, enabled=True, chainlink_tick=None):
+    def __init__(self, main_db, spot_tick=None, *, enabled=True, chainlink_tick=None, twap_tick=None):
         self.path = Path(main_db).with_name("research15.sqlite3")
         self.spot_tick = spot_tick
         self.chainlink_tick = chainlink_tick
+        self.twap_tick = twap_tick
         self.enabled = enabled
         self.cache = {}
         self.errors = dict.fromkeys(ASSETS)
@@ -222,8 +223,12 @@ class Research15:
         first = await self.frame(client, asset, meta)
         if not start * 1000 <= first["received_ms"] < (start + WINDOW) * 1000:
             return
-        if asset == "ETH" and self.chainlink_tick and DECISION_SEC <= first["received_ms"]/1000-start < DECISION_SEC+CADENCE:
-            first["chainlink_probe"] = self.chainlink_tick(asset, start, first["received_ms"]/1000)
+        if asset == "ETH" and DECISION_SEC <= first["received_ms"]/1000-start < DECISION_SEC+CADENCE:
+            observed = first["received_ms"]/1000
+            if self.chainlink_tick:
+                first["chainlink_probe"] = self.chainlink_tick(asset, start, observed)
+            if self.twap_tick:
+                first["chainlink_twap60"] = self.twap_tick(asset, start, observed)
         previous = self.lag_prior.get(asset)
         prior = previous[1] if previous and previous[0] == start else None
         if lag_active:

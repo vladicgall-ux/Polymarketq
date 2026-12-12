@@ -13,18 +13,31 @@ log = logging.getLogger(__name__)
 
 
 class ChainlinkFeed:
-    def __init__(self, credentials, chainlink_key, on_update=None):
+    def __init__(self, credentials, chainlink_key, on_update=None, *, twap=False):
         self.auth = {"op": "auth", "rid": "a1", "auth": credentials, "chainlink_api_key": chainlink_key}
+        self.twap = twap
+        self.channel = "price.crypto.twap" if twap else "price.crypto"
         self.latest = {}
         self.on_update = on_update
         self.opening = {}
 
+    def subscription(self):
+        symbols = ("ethusd",) if self.twap else SYMBOLS
+        return {"op": "subscribe", "rid": "s1", "subscriptions": [
+            {"channel": self.channel, "filter": {
+                "symbol": symbol, "provider": "chainlink",
+                **({"window_seconds": 60} if self.twap else {}),
+            }} for symbol in symbols
+        ]}
+
     def ingest(self, message):
-        if message.get("channel") != "price.crypto":
+        if message.get("channel") != self.channel:
             return
         payload = message.get("payload", {})
         asset = SYMBOLS.get(payload.get("symbol"))
         if not asset or payload.get("source") != "chainlink":
+            return
+        if self.twap and (asset != "ETH" or payload.get("window_seconds") != 60):
             return
         previous = self.latest.get(asset)
         for point in payload.get("data", [payload]):
@@ -39,15 +52,16 @@ class ChainlinkFeed:
                 continue
             if asset not in self.latest or ts > self.latest[asset][0]:
                 self.latest[asset] = (ts, price)
-            epoch = int(ts) // 300 * 300
-            if ts - epoch <= 2:
+            period = 900 if self.twap else 300
+            epoch = int(ts) // period * period
+            if ts - epoch <= (0 if self.twap else 2):
                 key = (asset, epoch)
                 if key not in self.opening or ts < self.opening[key][0]:
                     self.opening[key] = (ts, price)
         if self.on_update and self.latest.get(asset) != previous:
             self.on_update(asset)
         if self.latest:
-            cutoff = max(ts for ts, _ in self.latest.values()) - 600
+            cutoff = max(ts for ts, _ in self.latest.values()) - (1800 if self.twap else 600)
             self.opening = {key: value for key, value in self.opening.items() if key[1] >= cutoff}
 
     def prices(self, asset, epoch, now):
@@ -80,10 +94,7 @@ class ChainlinkFeed:
                                 raise ValueError("Authentication rejected")
                         else:
                             raise ValueError("Connection closed before authentication")
-                    await ws.send(json.dumps({"op": "subscribe", "rid": "s1", "subscriptions": [
-                        {"channel": "price.crypto", "filter": {"symbol": symbol, "provider": "chainlink"}}
-                        for symbol in SYMBOLS
-                    ]}))
+                    await ws.send(json.dumps(self.subscription()))
                     while True:
                         async with asyncio.timeout(20):
                             message = json.loads(await ws.recv())
@@ -93,6 +104,6 @@ class ChainlinkFeed:
                         delay = 1
             except (OSError, WebSocketException, ValueError, TypeError, AttributeError) as exc:
                 self.latest.clear()
-                log.warning("PolyBolt reconnect: %s", type(exc).__name__)
+                log.warning("PolyBolt %s reconnect: %s", self.channel, type(exc).__name__)
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60)
