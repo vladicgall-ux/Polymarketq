@@ -88,3 +88,40 @@ def test_endpoints_report_uses_same_read_only_journal_without_midpoints(tmp_path
     assert "ETH: пригодно 1" in report and "Новые окна с 12.12 13:15" in report
     assert "ETH: пригодно 0" in i.report(research.path, start+910)
     assert research.path.read_bytes() == before and main.read_bytes() == b"untouched"
+
+
+def test_audit_separates_data_loss_from_rejected_signals(tmp_path, monkeypatch):
+    from app import impulse15_audit
+
+    main = tmp_path / "main.sqlite3"
+    main.write_bytes(b"untouched")
+    research = research15.Research15(main)
+    research.setup()
+    monkeypatch.setattr(i.u.lr, "fit", lambda train: () if train else None)
+    monkeypatch.setattr(i.u.lr, "predict", lambda *args: .90)
+
+    def save(start, minutes=(7,8,9,10), mutation=None, outcome=True, resolved=None):
+        for m in minutes:
+            p = payload(start,m,100.+m*.01)
+            if mutation:
+                mutation(m,p)
+            research.save("ETH",start,m,{"fee":p["fee"],"source":"test"},p["first"],p["after"])
+        if outcome:
+            research.update_result("ETH",start,"up",resolved or start+901)
+
+    save(i.CUT-1800)
+    save(i.CUT, minutes=(7,9,10))
+    save(i.CUT+900, mutation=lambda m,p: p["first"].pop("reference_spot") if m==8 else None)
+    save(i.CUT+1800, mutation=lambda m,p: p.update(after=None) if m==10 else None)
+    save(i.CUT+2700, outcome=False)
+    save(i.CUT+3600, resolved=i.CUT+i.DAY+3000)
+    save(i.CUT+4500)
+    save(i.CUT+i.DAY)
+    before = research.path.read_bytes()
+    report = impulse15_audit.report(research.path)
+    for expected in ("По расписанию: 96; в журнале: 6; пригодно: 2; проверено: 2",
+                     "нет рынка в журнале: 90", "нет одного из снимков 7–10-й минут: 1",
+                     "нет свежей цены Binance: 1", "официальный исход не был записан к проверке: 2",
+                     "2 сигналов, 1 исполнений", "после сигнала нет свежих стаканов в срок: 1"):
+        assert expected in report
+    assert research.path.read_bytes() == before and main.read_bytes() == b"untouched"

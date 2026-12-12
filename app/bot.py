@@ -17,7 +17,7 @@ from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup,
 )
 
-from . import impulse15
+from . import impulse15, impulse15_audit
 from . import adaptive_eth, btc_band, btc_filters, calibration, config, cross15, edge, eth15_chainlink, eth15_exit, eth15_exit_fixed, eth15_forward, eth_depth, eth_fast, eth_models, eth_pace, eth_prices, eth_thresholds, groq_review, latency, paper_candidate, paper_combo, paper_signal, pair15, unified15
 from .research import timing_report
 from .settings import SPECS, Settings, parse
@@ -49,6 +49,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("eth15_chainlink", "Проверка Chainlink ETH 15m PAPER"),
             ("lag15", "BTC + ETH 15m: итог PAPER"),
             ("impulse15", "Краткий импульс BTC + ETH 15m PAPER"),
+            ("impulse15_audit", "Почему ETH 15m пропускал окна"),
             ("impulse15_two", "Две цены Binance BTC + ETH 15m PAPER"),
             ("lag15_start", "Запустить 48 ч PAPER: BTC + ETH"),
             ("lag15_stop", "Остановить PAPER: BTC + ETH"),
@@ -364,6 +365,13 @@ class TelegramUI:
                 return await m.answer("Журнал 15 минут не подключён.")
             output = await asyncio.to_thread(impulse15.report, self.research15.path,
                                              endpoints=command.command == "impulse15_two")
+            await m.answer(html.escape(output))
+
+        @d.message(Command("impulse15_audit"))
+        async def impulse15_audit_report(m: Message):
+            if self.research15 is None:
+                return await m.answer("Журнал 15 минут не подключён.")
+            output = await asyncio.to_thread(impulse15_audit.report, self.research15.path)
             await m.answer(html.escape(output))
 
         @d.message(Command("lag15", "lag15_start", "lag15_stop"))
