@@ -24,7 +24,7 @@ from .settings import SPECS, Settings, parse
 
 log = logging.getLogger("bot")
 BINANCE_WARNING = "Источник цены: Binance (рынок решает Chainlink, у границы окна возможны ложные сигналы)"
-LOSS_STREAK_WARNING = "Авто-пауза может искажать тест. Для оценки эджа: /set max_loss_streak 0"
+LOSS_STREAK_WARNING = "Авто-пауза по серии убытков включена. Исследовательский сбор 15m продолжается на паузе."
 
 
 COMMANDS = [("status", "Состояние и рынки"), ("balance", "Баланс и equity"), ("stats", "Статистика"),
