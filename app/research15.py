@@ -183,7 +183,7 @@ class Research15:
         """One bounded, public read. Use the exchange trade timestamp, never HTTP receipt time."""
         now = time.time()
         if now < self.binance_rest_retry_after:
-            return None
+            return None, "backoff"
         try:
             async with asyncio.timeout(.6):
                 response = await client.get(BINANCE_AGG_TRADES, params={"symbol": asset+"USDT", "limit": 1})
@@ -195,15 +195,26 @@ class Research15:
                 if not math.isfinite(wait):
                     wait = 120
                 self.binance_rest_retry_after = now + max(60., wait)
-                return None
+                return None, "rate_limit"
             response.raise_for_status()
             raw = response.json()[0]
             ts, price = int(raw["T"])/1000, float(raw["p"])
-            if math.isfinite(price) and price > 0 and 0 <= time.time()-ts <= 2:
-                return {"source": "Binance aggTrade", "transport": "REST", "ts": ts, "price": price}
-        except (httpx.HTTPError, TimeoutError, ValueError, TypeError, KeyError, IndexError, OverflowError):
-            return None
-        return None
+            if not math.isfinite(price) or price <= 0:
+                return None, "invalid"
+            age = time.time()-ts
+            if age < 0:
+                return None, "future"
+            if age > 2:
+                return None, "stale"
+            return {"source": "Binance aggTrade", "transport": "REST", "ts": ts, "price": price}, "fresh"
+        except (TimeoutError, httpx.TimeoutException):
+            return None, "timeout"
+        except httpx.HTTPStatusError:
+            return None, "http"
+        except httpx.HTTPError:
+            return None, "network"
+        except (ValueError, TypeError, KeyError, IndexError, OverflowError):
+            return None, "invalid"
 
     async def frame(self, client, asset, meta):
         async def get(side, token):
@@ -255,15 +266,17 @@ class Research15:
         # Keep it separate from reference_spot so Lag15 and the original wallet see no fallback.
         track_backup = asset == "ETH" and (now-start)//CADENCE in IMPULSE_MINUTES
         backup = None
+        reserve_status = "not_needed"
         if track_backup:
             spot_now = time.time()
             tick = self.spot_tick(asset) if self.spot_tick else None
             if not tick or not 0 <= spot_now-tick[0] <= 2:
-                backup = await self.impulse_spot_backup(client, asset)
+                backup, reserve_status = await self.impulse_spot_backup(client, asset)
         first = await self.frame(client, asset, meta)
         if not start * 1000 <= first["received_ms"] < (start + WINDOW) * 1000:
             return
         if track_backup and (first["received_ms"]//1000-start)//CADENCE in IMPULSE_MINUTES:
+            first["impulse_rest_status"] = reserve_status
             if first.get("reference_spot"):
                 first["impulse_spot_source"] = "WS"
             elif backup and 0 <= first["received_ms"]/1000-backup["ts"] <= 2:
@@ -271,6 +284,10 @@ class Research15:
                 first["impulse_spot_backup"] = backup
             else:
                 first["impulse_spot_source"] = "missing"
+                if reserve_status == "not_needed":
+                    first["impulse_rest_status"] = "ws_expired"
+                elif reserve_status == "fresh":
+                    first["impulse_rest_status"] = "rest_expired"
         if asset == "ETH" and DECISION_SEC <= first["received_ms"]/1000-start < DECISION_SEC+CADENCE:
             observed = first["received_ms"]/1000
             if self.chainlink_tick:
@@ -346,6 +363,14 @@ class Research15:
                  "Два замера стаканов: исходный и через ≥5 с, комиссия, метки времени, исход Polymarket. Binance — справочная цена, не источник исхода."]
         rows = {}
         impulse_spot_counts = {"WS": 0, "REST": 0, "missing": 0}
+        reserve_labels = {
+            "ws_expired": "WS устарел при чтении стакана", "rest_expired": "REST устарел до снимка",
+            "stale": "REST вернул старую цену", "future": "метка REST в будущем",
+            "timeout": "таймаут", "http": "ошибка HTTP", "network": "ошибка сети",
+            "invalid": "некорректный ответ", "rate_limit": "лимит Binance", "backoff": "пауза после лимита",
+        }
+        missing_reasons = {}
+        attempts = 0
         attempted = opening = decision = paired = matched = 0
         try:
             uri = self.path.resolve().as_uri() + "?mode=ro"
@@ -381,11 +406,18 @@ class Research15:
                     ((now-86400)*1000,))
                 for (raw,) in refs:
                     try:
-                        source = json.loads(raw)["first"].get("impulse_spot_source")
+                        first = json.loads(raw)["first"]
+                        source = first.get("impulse_spot_source")
+                        status = first.get("impulse_rest_status")
                     except (ValueError, KeyError, AttributeError, TypeError):
                         continue
                     if isinstance(source, str) and source in impulse_spot_counts:
                         impulse_spot_counts[source] += 1
+                        if isinstance(status, str) and status in {"fresh", *reserve_labels.keys()} - {"ws_expired", "backoff"}:
+                            attempts += 1
+                        if source == "missing":
+                            label = reserve_labels.get(status, "причина не записана") if isinstance(status, str) else "причина не записана"
+                            missing_reasons[label] = missing_reasons.get(label, 0) + 1
         except sqlite3.OperationalError:
             if self.path.exists():
                 lines.append("Журнал пока недоступен.")
@@ -405,6 +437,10 @@ class Research15:
             ws, rest, missing = (impulse_spot_counts[key] for key in ("WS","REST","missing"))
             lines.append(f"ETH импульс · новые снимки за 24 ч: WebSocket {ws}, резерв REST {rest}, "
                          f"без свежей цены {missing}. Не сделки.")
+            if attempts or missing_reasons:
+                lines.append(f"  Запросов REST с новым учётом: {attempts}.")
+                if missing_reasons:
+                    lines.append("  Причины пропусков: " + "; ".join(f"{key}: {value}" for key, value in sorted(missing_reasons.items())) + ".")
         if self.last_cycle:
             stamp = datetime.fromtimestamp(self.last_cycle, timezone.utc).strftime("%d.%m %H:%M:%S UTC")
             lines.append(f"Последний цикл: {stamp}.")
