@@ -57,3 +57,34 @@ def test_report_reads_journal_and_never_touches_main_balance(tmp_path):
     assert "BTC: пригодно 1, проверено 0." in report
     assert "Новые окна" in report and "не портфель" in report
     assert research.path.read_bytes()==before and main.read_bytes()==b"untouched"
+
+
+def test_endpoints_use_fresh_prices_and_only_the_fixed_two_minutes():
+    start = i.ENDPOINT_CUT
+    first, last = payload(start, 7, 100.), payload(start, 10, 100.1)
+    seq = [first, last]
+    assert i.sample(start, seq) is None
+    result = i.sample(start, seq, endpoints=True)
+    assert .99 < result[2][-1] < 1.
+    assert result == i.sample(start, [first, payload(start, 8, 50.),
+                                     last, payload(start, 11, 120.)], endpoints=True)
+    assert i.sample(start, [first], endpoints=True) is None
+    first["first"]["reference_spot"]["ts"] -= 3
+    assert i.sample(start, seq, endpoints=True) is None
+
+
+def test_endpoints_report_uses_same_read_only_journal_without_midpoints(tmp_path):
+    main = tmp_path / "main.sqlite3"
+    main.write_bytes(b"untouched")
+    research = research15.Research15(main)
+    research.setup()
+    start = i.ENDPOINT_CUT
+    for m in (7, 10):
+        p = payload(start, m, 100.+m*.01)
+        research.save("ETH", start, m, {"fee": p["fee"], "source": "test"}, p["first"], p["after"])
+    research.update_result("ETH", start, "down", start+905)
+    before = research.path.read_bytes()
+    report = i.report(research.path, start+910, endpoints=True)
+    assert "ETH: пригодно 1" in report and "Новые окна с 12.12 13:15" in report
+    assert "ETH: пригодно 0" in i.report(research.path, start+910)
+    assert research.path.read_bytes() == before and main.read_bytes() == b"untouched"

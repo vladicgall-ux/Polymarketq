@@ -49,6 +49,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("eth15_chainlink", "Проверка Chainlink ETH 15m PAPER"),
             ("lag15", "BTC + ETH 15m: итог PAPER"),
             ("impulse15", "Краткий импульс BTC + ETH 15m PAPER"),
+            ("impulse15_two", "Две цены Binance BTC + ETH 15m PAPER"),
             ("lag15_start", "Запустить 48 ч PAPER: BTC + ETH"),
             ("lag15_stop", "Остановить PAPER: BTC + ETH"),
             ("eth15_audit", "Разбор сделок ETH 15m PAPER"),
@@ -357,11 +358,12 @@ class TelegramUI:
             output = await asyncio.to_thread(unified15.report, self.research15.path)
             await m.answer(html.escape(output))
 
-        @d.message(Command("impulse15"))
-        async def impulse15_report(m: Message):
+        @d.message(Command("impulse15", "impulse15_two"))
+        async def impulse15_report(m: Message, command: CommandObject):
             if self.research15 is None:
                 return await m.answer("Журнал 15 минут не подключён.")
-            output = await asyncio.to_thread(impulse15.report, self.research15.path)
+            output = await asyncio.to_thread(impulse15.report, self.research15.path,
+                                             endpoints=command.command == "impulse15_two")
             await m.answer(html.escape(output))
 
         @d.message(Command("lag15", "lag15_start", "lag15_stop"))
