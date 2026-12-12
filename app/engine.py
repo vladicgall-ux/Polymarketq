@@ -231,6 +231,7 @@ class Engine:
 
     # ---------- обработка рынка ----------
     async def process_asset(self, asset, epoch, now, cfg, previous_candidate=None, comparison_previous=None, received=None):
+        self.rt.skip.pop(asset, None)
         started = time.monotonic()
         if received is not None:
             self.latency.observe(asset, "queue", (started - received) * 1000)

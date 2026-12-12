@@ -655,3 +655,19 @@ def test_entry_confirm_changes_only_second_confirmation(tmp_path, monkeypatch, c
         assert len(db.open_trades()) == 1
 
     asyncio.run(go())
+
+
+def test_status_clears_previous_skip_when_market_is_now_paused(tmp_path):
+    db = DB(tmp_path / "status.db", 300)
+    settings = Settings(db)
+    settings.set("assets", "BTC")
+    db.pause(True)
+    runtime = Runtime()
+    runtime.skip["BTC"] = "спот слишком близок к открытию окна"
+    engine = Engine(db, settings, FakeMD(), FakeFeed(), AdaptiveStrategy(), Notes(), runtime)
+
+    asyncio.run(engine.step(EPOCH + 150))
+
+    assert "BTC" in runtime.snap
+    assert "BTC" not in runtime.skip
+    assert not db.open_trades()
