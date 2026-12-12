@@ -125,3 +125,16 @@ def test_audit_separates_data_loss_from_rejected_signals(tmp_path, monkeypatch):
                      "2 сигналов, 1 исполнений", "после сигнала нет свежих стаканов в срок: 1"):
         assert expected in report
     assert research.path.read_bytes() == before and main.read_bytes() == b"untouched"
+
+
+def test_impulse_only_reads_the_reserve_when_fresh():
+    from app.lag15 import spot
+
+    start = i.CUT
+    seq = [payload(start,m,100.+m*.01) for m in (7,8,9,10)]
+    first = seq[1]["first"]
+    tick = first.pop("reference_spot")
+    first["impulse_spot_backup"] = {**tick,"transport":"REST"}
+    assert spot(first) is None and i.sample(start,seq) is not None
+    first["impulse_spot_backup"]["ts"] -= 3
+    assert i.sample(start,seq) is None

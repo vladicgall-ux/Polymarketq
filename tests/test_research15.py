@@ -155,3 +155,50 @@ def test_research_report_counts_chainlink_coverage_without_backfill(tmp_path, mo
         assert "с исходом, комиссией и парой стаканов: 1" in result
         assert not (tmp_path/"main.sqlite3").exists()
     asyncio.run(run())
+
+
+def test_binance_reserve_uses_exchange_trade_time_and_respects_rate_limit(tmp_path, monkeypatch):
+    import httpx
+
+    async def run():
+        store = r15.Research15(tmp_path/"main.sqlite3")
+        now = 2200.
+        monkeypatch.setattr(r15.time,"time",lambda: now)
+        calls = []
+
+        def response(request):
+            calls.append(request)
+            if len(calls) == 1:
+                return httpx.Response(200,json=[{"T":2199700,"p":"2000.01"}])
+            if len(calls) == 2:
+                return httpx.Response(200,json=[{"T":2196900,"p":"2000.01"}])
+            return httpx.Response(429,headers={"Retry-After":"90"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+            tick = await store.impulse_spot_backup(client,"ETH")
+            assert tick["transport"] == "REST" and tick["ts"] == 2199.7
+            assert calls[0].url.params == httpx.QueryParams("symbol=ETHUSDT&limit=1")
+            assert await store.impulse_spot_backup(client,"ETH") is None
+            assert await store.impulse_spot_backup(client,"ETH") is None
+            assert await store.impulse_spot_backup(client,"ETH") is None
+            assert len(calls) == 3 and store.binance_rest_retry_after == 2290.
+    asyncio.run(run())
+
+
+def test_binance_reserve_is_saved_separately_and_status_counts_it(tmp_path, monkeypatch):
+    async def run():
+        store = r15.Research15(tmp_path/"main.sqlite3")
+        store.setup()
+        store.get_meta = AsyncMock(return_value=r15.metadata(event(), "ETH", 1800))
+        first = frame(2221000)
+        first["reference_spot"] = None
+        store.frame = AsyncMock(side_effect=[first,frame(2226100)])
+        store.impulse_spot_backup = AsyncMock(return_value={
+            "source":"Binance aggTrade","transport":"REST","ts":2220.5,"price":2000.01})
+        monkeypatch.setattr(r15.time,"time",lambda: 2221.)
+        monkeypatch.setattr(r15.asyncio,"sleep",AsyncMock())
+        await store.sample(None,"ETH",2220)
+        assert first["reference_spot"] is None
+        assert first["impulse_spot_backup"]["ts"] == 2220.5
+        assert "WebSocket 0, резерв REST 1, без свежей цены 0" in store.report(2230)
+    asyncio.run(run())

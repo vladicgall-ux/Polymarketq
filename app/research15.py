@@ -11,6 +11,8 @@ from pathlib import Path
 import sqlite3
 import time
 
+import httpx
+
 from .market_data import CLOB, GAMMA, _jl, market_fee, parse_asks
 
 ASSETS = ("BTC", "ETH")
@@ -20,6 +22,8 @@ LAG_MS = 5000
 MAX_LAG_MS = 12000
 KEEP = 14 * 86400
 DECISION_SEC = 300
+BINANCE_AGG_TRADES = "https://data-api.binance.vision/api/v3/aggTrades"
+IMPULSE_MINUTES = (7, 8, 9, 10)
 log = logging.getLogger(__name__)
 
 
@@ -113,6 +117,7 @@ class Research15:
     def __init__(self, main_db, spot_tick=None, *, enabled=True, chainlink_tick=None, twap_tick=None):
         self.path = Path(main_db).with_name("research15.sqlite3")
         self.spot_tick = spot_tick
+        self.binance_rest_retry_after = 0.
         self.chainlink_tick = chainlink_tick
         self.twap_tick = twap_tick
         self.enabled = enabled
@@ -174,6 +179,32 @@ class Research15:
         r.raise_for_status()
         return metadata(r.json(), asset, start)
 
+    async def impulse_spot_backup(self, client, asset):
+        """One bounded, public read. Use the exchange trade timestamp, never HTTP receipt time."""
+        now = time.time()
+        if now < self.binance_rest_retry_after:
+            return None
+        try:
+            async with asyncio.timeout(.6):
+                response = await client.get(BINANCE_AGG_TRADES, params={"symbol": asset+"USDT", "limit": 1})
+            if response.status_code in (418, 429):
+                try:
+                    wait = float(response.headers.get("Retry-After", ""))
+                except (TypeError, ValueError):
+                    wait = 120 if response.status_code == 418 else 60
+                if not math.isfinite(wait):
+                    wait = 120
+                self.binance_rest_retry_after = now + max(60., wait)
+                return None
+            response.raise_for_status()
+            raw = response.json()[0]
+            ts, price = int(raw["T"])/1000, float(raw["p"])
+            if math.isfinite(price) and price > 0 and 0 <= time.time()-ts <= 2:
+                return {"source": "Binance aggTrade", "transport": "REST", "ts": ts, "price": price}
+        except (httpx.HTTPError, TimeoutError, ValueError, TypeError, KeyError, IndexError, OverflowError):
+            return None
+        return None
+
     async def frame(self, client, asset, meta):
         async def get(side, token):
             r = await client.get(f"{CLOB}/book", params={"token_id": token})
@@ -220,9 +251,26 @@ class Research15:
                     self.cache[asset] = (start, meta)
             except Exception:
                 log.debug("15m lag: official threshold unavailable for %s", asset)
+        # Fetch a reserve only for the ETH impulse experiment, before observing the book.
+        # Keep it separate from reference_spot so Lag15 and the original wallet see no fallback.
+        track_backup = asset == "ETH" and (now-start)//CADENCE in IMPULSE_MINUTES
+        backup = None
+        if track_backup:
+            spot_now = time.time()
+            tick = self.spot_tick(asset) if self.spot_tick else None
+            if not tick or not 0 <= spot_now-tick[0] <= 2:
+                backup = await self.impulse_spot_backup(client, asset)
         first = await self.frame(client, asset, meta)
         if not start * 1000 <= first["received_ms"] < (start + WINDOW) * 1000:
             return
+        if track_backup and (first["received_ms"]//1000-start)//CADENCE in IMPULSE_MINUTES:
+            if first.get("reference_spot"):
+                first["impulse_spot_source"] = "WS"
+            elif backup and 0 <= first["received_ms"]/1000-backup["ts"] <= 2:
+                first["impulse_spot_source"] = "REST"
+                first["impulse_spot_backup"] = backup
+            else:
+                first["impulse_spot_source"] = "missing"
         if asset == "ETH" and DECISION_SEC <= first["received_ms"]/1000-start < DECISION_SEC+CADENCE:
             observed = first["received_ms"]/1000
             if self.chainlink_tick:
@@ -254,7 +302,6 @@ class Research15:
         self.errors[asset] = error
 
     async def run(self):
-        import httpx
 
         async def collect(client, asset, now):
             try:
@@ -298,6 +345,7 @@ class Research15:
         lines = [f"BTC + ETH · 15-минутные рынки · {mode} · PAPER",
                  "Два замера стаканов: исходный и через ≥5 с, комиссия, метки времени, исход Polymarket. Binance — справочная цена, не источник исхода."]
         rows = {}
+        impulse_spot_counts = {"WS": 0, "REST": 0, "missing": 0}
         attempted = opening = decision = paired = matched = 0
         try:
             uri = self.path.resolve().as_uri() + "?mode=ro"
@@ -327,6 +375,17 @@ class Research15:
                     has_pair = probe["opening"] is not None and probe["decision"] is not None
                     paired += has_pair
                     matched += has_pair and bool(ready) and winner in ("up", "down")
+                refs = db.execute("""SELECT payload FROM snapshots
+                    WHERE asset='ETH' AND received_ms>=?
+                      AND received_ms-start*1000>=420000 AND received_ms-start*1000<660000""",
+                    ((now-86400)*1000,))
+                for (raw,) in refs:
+                    try:
+                        source = json.loads(raw)["first"].get("impulse_spot_source")
+                    except (ValueError, KeyError, AttributeError, TypeError):
+                        continue
+                    if isinstance(source, str) and source in impulse_spot_counts:
+                        impulse_spot_counts[source] += 1
         except sqlite3.OperationalError:
             if self.path.exists():
                 lines.append("Журнал пока недоступен.")
@@ -342,6 +401,10 @@ class Research15:
             lines.append("Chainlink здесь справочный поток; исход берётся у Polymarket. Старые окна не дополняются.")
         else:
             lines.append("ETH Chainlink: сбор справочных точек не подключён.")
+        if sum(impulse_spot_counts.values()):
+            ws, rest, missing = (impulse_spot_counts[key] for key in ("WS","REST","missing"))
+            lines.append(f"ETH импульс · новые снимки за 24 ч: WebSocket {ws}, резерв REST {rest}, "
+                         f"без свежей цены {missing}. Не сделки.")
         if self.last_cycle:
             stamp = datetime.fromtimestamp(self.last_cycle, timezone.utc).strftime("%d.%m %H:%M:%S UTC")
             lines.append(f"Последний цикл: {stamp}.")

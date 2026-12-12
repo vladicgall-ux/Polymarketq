@@ -36,7 +36,14 @@ def inspect_sample(start, payloads, *, endpoints=False):
     minutes = (7,10) if endpoints else (7,8,9,10)
     if any(i not in frames for i in minutes):
         return None, "нет одного из снимков 7–10-й минут"
-    recent = [spot(frames[i]["first"]) for i in minutes]
+    def impulse_tick(frame):
+        tick = spot(frame)
+        reserve = frame.get("impulse_spot_backup")
+        if tick is not None or not isinstance(reserve, dict) or reserve.get("transport") != "REST":
+            return tick
+        return spot({**frame, "reference_spot": reserve})
+
+    recent = [impulse_tick(frames[i]["first"]) for i in minutes]
     if not all(recent):
         return None, "нет свежей цены Binance"
     if any(b[0] <= a[0] for a,b in zip(recent,recent[1:])):
