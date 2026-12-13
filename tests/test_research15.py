@@ -211,7 +211,7 @@ def test_binance_ws_can_expire_during_book_read_without_rest_request(tmp_path, m
 
     async def run():
         now = 2220.
-        store = r15.Research15(tmp_path/"main.sqlite3", spot_tick=lambda _: (2218.2, 2000.))
+        store = r15.Research15(tmp_path/"main.sqlite3", spot_tick=lambda _: (2218.6, 2000.))
         store.setup()
         store.get_meta = AsyncMock(return_value=r15.metadata(event(), "ETH", 1800))
         store.impulse_spot_backup = AsyncMock()
@@ -221,7 +221,7 @@ def test_binance_ws_can_expire_during_book_read_without_rest_request(tmp_path, m
         def response(request):
             nonlocal now
             token = request.url.params["token_id"]
-            now = max(now, 2220.35)
+            now = max(now, 2220.75)
             return httpx.Response(200, json={"asset_id":token, "bids":[], "asks":[]})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:

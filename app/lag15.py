@@ -1,6 +1,7 @@
 """Forward-only 48-hour PAPER experiment; no order client or main-account access."""
 from collections import Counter
 from contextlib import closing
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 import math
 from pathlib import Path
@@ -37,6 +38,12 @@ def spot(frame):
     return None
 
 
+def move_bps(price, threshold):
+    # Compare as decimal cross-products, including the exact 2/5 bps boundaries.
+    base = Decimal(str(threshold))
+    return (Decimal(str(price)) - base) * 10000 / base
+
+
 def candidate(start, threshold, prior, first):
     """Fixed threshold-crossing hypothesis, not a probability estimate."""
     if not valid_price(threshold):
@@ -48,8 +55,8 @@ def candidate(start, threshold, prior, first):
     old, new = spot(prior), spot(first)
     if not old or not new or new[0] <= old[0]:
         return "нет свежей цены Binance", None
-    a, b = old[1]/threshold-1, new[1]/threshold-1
-    side = "up" if a <= -.0002 and b >= .0005 else "down" if a >= .0002 and b <= -.0005 else None
+    a, b = move_bps(old[1], threshold), move_bps(new[1], threshold)
+    side = "up" if a <= -2 and b >= 5 else "down" if a >= 2 and b <= -5 else None
     if side is None:
         return "нет перехода через порог", None
     p0, p1 = (min(f["books"][side]["asks"])[0] for f in (prior, first))
@@ -62,16 +69,16 @@ def fill(start, side, threshold, fee, first, after, stake):
     if fee is None or not stake:
         return "нет комиссии или средств", None
     before_qty = unified15.shares(first, side, fee, stake)
-    if not before_qty or not .20 <= stake/before_qty <= .65:
+    if not before_qty or not .20-unified15.EPS <= stake/before_qty <= .65+unified15.EPS:
         return "нет глубины или цена вне 20–65¢", None
     if not pair_ready(first, after, fee) or not pair15.fresh(after, start):
         return "нет свежего стакана после 5–12 с", None
     tick, earlier = spot(after), spot(first)
     sign = 1 if side == "up" else -1
-    if not tick or tick[0] <= earlier[0] or sign*(tick[1]/threshold-1) < .0005:
+    if not tick or tick[0] <= earlier[0] or sign*move_bps(tick[1], threshold) < 5:
         return "импульс не подтвердился", None
     qty = unified15.shares(after, side, fee, stake)
-    if not qty or not .20 <= stake/qty <= min(.65, stake/before_qty+.020000001):
+    if not qty or not .20-unified15.EPS <= stake/qty <= min(.65, stake/before_qty+.02)+unified15.EPS:
         return "цена или глубина ухудшились", None
     return "открыто", qty
 
@@ -140,6 +147,20 @@ class Lag15Wallet:
                                    (asset,start,after["received_ms"],side,stake,qty))
                         db.execute("UPDATE state SET cash=cash-?", (stake,))
             db.execute("INSERT INTO observations VALUES(?,?,?,?,?)", (asset,start,stamp,reason,int(side is not None)))
+
+    def open_markets(self):
+        if not self.path.exists():
+            return []
+        with closing(self.connect()) as db:
+            return db.execute("SELECT asset,start FROM fills WHERE winner IS NULL").fetchall()
+
+    def observe_batch(self, observations):
+        # Earlier confirmations get priority. Break exact ties by asset symbol.
+        def order(row):
+            asset, _, _, _, first, after = row
+            return (after or first)["received_ms"], asset
+        for row in sorted(observations, key=order):
+            self.observe(*row)
 
     def settle(self):
         if not self.path.exists() or not self.research.path.exists():

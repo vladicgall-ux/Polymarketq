@@ -62,6 +62,7 @@ class Watch:
         self.tokens = set(tokens)
         self.fee = fee
         self.books = {}
+        self.ask_updates = {}
         self.costs = {}
         self.tallies = Counter()
         self.opened = {}
@@ -103,6 +104,7 @@ class Watch:
         self.advance(stamp)
         self.connected = False
         self.books.clear()
+        self.ask_updates.clear()
         self.costs.clear()
         self.until = None
         for phase in PHASES:
@@ -111,6 +113,7 @@ class Watch:
     def _book(self, event, token, stamp):
         levels = dict((p, n) for p, n in map(OrderBookStream.level, event["asks"]) if 0 < p < 1 and n)
         self.books[token] = (stamp, levels)
+        self.ask_updates[token] = stamp
         self.costs.pop(token, None)
 
     def _change(self, change, token, stamp):
@@ -123,6 +126,8 @@ class Watch:
         levels = old[1]
         if side == "SELL":
             p, n = OrderBookStream.level(change)
+            if 0 < p < 1:
+                self.ask_updates[token] = stamp
             if 0 < p < 1 and levels.get(p, 0) != n:
                 self.costs.pop(token, None)
                 if n:
@@ -177,12 +182,12 @@ class Watch:
 
     def _measure(self, stamp):
         books = self.books
-        if len(books) != 2 or any(stamp - ts >= FRESH_MS for ts, _ in books.values()):
+        if len(books) != 2 or any(stamp - ts >= FRESH_MS for ts in self.ask_updates.values()):
             self.until = None
             for phase in PHASES:
                 self._close(phase, stamp, True)
             return
-        self.until = min(self.end_ms, *(ts + FRESH_MS for ts, _ in books.values()))
+        self.until = min(self.end_ms, *(ts + FRESH_MS for ts in self.ask_updates.values()))
         self.tallies["updates"] += 1
         for token, (_, levels) in books.items():
             if token not in self.costs:
@@ -369,5 +374,5 @@ class Pair15WS:
                     lines.append(f"  {label}: эпизодов {s[f'{phase}_count']}; ≥250 мс / ≥1 с / ≥5 с: "
                                  f"{s[f'{phase}_250']} / {s[f'{phase}_1000']} / {s[f'{phase}_5000']}; "
                                  f"макс. {s[f'{phase}_max']/1000:.2f} с; обрезано {s[f'{phase}_cut']}.")
-        lines.append("Длительность по завершённым эпизодам; это не исполнение. Счета, ордера и минутный журнал не меняются.")
+        lines.append("Новые замеры требуют обновления asks обеих сторон за 2 с. Эпизоды не гарантируют исполнение. Счета, ордера и минутный журнал не меняются.")
         return "\n".join(lines)

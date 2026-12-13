@@ -9,12 +9,13 @@ import time
 from datetime import datetime, timezone, timedelta
 
 from . import oracle_learning as lr, pair15, paper_signal
-from .research15 import ASSETS, WINDOW, pair_ready
+from .research15 import ASSETS, WINDOW, LAG_MS, pair_ready
 from .execution import fee_per_share
 
 STAKE = 9.
 EDGE = .02
 SLIPPAGE = .02
+EPS = 1e-12
 
 
 def sample(start, payloads):
@@ -56,28 +57,71 @@ def shares(frame, side, fee, stake=STAKE):
     return None
 
 
-def entry(start, payload, prob, stake=STAKE):
+def book_sample(start, payloads):
+    """ETH wallet only. Keep the matched Binance research cohort unchanged."""
+    for payload in payloads:
+        frame = payload["first"]
+        stamp = frame["received_ms"]
+        if not (start+300)*1000 <= stamp < (start+360)*1000:
+            continue
+        if pair15.schedule(payload.get("fee")) is None or not pair15.fresh(frame, start):
+            return None
+        asks = [next(pair15.ladder(frame, s, (0., 1.)), None) for s in pair15.SIDES]
+        if not all(asks):
+            return None
+        up, down = (level[0] for level in asks)
+        market = up/(up+down)
+        return stamp, market, (1., lr.clip(lr.market_logit(market), 3.)), payload
+    return None
+
+
+def decide(start, payload, prob, stake=STAKE):
+    """Choose one side using only data available at the signal."""
     fee = pair15.schedule(payload.get("fee"))
-    first, after = payload.get("first"), payload.get("after")
-    # Reject an invalid decision before counting a signal, not only before filling it.
-    if fee is None or not 0 <= prob <= 1 or not math.isfinite(stake) or stake <= 0:
-        return False, None
+    first = payload.get("first")
+    if fee is None:
+        return None, "нет комиссии"
+    if not 0 <= prob <= 1 or not math.isfinite(stake) or stake <= 0:
+        return None, "некорректный прогноз или ставка"
     if not pair15.fresh(first, start):
-        return False, None
+        return None, "нет свежей пары стаканов"
     choices = []
-    for side, p in (("up",prob),("down",1-prob)):
+    thin = False
+    for side, p in (("up", prob), ("down", 1-prob)):
         q = shares(first, side, fee, stake)
-        if q and p-stake/q >= EDGE:
+        if q is None:
+            thin = True
+        elif p-stake/q >= EDGE-EPS:
             choices.append((p-stake/q, side, p))
     if not choices:
-        return False, None
+        return None, "не хватило глубины, нет доступного преимущества" if thin else "нет преимущества"
     _, side, p = max(choices)
+    return (side, p), "сигнал"
+
+
+def confirm(start, payload, choice, stake, ready_ms):
+    fee = pair15.schedule(payload.get("fee"))
+    first, after = payload["first"], payload.get("after")
     if not pair_ready(first, after, fee) or not pair15.fresh(after, start):
-        return True, None
+        return None, "нет свежих стаканов через 5–12 с"
+    if (ready_ms < first["received_ms"] or
+            any(after["books"][s]["stamp_ms"] < ready_ms + LAG_MS for s in pair15.SIDES)):
+        return None, "не выдержана задержка после прогноза"
+    side, p = choice
     q = shares(after, side, fee, stake)
-    if not q or p-stake/q < EDGE:
-        return True, None
-    return True, (side,q)
+    if not q:
+        return None, "нет глубины после задержки"
+    if p-stake/q < EDGE-EPS:
+        return None, "преимущество исчезло после задержки"
+    return (side, q), "открыто"
+
+
+def entry(start, payload, prob, stake=STAKE):
+    choice, _ = decide(start, payload, prob, stake)
+    if not choice:
+        return False, None
+    fill, _ = confirm(start, payload, choice, stake, payload["first"]["received_ms"])
+    return True, fill
 
 
 def execution(start, payload, prob, winner):

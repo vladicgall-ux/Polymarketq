@@ -22,7 +22,7 @@ def test_wallet_start_no_backfill_settle_once(tmp_path, monkeypatch):
         for t in range(start,start+360,60):
             first,after=frame(t),frame(t+5)
             research.save("ETH",start,t//60,meta,first,after)
-            w.observe("ETH",start,first,after)
+            w.observe(w.prepare("ETH",start,first,meta["fee"]),first["received_ms"],first,after,meta["fee"])
     with closing(w.connect()) as db:
         rows=db.execute("SELECT start,side,stake FROM decisions ORDER BY start").fetchall()
         assert rows==[(2700,"up",9.),(3600,None,None)]
@@ -51,7 +51,7 @@ def test_audit_replays_closed_fill_without_mutating_wallet(tmp_path, monkeypatch
     for t in range(start, start+360, 60):
         first, after = frame(t), frame(t+5)
         research.save("ETH", start, t//60, {"fee":[0,1],"source":"test"}, first, after)
-        w.observe("ETH", start, first, after)
+        w.observe(w.prepare("ETH", start, first, [0,1]), first["received_ms"], first, after, [0,1])
     research.update_result("ETH", start, "up", start+901)
     w.settle()
     before = w.report()
@@ -63,9 +63,15 @@ def test_audit_replays_closed_fill_without_mutating_wallet(tmp_path, monkeypatch
     with closing(research.connect()) as db, db:
         db.execute("DELETE FROM snapshots WHERE asset='ETH' AND start=?", (start,))
     audit = w.audit()
-    assert "DOWN · цена 42.0% · исход UP · $-9.00 · прогноз не восстановлен" in audit
+    assert "DOWN · цена 42.0% · исход UP · $-9.00 · прогноз +0 мс, вход +5000 мс" in audit
+    assert "модель 80.0%" in audit
+    # Legacy trades still have to fall back to replay when no prediction was saved.
+    with closing(w.connect()) as db, db:
+        db.execute("DELETE FROM forecasts")
+    audit = w.audit()
+    assert "прогноз не восстановлен" in audit
     assert "Brier" not in audit
-    assert w.report() == before
+    assert "закрыто 1" in w.report()
 
 
 def test_wallet_does_not_execute_earlier_snapshot_on_a_new_observation(tmp_path, monkeypatch):
@@ -83,7 +89,7 @@ def test_wallet_does_not_execute_earlier_snapshot_on_a_new_observation(tmp_path,
     # A later observation in the decision minute must not fill at the earlier prices.
     later = frame(2130)
     research.save("ETH", start, 999, meta, later, None)
-    w.observe("ETH", start, later, None)
+    w.observe(w.prepare("ETH", start, later, meta["fee"]), later["received_ms"], later, None, meta["fee"])
     with closing(w.connect()) as db:
         assert db.execute("SELECT side,reason FROM decisions").fetchall() == [(None, "нет пригодного снимка")]
         assert db.execute("SELECT cash FROM state").fetchone() == (300.,)
@@ -151,7 +157,7 @@ def test_paper_start_collect_delay_and_settle_via_wallet_report(tmp_path, monkey
             first, after = frame(t), frame(t + 6)
             after["books"]["up"]["stamp_ms"] = t * 1000 + delayed_up_offset
             research.frame = AsyncMock(side_effect=[first, after])
-            monkeypatch.setattr(r15, "time", SimpleNamespace(time=lambda: t + 5))
+            monkeypatch.setattr(r15, "time", SimpleNamespace(time=lambda: t))
             await research.sample(None, "ETH", t)
 
         try:
@@ -173,7 +179,7 @@ def test_paper_start_collect_delay_and_settle_via_wallet_report(tmp_path, monkey
             await sample_at(2700, 5000)
             with closing(w.connect()) as db:
                 rows = db.execute("SELECT start,side,reason,stake,qty FROM decisions ORDER BY start").fetchall()
-                assert rows[0] == (1800, None, "нет исполнения после задержки", None, None)
+                assert rows[0] == (1800, None, "нет свежих стаканов через 5–12 с", None, None)
                 assert rows[1][:4] == (2700, "up", "открыто", 9.)
                 qty = rows[1][4]
                 assert qty < 9 / .42  # per-market commission in addition to the +2¢

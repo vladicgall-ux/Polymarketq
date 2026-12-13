@@ -138,6 +138,8 @@ class Research15:
         with closing(self.connect()) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS rest_checks (
+                    stamp INTEGER NOT NULL, status TEXT NOT NULL, book_error TEXT);
                 CREATE TABLE IF NOT EXISTS markets (
                     asset TEXT, start INT, source TEXT, winner TEXT, known_ts INT,
                     retry_at INT NOT NULL, PRIMARY KEY(asset, start));
@@ -154,13 +156,32 @@ class Research15:
         with closing(self.connect()) as db, db:
             db.execute("INSERT OR IGNORE INTO markets(asset,start,source,retry_at) VALUES (?,?,?,?)",
                        (asset, start, meta["source"], start + WINDOW))
-            db.execute("""INSERT OR IGNORE INTO snapshots
+            inserted = db.execute("""INSERT OR IGNORE INTO snapshots
                           (asset,start,minute,received_ms,ready,payload) VALUES (?,?,?,?,?,?)""",
                        (asset, start, minute, first["received_ms"], ready, payload))
+            return inserted.rowcount == 1
 
     def pending(self, now):
+        try:
+            protected = {key for w in (self.wallet, self.lag_wallet) if w for key in w.open_markets()}
+        except sqlite3.Error:
+            protected = None
+            log.warning("15m: ledger unavailable, deferring cleanup", exc_info=True)
         with closing(self.connect()) as db, db:
-            db.execute("DELETE FROM markets WHERE start<?", (now-KEEP,))
+            db.execute("DELETE FROM rest_checks WHERE stamp<?", (now-KEEP,))
+            if protected is not None:
+                db.execute("CREATE TEMP TABLE protected(asset TEXT, start INTEGER, PRIMARY KEY(asset,start))")
+                db.executemany("INSERT INTO protected VALUES (?,?)", protected)
+                # Restore a missing lookup key after old versions pruned the market.
+                # Only normal metadata validation may supply its actual outcome.
+                for asset, start in protected:
+                    if asset in ASSETS and start % WINDOW == 0:
+                        source = f"https://data.chain.link/streams/{asset.lower()}-usd-twap-60s-streams"
+                        db.execute("INSERT OR IGNORE INTO markets(asset,start,source,retry_at) VALUES (?,?,?,?)",
+                                   (asset, start, source, start+WINDOW))
+                db.execute("""DELETE FROM markets WHERE start<? AND NOT EXISTS
+                              (SELECT 1 FROM protected p WHERE p.asset=markets.asset AND p.start=markets.start)""",
+                           (now-KEEP,))
             return db.execute("""SELECT asset,start FROM markets
                                  WHERE winner IS NULL AND retry_at<=? ORDER BY retry_at LIMIT 4""", (now,)).fetchall()
 
@@ -216,6 +237,15 @@ class Research15:
         except (ValueError, TypeError, KeyError, IndexError, OverflowError):
             return None, "invalid"
 
+    def record_rest(self, now, status, error=None):
+        try:
+            with closing(self.connect()) as db, db:
+                db.execute("INSERT INTO rest_checks VALUES(?,?,?)", (now, status, error))
+            return True
+        except sqlite3.Error:
+            log.warning("15m: REST diagnostics unavailable", exc_info=True)
+            return False
+
     async def frame(self, client, asset, meta):
         async def get(side, token):
             r = await client.get(f"{CLOB}/book", params={"token_id": token})
@@ -230,7 +260,7 @@ class Research15:
         reference = {"source": "Binance aggTrade", "ts": tick[0], "price": tick[1]} if tick and 0 <= now-tick[0] <= 2 else None
         return {"received_ms": int(now*1000), "books": books, "reference_spot": reference}
 
-    async def sample(self, client, asset, now):
+    async def sample(self, client, asset, now, *, batch=None):
         start = now // WINDOW * WINDOW
         if now >= start + WINDOW - 15:
             return
@@ -270,9 +300,18 @@ class Research15:
         if track_backup:
             spot_now = time.time()
             tick = self.spot_tick(asset) if self.spot_tick else None
-            if not tick or not 0 <= spot_now-tick[0] <= 2:
+            # Leave half a second for CLOB. WS is still preferred at receipt.
+            if not tick or not 0 <= spot_now-tick[0] <= 1.5:
                 backup, reserve_status = await self.impulse_spot_backup(client, asset)
-        first = await self.frame(client, asset, meta)
+        attempted = reserve_status not in ("not_needed", "backoff")
+        try:
+            first = await self.frame(client, asset, meta)
+        except Exception as exc:
+            if attempted:
+                await asyncio.to_thread(self.record_rest, now, reserve_status, type(exc).__name__)
+            raise
+        if attempted:
+            first["rest_recorded"] = await asyncio.to_thread(self.record_rest, now, reserve_status)
         if not start * 1000 <= first["received_ms"] < (start + WINDOW) * 1000:
             return
         if track_backup and (first["received_ms"]//1000-start)//CADENCE in IMPULSE_MINUTES:
@@ -300,7 +339,21 @@ class Research15:
             self.lag_prior[asset] = (start, first)
         second = None
         error = None
-        await asyncio.sleep(LAG_MS/1000)
+        plan = None
+        ready_ms = first["received_ms"]
+        if self.wallet and asset == "ETH" and 300 <= ready_ms/1000-start < 360:
+            try:
+                plan = await asyncio.to_thread(self.wallet.prepare, asset, start, first, meta["fee"])
+                ready_ms = math.ceil(time.time()*1000)
+            except Exception:
+                error = "ошибка расчёта ETH15"
+                log.exception("15m: forecast failed")
+        # A late model must not hold up the sampler or trade an old confirmation.
+        if plan and plan.choice and ready_ms <= first["received_ms"] + 2000:
+            due_ms = max(first["received_ms"], ready_ms) + LAG_MS
+        else:
+            due_ms = first["received_ms"] + LAG_MS
+        await asyncio.sleep(max(0., due_ms/1000-time.time()))
         if time.time() < start + WINDOW:
             try:
                 second = await self.frame(client, asset, meta)
@@ -308,21 +361,22 @@ class Research15:
                     second = None
             except Exception as exc:
                 error = type(exc).__name__
-        await asyncio.to_thread(self.save, asset, start, now//CADENCE, meta, first, second)
-        if self.wallet:
-            await asyncio.to_thread(self.wallet.observe, asset, start, first, second)
-        if lag_active:
-            try:
-                await asyncio.to_thread(lag.observe, asset, start, meta, prior, first, second)
-            except sqlite3.Error:
-                log.warning("15m lag: observation not saved", exc_info=True)
+        inserted = await asyncio.to_thread(self.save, asset, start, first["received_ms"]//60000, meta, first, second)
+        if inserted and plan:
+            await asyncio.to_thread(self.wallet.observe, plan, ready_ms, first, second, meta["fee"])
+        if inserted and lag_active:
+            observation = (asset, start, meta, prior, first, second)
+            if batch is not None:
+                batch.append(observation)
+            else:
+                await asyncio.to_thread(lag.observe, *observation)
         self.errors[asset] = error
 
     async def run(self):
 
-        async def collect(client, asset, now):
+        async def collect(client, asset, now, batch):
             try:
-                await self.sample(client, asset, now)
+                await self.sample(client, asset, now, batch=batch)
             except Exception as exc:
                 self.errors[asset] = type(exc).__name__
 
@@ -341,7 +395,13 @@ class Research15:
                 now = int(time.time())
                 try:
                     await asyncio.to_thread(self.setup)
-                    await asyncio.gather(*(collect(client, asset, now) for asset in ASSETS))
+                    batch = []
+                    await asyncio.gather(*(collect(client, asset, now, batch) for asset in ASSETS))
+                    if batch:
+                        try:
+                            await asyncio.to_thread(self.lag_wallet.observe_batch, batch)
+                        except sqlite3.Error:
+                            log.warning("15m lag: observation not saved", exc_info=True)
                     await asyncio.gather(*(settle(client, asset, start) for asset, start in
                                            await asyncio.to_thread(self.pending, int(time.time()))))
                     if self.wallet:
@@ -370,7 +430,7 @@ class Research15:
             "invalid": "некорректный ответ", "rate_limit": "лимит Binance", "backoff": "пауза после лимита",
         }
         missing_reasons = {}
-        attempts = 0
+        attempts = book_errors = 0
         attempted = opening = decision = paired = matched = 0
         try:
             uri = self.path.resolve().as_uri() + "?mode=ro"
@@ -400,6 +460,9 @@ class Research15:
                     has_pair = probe["opening"] is not None and probe["decision"] is not None
                     paired += has_pair
                     matched += has_pair and bool(ready) and winner in ("up", "down")
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rest_checks'").fetchone():
+                    attempts, book_errors = db.execute("""SELECT COUNT(*),COUNT(book_error)
+                        FROM rest_checks WHERE stamp>=?""", (now-86400,)).fetchone()
                 refs = db.execute("""SELECT payload FROM snapshots
                     WHERE asset='ETH' AND received_ms>=?
                       AND received_ms-start*1000>=420000 AND received_ms-start*1000<660000""",
@@ -413,7 +476,7 @@ class Research15:
                         continue
                     if isinstance(source, str) and source in impulse_spot_counts:
                         impulse_spot_counts[source] += 1
-                        if isinstance(status, str) and status in {"fresh", *reserve_labels.keys()} - {"ws_expired", "backoff"}:
+                        if not first.get("rest_recorded") and isinstance(status, str) and status in {"fresh", *reserve_labels.keys()} - {"ws_expired", "backoff"}:
                             attempts += 1
                         if source == "missing":
                             label = reserve_labels.get(status, "причина не записана") if isinstance(status, str) else "причина не записана"
@@ -433,17 +496,19 @@ class Research15:
             lines.append("Chainlink здесь справочный поток; исход берётся у Polymarket. Старые окна не дополняются.")
         else:
             lines.append("ETH Chainlink: сбор справочных точек не подключён.")
-        if sum(impulse_spot_counts.values()):
+        if attempts or sum(impulse_spot_counts.values()):
             ws, rest, missing = (impulse_spot_counts[key] for key in ("WS","REST","missing"))
             lines.append(f"ETH импульс · новые снимки за 24 ч: WebSocket {ws}, резерв REST {rest}, "
                          f"без свежей цены {missing}. Не сделки.")
             if attempts or missing_reasons:
                 lines.append(f"  Запросов REST с новым учётом: {attempts}.")
+                if book_errors:
+                    lines.append(f"  Ошибок первого стакана после запроса REST: {book_errors}.")
                 if missing_reasons:
                     lines.append("  Причины пропусков: " + "; ".join(f"{key}: {value}" for key, value in sorted(missing_reasons.items())) + ".")
         if self.last_cycle:
             stamp = datetime.fromtimestamp(self.last_cycle, timezone.utc).strftime("%d.%m %H:%M:%S UTC")
             lines.append(f"Последний цикл: {stamp}.")
         lines += ["Пригодная пара: свежие обе стороны до и после задержки, известна комиссия. Это не исполнение.",
-                  "Журнал отдельный, хранение 14 дней. Счета, пауза и 5-минутная стратегия не меняются."]
+                  "Журнал отдельный, хранение 14 дней и до расчёта открытых позиций. Счета, пауза и 5-минутная стратегия не меняются."]
         return "\n".join(lines)

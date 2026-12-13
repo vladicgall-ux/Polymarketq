@@ -71,7 +71,7 @@ def test_duration_reaches_five_seconds_when_both_books_remain_fresh():
     w = watcher()
     w.ingest([book("u", T, .40), book("d", T, .40)], T)
     for age in (1000, 2000, 3000, 4000, 5000):
-        w.ingest(delta(T+age, ("u", "BUY", .30, 10, .40), ("d", "BUY", .30, 10, .40)), T+age)
+        w.ingest(delta(T+age, ("u", "SELL", .40, 10, .40), ("d", "SELL", .40, 10, .40)), T+age)
     w.ingest(book("d", T+5200, .70), T+5200)
     assert w.tallies["net_5000"] == 1 and w.tallies["net_max"] == 5200
 
@@ -185,3 +185,12 @@ def test_old_rollup_not_subtracted_from_new_coverage(tmp_path, monkeypatch):
     assert "покрытие 1.5 мин, переподключений 12" in report
     assert "соединение 1.0 мин, обе стороны свежие 0.5 мин; без свежей пары 0.5 мин" in report
     assert "расхождение лучшей цены: 2" in report
+
+
+def test_buy_only_messages_cannot_extend_ask_lifetime():
+    w = watcher()
+    w.ingest([book("u", T, .40), book("d", T, .40)], T)
+    for age in range(1000, 6001, 1000):
+        w.ingest(delta(T+age, ("u", "BUY", .30, 10, .40), ("d", "BUY", .30, 10, .40)), T+age)
+    assert w.tallies["covered_ms"] == w.tallies["net_max"] == 2000
+    assert w.tallies["net_5000"] == 0
