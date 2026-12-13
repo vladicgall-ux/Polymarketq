@@ -45,7 +45,7 @@ def shares(frame, side, fee, stake=STAKE):
     cash, qty = stake, 0.
     for p, depth in sorted(frame["books"][side]["asks"]):
         price = p+SLIPPAGE
-        if not 0 < price < 1 or depth <= 0:
+        if not 0 < price < 1 or not math.isfinite(depth) or depth <= 0:
             continue
         cost = price+fee_per_share(price, fee)
         n = min(depth, cash/cost)
@@ -57,8 +57,13 @@ def shares(frame, side, fee, stake=STAKE):
 
 
 def entry(start, payload, prob, stake=STAKE):
-    fee = pair15.schedule(payload["fee"])
-    first, after = payload["first"], payload.get("after")
+    fee = pair15.schedule(payload.get("fee"))
+    first, after = payload.get("first"), payload.get("after")
+    # Reject an invalid decision before counting a signal, not only before filling it.
+    if fee is None or not 0 <= prob <= 1 or not math.isfinite(stake) or stake <= 0:
+        return False, None
+    if not pair15.fresh(first, start):
+        return False, None
     choices = []
     for side, p in (("up",prob),("down",1-prob)):
         q = shares(first, side, fee, stake)

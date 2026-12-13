@@ -69,7 +69,7 @@ class Eth15Wallet:
                 reason="предыдущая позиция не рассчитана"
             else:
                 with closing(self.research.connect()) as src:
-                    forecast = self.forecast(src, start, stamp)
+                    forecast = self.forecast(src, start, stamp, exact=True)
                 if forecast:
                     market, p, payload = forecast
                     reason = "мало истории"
@@ -95,15 +95,17 @@ class Eth15Wallet:
         _, market, x, payload = found
         rows = src.execute("""SELECT m.start,m.winner,m.known_ts,s.payload FROM markets m
             JOIN snapshots s USING(asset,start) WHERE m.asset='ETH' AND m.start<? AND
-            m.winner IN ('up','down') AND m.known_ts+1<=? ORDER BY m.start,s.received_ms""",
-            (start, stamp/1000))
+            m.winner IN ('up','down') AND m.known_ts+1<=?
+            AND m.known_ts>=m.start+? AND s.received_ms<(m.start+360)*1000
+            ORDER BY m.start,s.received_ms""",
+            (start, stamp/1000, WINDOW))
         groups = {}
         for old, winner, known, raw in rows:
             groups.setdefault((old, winner, known), []).append(json.loads(raw))
         train = []
         for (old, winner, known), frames in groups.items():
             sample = u.sample(old, frames)
-            if sample and known >= old + WINDOW:
+            if sample:
                 _, m, v, _ = sample
                 train.append((known, u.lr.market_logit(m), (v[0], v[2]), winner == "up"))
         train.sort(key=lambda r: r[0])
