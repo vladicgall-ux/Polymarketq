@@ -284,7 +284,13 @@ class Research15:
             lag_active = False
             log.warning("15m lag: ledger unavailable", exc_info=True)
         late = self.late if self.late and self.late.enabled else None
-        if (lag_active or late) and 600 <= now-start < 840 and meta.get("official_threshold") is None:
+        try:
+            probe_active = (late and late.probe and 420 <= now-start < 840
+                            and await asyncio.to_thread(late.probe_collecting, now))
+        except sqlite3.Error:
+            probe_active = False
+            log.warning("Late15 TWAP: state unavailable", exc_info=True)
+        if (lag_active or late) and (420 if probe_active else 600) <= now-start < 840 and meta.get("official_threshold") is None:
             # The opening event cache may predate the official threshold publication.
             # Failure must not break the existing collector.
             try:
@@ -353,17 +359,26 @@ class Research15:
             except Exception:
                 error = "ошибка расчёта ETH15"
                 log.exception("15m: forecast failed")
-        late_plan = None
+        late_plans = {}
         if late:
-            try:
-                inputs = late.inputs(asset, start, first, meta, first=True)
-                if inputs is not None:
-                    late_plan = await asyncio.to_thread(late.prepare, asset, start, first["received_ms"], inputs)
+            # Capture both variants without yielding so they see the same stream state.
+            snapshots = {}
+            for probe in ((False, True) if probe_active else (False,)):
+                try:
+                    inputs = late.inputs(asset, start, first, meta, first=True, probe=probe)
+                    if inputs is not None:
+                        snapshots[probe] = inputs
+                except Exception:
+                    log.exception("Late15 inputs failed (probe=%s)", probe)
+            for probe, inputs in snapshots.items():
+                try:
+                    late_plans[probe] = await asyncio.to_thread(
+                        late.prepare, asset, start, first["received_ms"], inputs, probe)
                     ready_ms = math.ceil(time.time()*1000)
-            except Exception:
-                log.exception("Late15 forecast failed")
+                except Exception:
+                    log.exception("Late15 forecast failed (probe=%s)", probe)
         # A late model must not hold up the sampler or trade an old confirmation.
-        if ((plan and plan.choice) or (late_plan and late_plan[0])) and ready_ms <= first["received_ms"] + 2000:
+        if ((plan and plan.choice) or any(p[0] for p in late_plans.values())) and ready_ms <= first["received_ms"] + 2000:
             due_ms = max(first["received_ms"], ready_ms) + LAG_MS
         else:
             due_ms = first["received_ms"] + LAG_MS
@@ -375,12 +390,13 @@ class Research15:
                     second = None
             except Exception as exc:
                 error = type(exc).__name__
-        confirmation = None
-        if late_plan and late_plan[0] and second:
-            try:
-                confirmation = late.inputs(asset, start, second, meta, first=False)
-            except Exception:
-                log.exception("Late15 confirmation failed")
+        confirmations = {}
+        for probe, forecast in late_plans.items():
+            if forecast[0] and second:
+                try:
+                    confirmations[probe] = late.inputs(asset, start, second, meta, first=False, probe=probe)
+                except Exception:
+                    log.exception("Late15 confirmation failed (probe=%s)", probe)
         inserted = await asyncio.to_thread(self.save, asset, start, first["received_ms"]//60000, meta, first, second)
         if inserted and plan:
             await asyncio.to_thread(self.wallet.observe, plan, ready_ms, first, second, meta["fee"])
@@ -390,12 +406,13 @@ class Research15:
                 batch.append(observation)
             else:
                 await asyncio.to_thread(lag.observe, *observation)
-        if inserted and late_plan:
-            try:
-                await asyncio.to_thread(late.observe, asset, start, first, second, meta["fee"],
-                                        late_plan, ready_ms, confirmation)
-            except Exception:
-                log.exception("Late15 observation failed")
+        if inserted:
+            for probe, forecast in late_plans.items():
+                try:
+                    await asyncio.to_thread(late.observe, asset, start, first, second, meta["fee"],
+                                            forecast, ready_ms, confirmations.get(probe), probe)
+                except Exception:
+                    log.exception("Late15 observation failed (probe=%s)", probe)
         self.errors[asset] = error
 
     async def run(self):

@@ -68,10 +68,29 @@ class BinanceCandles:
         for old in [old for old in rows if old < cutoff]:
             del rows[old]
 
+    def seed_late_closes(self, asset, data, requested, received):
+        """Use completed minutes from an existing Binance response, never its tail."""
+        rows = self._late_closes.get(asset)
+        if rows is None or received < requested or len(data) < 2:
+            return
+        recent = data[-14:]
+        for candle, following in zip(recent, recent[1:]):
+            minute, close = candle["t"], candle["c"]
+            # The next bar proves the previous one finished at the venue.
+            if (minute % 60 == 0 and minute+60 == following["t"] and minute+60 <= requested
+                    and 0 < close < math.inf):
+                rows.setdefault(minute, (received, close))
+        for old in sorted(rows)[:-13]:
+            del rows[old]
+
     def late_sigma(self, asset, observed):
         """One-minute log-return RMS from 7 to 13 consecutive, already observed closes."""
         last = int(observed) // 60 * 60 - 60
         rows = self._late_closes.get(asset, {})
+        # Sampler runs at :00. A final kline can arrive just after the first book.
+        # For at most 3 seconds, end the contiguous series one minute earlier.
+        if observed-(last+60) < 3 and (last not in rows or rows[last][0] > observed):
+            last -= 60
         prices = []
         for minute in range(last, last - 13 * 60, -60):
             row = rows.get(minute)
@@ -276,7 +295,10 @@ class PriceFeed:
                 if data:
                     self._cache[asset] = (time.time(), data, True)
                     if self.stream:
-                        current_minute = int(time.time()) // 60 * 60
+                        received = time.time()
+                        if isinstance(self.stream, BinanceCandles):
+                            self.stream.seed_late_closes(asset, data, now, received)
+                        current_minute = int(received) // 60 * 60
                         history = [candle for candle in data if candle["t"] < current_minute]
                         streamed = self.stream.merge(asset, history, time.time())
                         if streamed and len(streamed) >= 12:

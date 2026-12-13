@@ -12,6 +12,8 @@ MODELS = ("Поток", "Поток + второй актив")
 STAKE, INITIAL = 9., 300.
 DAY = 86400
 EDGE, MIN_P = .05, .85
+PROBE, PROBE_MIN = 2, .60
+PROBE_NAME = "TWAP без фильтра объёма · 60%"
 
 
 @dataclass(frozen=True)
@@ -23,10 +25,10 @@ class Evidence:
     watch: bool
     qty: float
     oracle_ts: float
-    spot_ts: float
+    spot_ts: float | None
 
 
-def evidence(asset, start, frame, threshold, fee, sigma, twap, flow, other):
+def evidence(asset, start, frame, threshold, fee, sigma, twap, flow, other, *, probe=False):
     stamp = frame["received_ms"]/1000
     if not threshold or not math.isfinite(threshold) or threshold <= 0:
         return None, "нет официального порога"
@@ -34,20 +36,21 @@ def evidence(asset, start, frame, threshold, fee, sigma, twap, flow, other):
     if not tick or not 0 <= stamp-tick[0] <= 2 or not 0 < tick[1] < math.inf:
         return None, "нет свежего TWAP"
     spot = frame.get("reference_spot")
-    if (not spot or spot.get("source") != "Binance aggTrade" or not 0 <= stamp-spot["ts"] <= 2
+    if not probe and (not spot or spot.get("source") != "Binance aggTrade" or not 0 <= stamp-spot["ts"] <= 2
             or not 0 < spot["price"] < math.inf):
         return None, "нет свежей цены Binance"
-    if not flow:
+    if not probe and not flow:
         return None, "неполный поток сделок Binance 10 с"
-    if not sigma:
+    if not sigma or not 0 < sigma < math.inf:
         return None, "прогрев волатильности"
     if not fee or not pair15.fresh(frame, start):
         return None, "стаканы или комиссия"
     distance = math.log(tick[1]/threshold)
     sign = 1 if distance > 0 else -1
     side = "up" if sign == 1 else "down"
-    if (distance == 0 or sign*(spot["price"]-threshold) <= 0
-            or sign*flow[0] <= 0 or sign*flow[1] < .10):
+    if distance == 0:
+        return None, "TWAP на пороге"
+    if not probe and (sign*(spot["price"]-threshold) <= 0 or sign*flow[0] <= 0 or sign*flow[1] < .10):
         return None, "нет согласия цены и объёма"
     cross = bool(other and sign*other[0] > 0 and sign*other[1] >= .10)
     # Heuristic diffusion score, calibrated on resolved forward observations only.
@@ -78,16 +81,16 @@ def evidence(asset, start, frame, threshold, fee, sigma, twap, flow, other):
         fill = simulate_buy(asks, STAKE, 0, .02, fee)
         if not fill:
             return None, "недостаточно глубины"
-    return Evidence(side, raw, cross, fill["break_even"], watch, fill["shares"], tick[0], spot["ts"]), None
+    return Evidence(side, raw, cross, fill["break_even"], watch, fill["shares"], tick[0], None if probe else spot["ts"]), None
 
 
 class Late15:
-    def __init__(self, research, pressure, sigma, *, enabled=True):
+    def __init__(self, research, pressure, sigma, *, enabled=True, probe=False):
         self.research, self.pressure, self.sigma = research, pressure, sigma
         self.enabled = enabled
+        self.probe = probe
 
-    @staticmethod
-    def setup(db):
+    def setup(self, db):
         db.executescript("""
             CREATE TABLE IF NOT EXISTS late15 (
                 model INT, asset TEXT, start INT, signal_ms INT, fill_ms INT, side TEXT,
@@ -103,6 +106,43 @@ class Late15:
             CREATE TABLE IF NOT EXISTS late15_checks(
                 asset TEXT, stamp INT, reason TEXT, PRIMARY KEY(asset,stamp));
         """)
+
+        if self.probe:
+            db.execute("INSERT OR IGNORE INTO late15_cash VALUES(?,?)", (PROBE, INITIAL))
+            db.execute("""CREATE TABLE IF NOT EXISTS late15_probe_checks(
+                asset TEXT, stamp INT, reason TEXT, PRIMARY KEY(asset,stamp))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS late15_probe_control (
+                id INTEGER PRIMARY KEY CHECK(id=1), started_ms INTEGER NOT NULL)""")
+            db.execute("INSERT OR IGNORE INTO late15_probe_control VALUES(1,0)")
+
+    @staticmethod
+    def probe_started_ms(db):
+        row = db.execute("SELECT started_ms FROM late15_probe_control WHERE id=1").fetchone()
+        return row[0] if row else 0
+
+    def probe_collecting(self, now):
+        if not self.probe or not self.research.path.exists():
+            return False
+        with closing(self.research.connect()) as db, db:
+            db.execute("BEGIN")
+            since = self.probe_started_ms(db)
+            return bool(since and since <= now*1000 and self.can_enter(db, now*1000))
+
+    def toggle_probe(self, start):
+        if not self.probe or not self.research.path.exists():
+            return "TWAP PAPER недоступен."
+        with closing(self.research.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='late15_probe_control'").fetchone():
+                return "TWAP PAPER: ждём запуска журнала 15m."
+            now = time.time_ns() // 1_000_000 + 1
+            if start and not self.can_enter(db, now):
+                return "TWAP PAPER: сначала нужен работающий Late15 с подключённым TWAP."
+            if start != bool(self.probe_started_ms(db)):
+                db.execute("UPDATE late15_probe_control SET started_ms=? WHERE id=1",
+                           (now if start else 0,))
+        return ("TWAP PAPER включён на отдельном виртуальном счёте." if start
+                else "TWAP PAPER остановлен. Уже открытые позиции будут рассчитаны.")
 
     @staticmethod
     def started_ms(db):
@@ -124,8 +164,11 @@ class Late15:
             if start != bool(self.started_ms(db)):
                 db.execute("UPDATE late15_control SET started_ms=? WHERE id=1",
                            (time.time_ns() // 1_000_000 + 1 if start else 0,))
+            if not start and self.probe and db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='late15_probe_control'").fetchone():
+                db.execute("UPDATE late15_probe_control SET started_ms=0 WHERE id=1")
         if start:
-            return "Late15 PAPER включён для двух виртуальных счетов. Пауза основного бота не менялась."
+            return "Late15 PAPER включён для двух исходных счетов. Пауза основного бота не менялась."
         return "Late15 PAPER остановлен. Новых входов не будет, открытые позиции будут рассчитаны."
 
     def can_enter(self, db, stamp):
@@ -133,16 +176,17 @@ class Late15:
         return bool(self.enabled and self.research.enabled and self.research.twap_tick
                     and since and since <= stamp)
 
-    def inputs(self, asset, start, frame, meta, *, first):
+    def inputs(self, asset, start, frame, meta, *, first, probe=False):
         """Capture only inputs known by the decision snapshot."""
         stamp = frame["received_ms"]/1000
-        if first and not 600 <= stamp-start <= 780:
+        if first and not (420 if probe else 600) <= stamp-start <= 780:
             return None
         twap = self.research.twap_tick
         other = "ETH" if asset == "BTC" else "BTC"
         return evidence(asset, start, frame, meta.get("official_threshold"), pair15.schedule(meta["fee"]),
                         self.sigma(asset, stamp), twap(asset, start, stamp) if twap else None,
-                        self.pressure(asset, stamp), self.pressure(other, stamp))
+                        None if probe else self.pressure(asset, stamp),
+                        None if probe else self.pressure(other, stamp), probe=probe)
 
     @staticmethod
     def calibrate(db, model, asset, raw, stamp):
@@ -154,7 +198,7 @@ class Late15:
             (model, asset, stamp//1000, bucket/20, (bucket+1)/20)).fetchone()
         return (wins+20*raw)/(n+20)
 
-    def prepare(self, asset, start, stamp, inputs):
+    def prepare(self, asset, start, stamp, inputs, probe=False):
         signal, reason = inputs
         if not signal:
             return None, {}, reason
@@ -162,11 +206,13 @@ class Late15:
             db.execute("BEGIN")
             if not self.can_enter(db, stamp):
                 return None, {}, "Late15 PAPER остановлен"
-            predictions = {i:self.calibrate(db, i, asset, signal.raw, stamp)
-                           for i in range(len(MODELS)) if not i or signal.cross}
+            if probe and not 0 < self.probe_started_ms(db) <= stamp:
+                return None, {}, "TWAP PAPER остановлен"
+            models = (PROBE,) if probe else ((0, 1) if signal.cross else (0,))
+            predictions = {i:self.calibrate(db, i, asset, signal.raw, stamp) for i in models}
         return signal, predictions, None
 
-    def observe(self, asset, start, first, after, fee, plan, ready, confirmation):
+    def observe(self, asset, start, first, after, fee, plan, ready, confirmation, probe=False):
         signal, predictions, reason = plan
         stamp = first["received_ms"]
         second, why = confirmation or (None, "нет повторного снимка")
@@ -180,27 +226,34 @@ class Late15:
             elif not second:
                 reason = why
             elif (second.side != signal.side or second.oracle_ts <= signal.oracle_ts
-                  or second.spot_ts <= signal.spot_ts or second.quote > signal.quote+.02+1e-12):
+                  or (not probe and second.spot_ts <= signal.spot_ts)
+                  or second.quote > signal.quote+.02+1e-12):
                 reason = "не подтверждено через 5 с"
         with closing(self.research.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             # Serialize stop/start and the debit; a pre-start snapshot never opens a position.
             if reason is None and not self.can_enter(db, stamp):
                 reason = "Late15 PAPER остановлен"
+            if reason is None and probe and not 0 < self.probe_started_ms(db) <= stamp:
+                reason = "TWAP PAPER остановлен"
             if reason is None:
                 outcomes = []
                 for i, p in predictions.items():
-                    if i and not second.cross:
+                    if i == 1 and not second.cross:
                         continue
                     if signal.watch or second.watch:
                         status = "watch"
-                    elif (min(p, second.raw) < MIN_P or
+                    elif (min(p, second.raw) < (PROBE_MIN if probe else MIN_P) or
                           min(p-signal.quote, p-second.quote, second.raw-second.quote) < EDGE):
                         status = "filter"
                     elif db.execute("SELECT cash FROM late15_cash WHERE model=?", (i,)).fetchone()[0] < STAKE:
                         status = "cash"
                     else:
                         status = "paper"
+                    if probe and status == "paper":
+                        # Only unfilled, unresolved forecasts may yield to a later qualifying minute.
+                        db.execute("""DELETE FROM late15 WHERE model=? AND asset=? AND start=?
+                                   AND status='filter' AND known IS NULL""", (PROBE,asset,start))
                     inserted = db.execute("""INSERT OR IGNORE INTO late15
                         (model,asset,start,signal_ms,fill_ms,side,raw,probability,quote,qty,status,watch)
                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -212,8 +265,9 @@ class Late15:
                             db.execute("UPDATE late15_cash SET cash=cash-? WHERE model=?", (STAKE,i))
                 reason = {"paper":"вход", "watch":"наблюдение 70–75¢", "filter":"низкая оценка",
                           "cash":"нет средств", None:"уже учтено"}.get("paper" if "paper" in outcomes else next(iter(outcomes),None))
-            db.execute("INSERT OR IGNORE INTO late15_checks VALUES(?,?,?)", (asset,stamp//1000,reason))
-            db.execute("DELETE FROM late15_checks WHERE stamp<?", (stamp//1000-7*DAY,))
+            table = "late15_probe_checks" if probe else "late15_checks"
+            db.execute(f"INSERT OR IGNORE INTO {table} VALUES(?,?,?)", (asset,stamp//1000,reason))
+            db.execute(f"DELETE FROM {table} WHERE stamp<?", (stamp//1000-7*DAY,))
 
     def open_markets(self):
         with closing(self.research.connect()) as db:
@@ -249,7 +303,15 @@ class Late15:
                 lines.append("Нет подключения TWAP Chainlink. Входы заблокированы.")
             else:
                 lines.append("Late15 PAPER включён. Стоп: /late15_stop.")
-            for i, name in enumerate(MODELS):
+            models = list(enumerate(MODELS))
+            has_probe = self.probe and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='late15_probe_control'").fetchone()
+            probe_since = self.probe_started_ms(db) if has_probe else 0
+            if has_probe:
+                lines.append("Отдельный TWAP PAPER включён. Стоп: /late15_twap_stop." if probe_since
+                             else "Отдельный TWAP PAPER выключен. Старт: /late15_twap_start.")
+                models.append((PROBE, PROBE_NAME))
+            for i, name in models:
                 cash = db.execute("SELECT cash FROM late15_cash WHERE model=?", (i,)).fetchone()[0]
                 opened = db.execute("""SELECT COUNT(*) FROM late15 WHERE model=? AND status='paper'
                                        AND known IS NULL""", (i,)).fetchone()[0]
@@ -298,7 +360,20 @@ class Late15:
                 else:
                     lines.append("Плюс устойчив к удалению лучшей сделки." if total > 0 and total-best > 0
                                  else "Плюс без лучшей сделки не подтверждён.")
-            lines.append("\nЗа 24 ч, замеры по двум моделям вместе")
+            if probe_since:
+                lines.append("\nОбщий период с запуска TWAP PAPER · закрытые входы")
+                for i, name in models:
+                    count, wins, total = db.execute("""SELECT COUNT(*), COALESCE(SUM(won),0),
+                        COALESCE(SUM(qty*won-?),0) FROM late15 WHERE model=? AND status='paper'
+                        AND signal_ms>=? AND known<=?""", (STAKE,i,probe_since,now)).fetchone()
+                    roi = f"ROI {total/(count*STAKE):+.2%}" if count else "ROI не измерен"
+                    lines.append(f"{name}: {count} входов · побед {wins} · ${total:+.2f} · {roi}")
+            if has_probe:
+                lines.append("\nTWAP · за 24 ч · отдельные замеры")
+                lines.extend(f"{reason} · {count}" for reason,count in db.execute("""
+                    SELECT reason,COUNT(*) FROM late15_probe_checks WHERE stamp>=?
+                    GROUP BY reason ORDER BY COUNT(*) DESC LIMIT 10""", (now-DAY,)))
+            lines.append("\nПоток · за 24 ч · обе исходные модели")
             lines.extend(f"{reason} · {count}" for reason,count in db.execute("""
                 SELECT reason,COUNT(*) FROM late15_checks WHERE stamp>=?
                 GROUP BY reason ORDER BY COUNT(*) DESC LIMIT 8""", (now-DAY,)))

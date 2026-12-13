@@ -320,3 +320,184 @@ def test_report_splits_missing_spot_from_missing_flow(tmp_path, monkeypatch, wit
     sample(research, monkeypatch, mutate=mutate)
     assert reason in research.late.report(START+601)
     assert not research.late.open_markets()
+
+
+def test_minute_boundary_is_grace_only_for_last_candle(monkeypatch):
+    stream = BinanceCandles()
+    for i in range(10):
+        ingest_close(stream, START+i*60, 100+i, monkeypatch)
+    expected = stream.late_sigma("BTC", START+659)
+    assert expected is not None
+    # The latest final message arrives later. It cannot change a past signal.
+    assert stream.late_sigma("BTC", START+660.2) == expected
+    assert stream.late_sigma("BTC", START+663) is None
+    ingest_close(stream, START+600, 150, monkeypatch, delay=4)
+    assert stream.late_sigma("BTC", START+660.2) == expected
+    assert stream.late_sigma("BTC", START+665) > expected
+    del stream._late_closes["BTC"][START+540]
+    assert stream.late_sigma("BTC", START+660.2) is None
+
+
+def test_rest_seed_at_real_pricefeed_entry_point_without_extra_requests(monkeypatch):
+    from app.feeds import PriceFeed
+    stream = BinanceCandles()
+    now = START+1201
+    monkeypatch.setattr(r.time,"time",lambda:now)
+    rows = [[(START+i*60)*1000, "100", 0, 0, 100+i] for i in range(21)]
+    rows[-1][4] = "99999"
+    client = SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(
+        raise_for_status=lambda:None,json=lambda:rows)))
+    asyncio.run(PriceFeed(client,stream=stream).klines("BTC"))
+    assert client.get.await_count == 1
+    assert stream.late_sigma("BTC", now-.1) is None
+    assert 0 < stream.late_sigma("BTC", now) < .01
+    assert len(stream._late_closes["BTC"]) == 13
+    assert START+1200 not in stream._late_closes["BTC"]
+    assert stream.late_sigma("ETH",now) is None
+
+
+def probe_setup(tmp_path, *, active=True):
+    db,research = setup(tmp_path,active=active)
+    # Upgrade an already initialized two-account database without resetting it.
+    research.late = late.Late15(research,lambda a,t:None,lambda a,t:.0006,probe=True)
+    research.twap_tick = lambda asset,start,t: {"decision":(t-.1,100.07)}
+    research.setup()
+    if active:
+        assert "включён" in research.late.toggle_probe(True)
+    return db,research
+
+
+def probe_sample(research, monkeypatch, elapsed=420, ask=.50, change=None):
+    now = START+elapsed
+    first, after = frame(now,ask),frame(now+6,ask)
+    first["reference_spot"] = after["reference_spot"] = None
+    if change:
+        change(first,after)
+    research.get_meta = AsyncMock(return_value={
+        "official_threshold":100.,"fee":FEE,"source":"test","closed":False})
+    research.frame = AsyncMock(side_effect=[first,after])
+    monkeypatch.setattr(r.asyncio,"sleep",AsyncMock())
+    monkeypatch.setattr(r.time,"time",lambda:now)
+    asyncio.run(research.sample(None,"BTC",now))
+    assert research.frame.await_count == 2
+
+
+def test_probe_debits_once_pays_once_and_appears_in_telegram(tmp_path,monkeypatch):
+    db,research = probe_setup(tmp_path)
+    db.pause(True)
+    probe_sample(research,monkeypatch)
+    probe_sample(research,monkeypatch,600)
+    research.setup()
+    with closing(research.connect()) as src:
+        assert src.execute("SELECT cash FROM late15_cash ORDER BY model").fetchall() == [(300.,),(300.,),(291.,)]
+        model,p,qty = src.execute("SELECT model,probability,qty FROM late15").fetchone()
+        assert model == 2 and .60 <= p < .85
+        assert qty == pytest.approx(9/(.52+.05*.52*.48))
+    research.update_result("BTC",START,"up",START+901)
+    research.late.settle(START+900)
+    assert research.late.open_markets()
+    research.late.settle(START+901)
+    research.late.settle(START+901)
+    with closing(research.connect()) as src:
+        assert src.execute("SELECT cash FROM late15_cash WHERE model=2").fetchone()[0] == pytest.approx(291+qty)
+    assert db.state()["balance"] == 300 and db.state()["paused"]
+    monkeypatch.setattr(r.time,"time",lambda:START+903)
+    async def report():
+        monkeypatch.setattr(config,"TOKEN","123456:example")
+        ui = TelegramUI(db,Settings(db),Runtime())
+        ui.research15 = research
+        handler = next(h.callback for h in ui.dp.message.handlers if h.callback.__name__=="late15_report")
+        m = SimpleNamespace(answer=AsyncMock())
+        try:
+            await handler(m)
+            output = m.answer.await_args.args[0]
+            assert late.PROBE_NAME in output and "Побед 1 из 1" in output
+            assert "нет свежей цены Binance" in output and "вход · 1" in output
+            assert len(output) < 4096
+        finally:
+            await ui.bot.session.close()
+    asyncio.run(report())
+
+
+def test_probe_filter_can_retry_until_entry_and_loss_is_real(tmp_path,monkeypatch):
+    _,research = probe_setup(tmp_path)
+    probe_sample(research,monkeypatch,420,ask=.64)
+    with closing(research.connect()) as db:
+        assert db.execute("SELECT status FROM late15").fetchone() == ("filter",)
+    probe_sample(research,monkeypatch,480,ask=.48)
+    probe_sample(research,monkeypatch,540,ask=.22)
+    research.update_result("BTC",START,"down",START+901)
+    research.late.settle(START+901)
+    with closing(research.connect()) as db:
+        assert db.execute("SELECT status,signal_ms,won FROM late15").fetchall() == [
+            ("paper",(START+480)*1000,0)]
+    assert "ROI на оборот -100.00%" in research.late.report(START+902)
+
+
+@pytest.mark.parametrize("reason",["stopped","early","late","missing","future","sigma","stamp",
+                                   "thin","fee","spread","tail","reversal","low","watch","zero"])
+def test_probe_keeps_execution_guards(tmp_path,monkeypatch,reason):
+    _,research = probe_setup(tmp_path,active=reason!="stopped")
+    if reason == "sigma":
+        research.late.sigma = lambda a,t:None
+    def twap(a,s,t):
+        price = {"low":100.001,"zero":100.0}.get(reason,101.)
+        if reason == "reversal" and t>=s+425:
+            price = 99.
+        return {"decision":None if reason=="missing" else (t+(1 if reason=="future" else -.1),price)}
+    research.twap_tick = twap
+    def change(first,after):
+        if reason=="stamp":
+            after["books"]["down"]["stamp_ms"] -= 3000
+        if reason=="thin":
+            after["books"]["up"]["asks"] = [(.5,.2)]
+        if reason=="fee":
+            after["books"]["up"].update(asks=[(.67,100)], bids=[(.66,100)])
+        if reason=="spread":
+            after["books"]["down"]["bids"] = [(.01,100)]
+        if reason=="tail":
+            after["books"]["up"]["asks"] = [(.50,16),(.72,100)]
+    probe_sample(research,monkeypatch,{"early":360,"late":780}.get(reason,420),
+                 ask=.69 if reason=="watch" else .50,change=change)
+    with closing(research.connect()) as db:
+        assert db.execute("SELECT SUM(cash) FROM late15_cash").fetchone()[0] == 900
+        assert not db.execute("SELECT 1 FROM late15 WHERE status='paper'").fetchone()
+        if reason in ("watch","tail"):
+            assert db.execute("SELECT status FROM late15 WHERE model=2").fetchone() == ("watch",)
+
+
+def test_probe_upgrade_defaults_off_and_never_touches_existing_cash(tmp_path, monkeypatch):
+    main, research = setup(tmp_path)
+    main.pause(True)
+    with closing(research.connect()) as db, db:
+        db.execute("UPDATE late15_cash SET cash=271 WHERE model=0")
+    research.late = late.Late15(research, lambda a,t:None, lambda a,t:.0006, probe=True)
+    research.twap_tick = lambda asset,start,t: {"decision":(t-.1,100.07)}
+    research.setup()
+    probe_sample(research, monkeypatch)
+    assert "Отдельный TWAP PAPER выключен" in research.late.report(START+425)
+    with closing(research.connect()) as db:
+        assert db.execute("SELECT cash FROM late15_cash ORDER BY model").fetchall() == [
+            (271.,),(300.,),(300.,)]
+    assert "включён" in research.late.toggle_probe(True)
+    assert "Общий период с запуска TWAP PAPER" in research.late.report(START+425)
+    probe_sample(research, monkeypatch, 480)
+    research.late.toggle(False)
+    research.late.toggle(True)
+    assert "Отдельный TWAP PAPER выключен" in research.late.report(START+482)
+    assert research.late.open_markets() == [("BTC",START)]
+    assert main.state()["paused"] and main.state()["balance"] == 300
+
+
+def test_probe_stop_mid_confirmation_leaves_control_running(tmp_path, monkeypatch):
+    _, research = probe_setup(tmp_path)
+    observe = research.late.observe
+    def stop_before_debit(*args):
+        research.late.toggle_probe(False)
+        return observe(*args)
+    monkeypatch.setattr(research.late,"observe",stop_before_debit)
+    probe_sample(research, monkeypatch)
+    with closing(research.connect()) as db:
+        assert research.late.started_ms(db)
+        assert not research.late.probe_started_ms(db)
+        assert db.execute("SELECT cash FROM late15_cash WHERE model=2").fetchone() == (300.,)
