@@ -1,4 +1,5 @@
 """Separate, read-only prospective research for BTC/ETH market probabilities."""
+from itertools import groupby
 from datetime import datetime, timezone
 
 from . import config, edge, oracle_learning as lr, paper_combo, paper_signal
@@ -132,9 +133,12 @@ def report(path, now):
     end = (FORWARD + shift) // day * day - shift
     start = end - 3 * day
     split = end - day
-    windows = {asset: [] for asset in paper_combo.ASSETS}
-    for asset, window in paper_combo._windows(path, now, max_windows=7*288+1):
-        windows[asset].append(window)
+    source = paper_combo._windows(path, now, max_windows=7*288+1)
+    by_asset = {}
+    for asset, group in groupby(source, key=lambda item: item[0]):
+        selected = by_asset.setdefault(asset, [])
+        for window, i, offset, x, market, won in samples(w for _, w in group):
+            selected.append((edge.replay_window(window, i), 0, offset, x, market, won))
     lines = [
         "BTC + ETH · два новых кандидата · PAPER",
         "База: две свежие котировки. Кандидаты проверяют, смещены ли вероятности стакана и помогает ли их раннее изменение.",
@@ -143,7 +147,7 @@ def report(path, now):
     ]
     stamp = datetime.fromtimestamp(FORWARD, timezone.utc).strftime("%d.%m %H:%M UTC")
     for asset in paper_combo.ASSETS:
-        data = list(samples(windows[asset]))
+        data = by_asset.get(asset, [])
         lines.append(f"{asset} · история: обучение 05–06.12, проверка 07.12 (ориентир)")
         lines += lines_for(training(data, start, split), [s for s in data if split <= opens(s) < end],
                            forward=False)

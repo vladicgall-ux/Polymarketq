@@ -90,8 +90,14 @@ class EthWallet:
                                 f"(SELECT 1 FROM {self._windows} WHERE status='OPEN')").fetchone()
             if session is None:
                 return
-            if (self.band and session["active"] and window_start >= session["starts"] and 60 <= elapsed <= LAST_TICK_FOR_ENTRY
-                    and not c.execute(f"SELECT 1 FROM {self._windows} WHERE window_end=?", (end,)).fetchone()):
+            # Avoid BEGIN IMMEDIATE for idle/already decided ticks. An earlier open
+            # position still needs settlement even while the wallet is stopped.
+            decided = c.execute(f"SELECT 1 FROM {self._windows} WHERE window_end=?", (end,)).fetchone()
+            idle = decided or not session["active"] or window_start < session["starts"] or elapsed < 60
+            if idle and not c.execute(f"SELECT 1 FROM {self._windows} WHERE status='OPEN' AND window_end<=?",
+                                      (int(now),)).fetchone():
+                return
+            if self.band and not idle and elapsed <= LAST_TICK_FOR_ENTRY:
                 snap = flow_learning.btc_snapshot(_journal_rows(c, end, now))
                 if snap is not None:
                     _, row, _, _ = snap
@@ -308,15 +314,21 @@ def _journal_rows(c, end, now):
 
 def _training_rows(c, stamp, exclude_slug=""):
     samples = []
-    for window in paper_learning.windows_for(c, "ETH", stamp // 1000 - 1):
-        found = flow_learning.btc_snapshot(window)
+    now = stamp // 1000 - 1
+    journal = edge.Journal(c, "ETH", now - 7*86400, now, paper_learning.MAX_WINDOWS, settled_only=True)
+    for key in sorted(journal.keys, key=lambda k: (k["known_ts"], k["slug"]), reverse=True):
+        if key["slug"] == exclude_slug:
+            continue
+        found = flow_learning.btc_snapshot(journal.rows(key))
         if found is None:
             continue
         _, row, market, features = found
         if row["observed_ms"] < stamp and row["slug"] != exclude_slug:
             samples.append((row["known_ts"], row["slug"], oracle_learning.market_logit(market),
                             features[:4], row["winner"].lower() == "up"))
-    return [row[2:] for row in sorted(samples)[-oracle_learning.TRAIN_LIMIT:]]
+            if len(samples) == oracle_learning.TRAIN_LIMIT:
+                break
+    return [row[2:] for row in reversed(samples)]
 
 
 def _utc(ts):

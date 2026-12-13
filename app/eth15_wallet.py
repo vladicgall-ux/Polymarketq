@@ -91,6 +91,7 @@ class Eth15Wallet:
             return Plan(*args, "нет свежей пары стаканов")
         current = {"fee": fee, "first": first}
         with closing(self.research.connect()) as src:
+            src.execute("BEGIN")
             forecast = self.forecast(src, start, stamp, exact=True, current=current)
         if not forecast:
             return Plan(*args, "нет пригодного снимка")
@@ -151,23 +152,25 @@ class Eth15Wallet:
         if not found or (exact and found[0] != stamp):
             return None
         _, market, x, payload = found
-        rows = src.execute("""SELECT m.start,m.winner,m.known_ts,s.payload FROM markets m
-            JOIN snapshots s USING(asset,start) WHERE m.asset='ETH' AND m.start<? AND
-            m.winner IN ('up','down') AND m.known_ts+1<=?
-            AND m.known_ts>=m.start+? AND s.received_ms >= (m.start+?)*1000 AND s.received_ms<(m.start+360)*1000
-            ORDER BY m.start,s.received_ms""",
-            (start, stamp/1000, WINDOW, 300 if book_only else 0))
-        groups = {}
-        for old, winner, known, raw in rows:
-            groups.setdefault((old, winner, known), []).append(json.loads(raw))
+        # Order light market keys first. Invalid samples must not consume the limit.
+        keys = src.execute("""SELECT start,winner FROM markets
+            WHERE asset='ETH' AND start<? AND winner IN ('up','down')
+              AND known_ts+1<=? AND known_ts>=start+?
+            ORDER BY known_ts DESC,start DESC""", (start, stamp/1000, WINDOW))
         train = []
-        for (old, winner, known), frames in groups.items():
-            sample = sampler(old, frames)
+        for old, winner in keys:
+            rows = src.execute("""SELECT payload FROM snapshots
+                WHERE asset='ETH' AND start=? AND received_ms>=? AND received_ms<?
+                ORDER BY received_ms,minute""",
+                (old, (old+(300 if book_only else 0))*1000, (old+360)*1000))
+            sample = sampler(old, (json.loads(row[0]) for row in rows))
             if sample:
                 _, m, v, _ = sample
-                train.append((known, u.lr.market_logit(m), (v[0], v[-1]), winner == "up"))
-        train.sort(key=lambda r: r[0])
-        weights = u.lr.fit([r[1:] for r in train[-u.lr.TRAIN_LIMIT:]])
+                train.append((u.lr.market_logit(m), (v[0], v[-1]), winner == "up"))
+                if len(train) == u.lr.TRAIN_LIMIT:
+                    break
+        train.reverse()
+        weights = u.lr.fit(train)
         p = None if weights is None else u.lr.predict(u.lr.market_logit(market), (x[0], x[-1]), weights)
         return market, p, payload
 

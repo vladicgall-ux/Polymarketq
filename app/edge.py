@@ -5,7 +5,6 @@ import random
 import sqlite3
 from collections import defaultdict
 from contextlib import closing
-from itertools import groupby
 from pathlib import Path
 
 from .config import WINDOW_SECONDS
@@ -51,9 +50,11 @@ def fit(rows):
     for row in rows:
         groups[min(int(row["p_up"] * 5), 4)].append(row["winner"] == "Up")
 
+    totals = [(sum(groups[i]), len(groups[i])) for i in range(5)]
+
     def adjusted(prob):
-        outcomes = groups[min(int(prob * 5), 4)]
-        return (sum(outcomes) + 20 * prob) / (len(outcomes) + 20)
+        wins, count = totals[min(int(prob * 5), 4)]
+        return (wins + 20 * prob) / (count + 20)
 
     return adjusted
 
@@ -166,19 +167,28 @@ def replay_fill(window, signal_index, side, probability, delay, adverse, *, stri
 
 def evaluate(windows, *, on_strict_miss=None):
     # Split by whole market windows, ordered in time, not by individual snapshots.
-    windows = sorted((w for w in windows if w), key=lambda w: (w[0]["end_ts"], w[0]["slug"]))
-    cut = len(windows) * 3 // 5
-    validation = windows[cut:]
-    if not validation:
-        return None
-    cutoff = validation[0][0]["end_ts"] - WINDOW_SECONDS
+    if isinstance(windows, Journal):
+        cut = len(windows) * 3 // 5
+        if not windows:
+            return None
+        cutoff = windows.keys[cut]["end_ts"] - WINDOW_SECONDS
+        training = (windows.rows(key) for key in windows.keys[:cut] if key["known_ts"] < cutoff)
+        validation = (list(windows.rows(key)) for key in windows.keys[cut:])
+    else:
+        windows = sorted((w for w in windows if w), key=lambda w: (w[0]["end_ts"], w[0]["slug"]))
+        if not windows:
+            return None
+        cut = len(windows) * 3 // 5
+        cutoff = windows[cut][0]["end_ts"] - WINDOW_SECONDS
+        training, validation = windows[:cut], windows[cut:]
+    n_validation = len(windows) - cut
     train = []
-    for window in windows[:cut]:
+    for window in training:
         row = next((r for r in window if usable(r)), None)
         if row and row["known_ts"] < cutoff:
-            train.append(row)
-    if len(train) < MIN_TRAIN or len(validation) < MIN_TEST:
-        return {"train": len(train), "validation": len(validation)}
+            train.append({"p_up": row["p_up"], "winner": row["winner"]})
+    if len(train) < MIN_TRAIN or n_validation < MIN_TEST:
+        return {"train": len(train), "validation": n_validation}
 
     adjusted = fit(train)
     p_losses = []
@@ -228,7 +238,7 @@ def evaluate(windows, *, on_strict_miss=None):
                         records[scenario].append((row["known_ts"], row["slug"], pnl))
                 break
 
-    return {"train": len(train), "validation": len(validation), "fresh": fresh_windows,
+    return {"train": len(train), "validation": n_validation, "fresh": fresh_windows,
             "brier": [sum(column) / len(p_losses) for column in zip(*p_losses)],
             "paired": len(p_losses), "scores": scores, "signals": signals, "events": events,
             "strict_scores": strict_scores, "strict_signals": strict_signals}
@@ -260,19 +270,52 @@ def edge_verdict(records, interval):
     return "эдж не подтверждён"
 
 
+class Journal:
+    """Only keys live for the full scan. Read one market via the slug index."""
+    def __init__(self, db, asset, since, now, limit, *, settled_only=False):
+        self.db = db
+        filters = " AND o.known_ts>=o.end_ts AND lower(o.winner) IN ('up','down')" if settled_only else ""
+        self.keys = list(db.execute("""
+            SELECT o.slug,o.end_ts,o.winner,o.known_ts FROM market_log_outcomes o
+            WHERE o.end_ts>=? AND o.known_ts<=? AND EXISTS
+            (SELECT 1 FROM market_log f WHERE f.slug=o.slug AND f.asset=?)""" +
+            filters + " ORDER BY o.end_ts DESC,o.slug LIMIT ?", (since, now, asset, limit)))
+        self.keys.sort(key=lambda k: (k["end_ts"], k["slug"]))
+
+    def __len__(self):
+        return len(self.keys)
+
+    def rows(self, key):
+        for row in self.db.execute("SELECT * FROM market_log WHERE slug=? ORDER BY observed_ms",
+                                   (key["slug"],)):
+            data = dict(row)
+            data["features"] = json.loads(data.pop("snapshot"))
+            data.update(winner=key["winner"], known_ts=key["known_ts"])
+            yield data
+
+    def __iter__(self):
+        for key in self.keys:
+            window = list(self.rows(key))
+            if window:
+                yield window
+
+
 def load_windows(db, now, asset):
-    rows = db.execute(
-        "WITH recent AS (SELECT o.* FROM market_log_outcomes o JOIN market_log f "
-        "ON f.slug=o.slug AND f.asset=? WHERE o.end_ts>=? AND o.known_ts<=? "
-        "GROUP BY o.slug ORDER BY o.end_ts DESC, o.slug LIMIT ?) "
-        "SELECT l.*, r.winner, r.known_ts FROM recent r JOIN market_log l ON l.slug=r.slug "
-        "ORDER BY l.end_ts, l.slug, l.observed_ms",
-        (asset, now - LOOKBACK_DAYS * 86400, now, MAX_WINDOWS),
-    )
-    windows = []
-    for _, group in groupby(rows, key=lambda row: row["slug"]):
-        windows.append([{**dict(row), "features": json.loads(row["snapshot"])} for row in group])
-    return windows
+    return Journal(db, asset, now - LOOKBACK_DAYS * 86400, now, MAX_WINDOWS)
+
+
+def replay_window(window, index):
+    """Keep the original first quote at each tested delay, even if it is unusable."""
+    signal = window[index]
+    kept = [signal]
+    cursor = index + 1
+    for delay in sorted({s[0] for s in EDGE_SCENARIOS if s[0]}):
+        target = signal["observed_ms"] + delay*1000
+        while cursor < len(window) and window[cursor]["observed_ms"] < target:
+            cursor += 1
+        if cursor < len(window) and window[cursor] is not kept[-1]:
+            kept.append(window[cursor])
+    return kept
 
 
 def report(db_path, now, assets):

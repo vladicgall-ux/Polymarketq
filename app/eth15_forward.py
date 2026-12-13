@@ -1,8 +1,6 @@
 """Read-only, predeclared ETH 15m PAPER comparison."""
-from collections import defaultdict
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
-import json
 from pathlib import Path
 import sqlite3
 import time
@@ -17,12 +15,10 @@ VARIANTS = ("Стакан", "Прежняя модель", "Стакан + 25% �
 
 def evaluate(samples, cutoff=START):
     results = [{"scores": [], "signals": 0, "fills": []} for _ in VARIANTS]
-    for start, known, winner, stamp, market, x, payload in samples:
+    for (start, known, winner, stamp, market, x, payload), history in u.training_sets(samples):
         if start < cutoff:
             continue
-        earlier = sorted((r for r in samples if r[0] < start and (r[1]+1)*1000 <= stamp),
-                         key=lambda r: r[1])[-u.lr.TRAIN_LIMIT:]
-        train = [(u.lr.market_logit(r[4]), (r[5][0], r[5][2]), r[2]=="up") for r in earlier]
+        train = [(offset, (v[0], v[2]), won) for offset, v, won in history]
         weights = u.lr.fit(train)
         if weights is None:
             continue
@@ -38,23 +34,11 @@ def evaluate(samples, cutoff=START):
 
 def report(path, now=None):
     now = time.time() if now is None else now
-    groups = defaultdict(list)
     try:
         with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro", uri=True, timeout=2)) as db:
-            rows = db.execute("""SELECT m.start,m.known_ts,m.winner,s.payload
-                FROM markets m JOIN snapshots s USING(asset,start)
-                WHERE m.asset='ETH' AND m.winner IN ('up','down')
-                  AND m.known_ts<=? AND m.known_ts>=m.start+900
-                ORDER BY m.start,s.received_ms""", (now,))
-            for start, known, winner, raw in rows:
-                groups[start, known, winner].append(json.loads(raw))
+            samples = list(u.decisions(db, now, "ETH"))
     except sqlite3.OperationalError:
         return "ETH 15m PAPER: журнал недоступен."
-    samples = []
-    for key, frames in groups.items():
-        row = u.sample(key[0], frames)
-        if row:
-            samples.append((*key, *row))
     results = evaluate(samples)
     cutoff = datetime.fromtimestamp(START, timezone(timedelta(hours=5))).strftime("%d.%m %H:%M")
     n = len(results[0]["scores"])

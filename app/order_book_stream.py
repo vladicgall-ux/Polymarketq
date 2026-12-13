@@ -68,7 +68,7 @@ class OrderBookStream:
         delay = 1
         while time.monotonic() - self.last_used < 120:
             try:
-                async with connect(URL, open_timeout=8, close_timeout=2, ping_interval=None) as ws:
+                async with connect(URL, open_timeout=8, close_timeout=2, ping_interval=None, max_queue=8) as ws:
                     await ws.send(json.dumps({"type": "market", "assets_ids": self.tokens}))
                     ping_at = time.monotonic() + 10
                     pong_by = None

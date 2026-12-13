@@ -75,14 +75,11 @@ def evaluate(rows, cutoff=CUT, *, diagnostics=None):
     totals = {key: {asset: [dict(scores=[],signals=0,fills=[]) for _ in NAMES] for asset in ASSETS}
               for key in ("historical","forward")}
     for asset in ASSETS:
-        same = [r for r in rows if r[0]==asset]
-        for _,start,known,winner,stamp,market,x,payload in same:
+        same = (r[1:] for r in rows if r[0] == asset)
+        for (start, known, winner, stamp, market, x, payload), data in u.training_sets(same):
             part = "forward" if start >= cutoff else "historical"
             if start < cutoff-2*DAY:
                 continue
-            earlier = sorted((r for r in same if r[1]<start and (r[2]+1)*1000<=stamp),
-                             key=lambda r:(r[2],r[1]))[-u.lr.TRAIN_LIMIT:]
-            data = [(u.lr.market_logit(r[5]),r[6],r[3]=="up") for r in earlier]
             w1 = u.lr.fit(data)
             if w1 is None:
                 continue
@@ -124,7 +121,7 @@ def read(path, now, *, cutoff=CUT, endpoints=False, asset=None):
             except (TypeError, ValueError, KeyError, OverflowError, AttributeError, IndexError):
                 continue
             if row:
-                out.append((*key,*row))
+                out.append((*key, *row[:-1], u.execution_data(row[-1])))
     return out
 
 

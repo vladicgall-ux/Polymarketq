@@ -1,5 +1,6 @@
 """Read-only forward evaluation, one fixed decision per 15m market."""
-from collections import defaultdict
+from bisect import bisect_right, insort
+from itertools import groupby
 from contextlib import closing
 import json
 import math
@@ -135,12 +136,48 @@ def execution(start, payload, prob, winner):
 VARIANTS = ("Стакан", "Обученный стакан", "Стакан + Binance")
 
 
+def training_sets(samples):
+    """One pass over decision times. Late outcomes enter only when observable."""
+    history = []
+    for _, group in groupby(sorted(samples, key=lambda row: row[0]), key=lambda row: row[0]):
+        additions = []
+        for row in group:
+            start, known, winner, stamp, market, features, _ = row
+            stop = bisect_right(history, (stamp, math.inf))
+            train = [item[2] for item in history[max(0, stop-lr.TRAIN_LIMIT):stop]]
+            yield row, train
+            additions.append(((known+1)*1000, start, (lr.market_logit(market), features, winner=="up")))
+        for item in additions:
+            insort(history, item, key=lambda v: v[:2])
+
+
+def execution_data(payload):
+    """Drop bid ladders, probes and other fields unused by the long-only replay."""
+    data = {"fee": payload.get("fee")}
+    for key in ("first", "after"):
+        frame = payload.get(key)
+        if frame:
+            data[key] = {"received_ms": frame["received_ms"], "books": {
+                side: {"stamp_ms": book.get("stamp_ms"), "asks": book.get("asks")}
+                for side, book in frame["books"].items()}}
+    return data
+
+
+def decisions(db, now, asset):
+    rows = db.execute("""SELECT m.start,m.known_ts,m.winner,s.payload
+        FROM markets m JOIN snapshots s USING(asset,start)
+        WHERE m.asset=? AND m.winner IN ('up','down') AND m.known_ts<=?
+        AND m.known_ts>=m.start+900 AND s.received_ms<(m.start+360)*1000
+        ORDER BY m.start,s.received_ms,s.minute""", (asset, now))
+    for key, group in groupby(rows, key=lambda row: row[:3]):
+        found = sample(key[0], (json.loads(r[3]) for r in group))
+        if found:
+            yield (*key, *found[:-1], execution_data(found[-1]))
+
+
 def evaluate(samples):
     results = [{"pairs": [], "fills": [], "signals": 0} for _ in VARIANTS]
-    for start, known, winner, stamp, market, x, payload in samples:
-        earlier = sorted((r for r in samples if r[0] < start and (r[1]+1)*1000 <= stamp),
-                         key=lambda r:r[1])[-lr.TRAIN_LIMIT:]
-        train = [(lr.market_logit(r[4]),r[5],r[2]=="up") for r in earlier]
+    for (start, known, winner, stamp, market, x, payload), train in training_sets(samples):
         weights = lr.fit(train)
         if weights is None:
             continue
@@ -181,29 +218,20 @@ def day(stamp):
 
 def report(path, now=None):
     now = time.time() if now is None else now
-    groups = defaultdict(list)
+    data = {}
     try:
         with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True,timeout=2)) as db:
-            for asset,start,known,winner,raw in db.execute(
-                """SELECT m.asset,m.start,m.known_ts,m.winner,s.payload
-                FROM markets m JOIN snapshots s USING(asset,start)
-                WHERE m.winner IN ('up','down') AND m.known_ts<=? AND m.start+900<=?
-                ORDER BY m.asset,m.start,s.received_ms""",(now,now)):
-                if known >= start+WINDOW:
-                    groups[asset,start,known,winner].append(json.loads(raw))
+            db.execute("BEGIN")
+            for asset in ASSETS:
+                data[asset] = list(decisions(db, now, asset))
     except sqlite3.OperationalError:
         return "15m PAPER: журнал пока недоступен."
-    data = defaultdict(list)
-    for (asset,start,known,winner), payloads in groups.items():
-        row = sample(start,payloads)
-        if row:
-            data[asset].append((start,known,winner,*row))
     lines = ["BTC + ETH · единая модель 15m · PAPER",
              "Стакан + движение Binance относительно первой минуты, масштабированное волатильностью и оставшимся временем. Binance не источник исхода.",
              "Один прогноз на 5-й минуте каждого рынка, обучение только на ранее известных исходах. $9, комиссия, 5–12 с, +2¢, преимущество ≥2 п.п. до и после задержки."]
     combined = [[] for _ in VARIANTS]
     for asset in ASSETS:
-        variants = evaluate(sorted(data[asset]))
+        variants = evaluate(data[asset])
         n = len(variants[0]["pairs"])
         lines.append(f"{asset}: пригодно {len(data[asset])}; общих проверочных рынков {n}.")
         if not n:

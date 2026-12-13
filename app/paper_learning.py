@@ -7,7 +7,6 @@ import logging
 import sqlite3
 import time
 from contextlib import closing
-from itertools import groupby
 from pathlib import Path
 
 from . import edge, flow_learning, oracle_learning
@@ -25,17 +24,7 @@ PROFILES = ("Рынок", "Старая модель", "Рынок + обуче�
 
 
 def windows_for(db, asset, now, *, max_windows=MAX_WINDOWS):
-    rows = db.execute(
-        "WITH recent AS (SELECT o.* FROM market_log_outcomes o JOIN market_log f "
-        "ON f.slug=o.slug AND f.asset=? WHERE o.end_ts>=? AND o.known_ts>=o.end_ts "
-        "AND o.known_ts<=? AND lower(o.winner) IN ('up','down') "
-        "GROUP BY o.slug ORDER BY o.end_ts DESC, o.slug LIMIT ?) "
-        "SELECT l.*, r.winner, r.known_ts FROM recent r JOIN market_log l ON l.slug=r.slug "
-        "ORDER BY l.end_ts, l.slug, l.observed_ms",
-        (asset, now - 7 * 86400, now, max_windows),
-    )
-    for _, group in groupby(rows, key=lambda row: row["slug"]):
-        yield [{**dict(row), "features": json.loads(row["snapshot"])} for row in group]
+    yield from edge.Journal(db, asset, now - 7 * 86400, now, max_windows, settled_only=True)
 
 
 def matched(window):
@@ -68,13 +57,21 @@ def fit(samples):
 
 
 def evaluate(windows, now):
+    return evaluate_samples(matched_samples(windows), now)
+
+
+def matched_samples(windows):
     samples = []
     for window in windows:
         found = matched(window)
         if found is not None:
             i, row, market = found
             samples.append((row["observed_ms"], row["known_ts"], row["slug"], market, row["p_up"],
-                            row["winner"].lower() == "up", window, i))
+                            row["winner"].lower() == "up", edge.replay_window(window, i), 0))
+    return samples
+
+
+def evaluate_samples(samples, now):
     samples.sort(key=lambda s: (s[0], s[2]))
     # known_ts is stored at whole-second precision. Wait until its entire second
     # has passed before making that outcome available to the learner.
@@ -123,8 +120,19 @@ def summarize(path, now, assets, *, return_weights=False):
     with closing(sqlite3.connect(uri, uri=True, timeout=1.5)) as db:
         db.row_factory = sqlite3.Row
         for asset in assets:
-            windows = list(windows_for(db, asset, now))
-            result = evaluate(windows, now)
+            selectors = [oracle_learning.snapshot]
+            if asset == "ETH":
+                selectors.extend((flow_learning.snapshot, flow_learning.btc_snapshot))
+            selected = {fn: [] for fn in selectors}
+            matched_rows = []
+            for window in windows_for(db, asset, now):
+                matched_rows.extend(matched_samples((window,)))
+                for fn in selectors:
+                    prepared = oracle_learning.Prepared.select(window, fn)
+                    if prepared is not None:
+                        selected[fn].append(prepared)
+            result = evaluate_samples(matched_rows, now)
+            windows = selected[oracle_learning.snapshot]
             weight = result["weight"]
             out.append(f"\n{asset} · годных рынков {result['sample']} · обучение {result['train']} · "
                        f"проверка {result['checks']}")
@@ -152,8 +160,8 @@ def summarize(path, now, assets, *, return_weights=False):
             forward_since = oracle_learning.ETH_FORWARD_START if asset == "ETH" else None
             out.extend(oracle_learning.report(windows, forward_since=forward_since))
             if asset == "ETH":
-                out.extend(flow_learning.report(windows))
-                out.extend(flow_learning.btc_report(windows))
+                out.extend(flow_learning.report(selected[flow_learning.snapshot]))
+                out.extend(flow_learning.btc_report(selected[flow_learning.btc_snapshot]))
             if return_weights and asset == "ETH":
                 weights = oracle_learning.weights_as_of(windows, now)
     out.append("\nСтавка $10 на сигнал. Не симуляция портфеля; сделки и пауза не меняются.")

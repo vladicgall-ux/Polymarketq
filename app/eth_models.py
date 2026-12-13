@@ -51,8 +51,8 @@ def report(path, now):
         if session is None:
             return "Для сравнения сначала запусти отдельный тест +4 п.п.: /ethpaper4_start."
         starts = session["starts"]
-        windows = list(paper_learning.windows_for(db, "ETH", now))
-    results = compare(windows, starts, json.loads(session["weights"]))
+        windows = paper_learning.windows_for(db, "ETH", now)
+        results = compare(windows, starts, json.loads(session["weights"]))
     lines = [f"ETH · сравнение моделей PAPER +4 п.п. · с запуска {_utc(starts)}",
              f"Общих закрытых окон: {len(results)}. Ставка $9, комиссия, 5 с/+2¢ сверх базового проскальзывания."]
     if results:

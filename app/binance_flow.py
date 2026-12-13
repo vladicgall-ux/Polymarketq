@@ -71,7 +71,7 @@ class BinanceFlow:
         delay = 1
         while True:
             try:
-                async with connect(URL, open_timeout=8, close_timeout=2, max_queue=32) as ws:
+                async with connect(URL, open_timeout=8, close_timeout=2, max_queue=8) as ws:
                     while True:
                         async with asyncio.timeout(10):
                             self.ingest(json.loads(await ws.recv()), time.time())

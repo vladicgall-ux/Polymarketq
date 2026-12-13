@@ -51,12 +51,9 @@ def sample(start, payload, *, twap=False):
 
 def evaluate(samples, cutoff=START):
     results = [{"scores": [], "signals": 0, "fills": []} for _ in VARIANTS]
-    for start, _, winner, stamp, market, x, payload in samples:
+    for (start, _, winner, stamp, market, x, payload), train in u.training_sets(samples):
         if start < cutoff:
             continue
-        earlier = sorted((r for r in samples if r[0] < start and (r[1]+1)*1000 <= stamp),
-                         key=lambda r: (r[1], r[0]))[-u.lr.TRAIN_LIMIT:]
-        train = [(u.lr.market_logit(r[4]), r[5], r[2] == "up") for r in earlier]
         weights = u.lr.fit(train)
         if weights is None:
             continue
@@ -105,7 +102,7 @@ def report(path, now=None, *, twap=False):
                 except (TypeError, ValueError, AttributeError):
                     continue
                 if row:
-                    data.append((start, known, winner, *row))
+                    data.append((start, known, winner, *row[:-1], u.execution_data(row[-1])))
     except sqlite3.Error:
         return f"ETH 15m {source} · PAPER: журнал недоступен."
     results = evaluate(data, cutoff=start_after)

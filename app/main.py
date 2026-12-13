@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from .chainlink_feed import ChainlinkFeed
+from .health import Health, worker_finished
 
 from . import config
 from .bot import BINANCE_WARNING, TelegramUI
@@ -106,6 +107,10 @@ async def main():
     if chainlink:
         chainlink.on_update = engine.market_updated
         tasks.append(asyncio.create_task(chainlink.run()))
+    ui.health = Health()
+    tasks.append(asyncio.create_task(ui.health.run()))
+    for task in tasks:
+        task.add_done_callback(worker_finished)
     try:
         await ui.run()
     finally:

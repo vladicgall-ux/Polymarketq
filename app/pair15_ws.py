@@ -239,7 +239,7 @@ class Pair15WS:
             log.warning("15m pair WS journal %s: %s", asset, type(exc).__name__)
 
     async def _session(self, asset, start, watch):
-        async with connect(URL, open_timeout=8, close_timeout=2, ping_interval=None, max_queue=16) as ws:
+        async with connect(URL, open_timeout=8, close_timeout=2, ping_interval=None, max_queue=8) as ws:
             await ws.send(json.dumps({"type": "market", "assets_ids": sorted(watch.tokens)}))
             watch.begin(now_ms())
             try:

@@ -51,7 +51,8 @@ class BinanceCandles:
             rows[minute] = (ts, {"t": minute, "o": opening, "c": close, "source": "Binance WS"}, candle.get("x") is True)
             if self.on_update and (not previous or previous[1]["c"] != close):
                 self.on_update(asset)
-        for old in [old for old in rows if old < max(rows) - 120]:
+        cutoff = max(rows) - 120
+        for old in [old for old in rows if old < cutoff]:
             del rows[old]
 
     def btc_impulse(self, now):
@@ -122,7 +123,7 @@ class BinanceCandles:
         try:
             while True:
                 try:
-                    async with connect(BINANCE_SOCKET + streams, open_timeout=8, close_timeout=2) as ws:
+                    async with connect(BINANCE_SOCKET + streams, open_timeout=8, close_timeout=2, max_queue=8) as ws:
                         while True:
                             async with asyncio.timeout(10):
                                 ingest(json.loads(await ws.recv()))

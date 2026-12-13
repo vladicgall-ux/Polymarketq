@@ -126,7 +126,9 @@ class TelegramUI:
         self.feed_health = None
         self.research15 = None
         self.pair15_ws = None
-        self._thresholds_running = False
+        self.health = None
+        self._active_report = None
+        self._last_prune = 0.
         self.price_source = BINANCE_WARNING
         self.bot = Bot(config.TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML,
                                                                   link_preview_is_disabled=True))
@@ -136,12 +138,39 @@ class TelegramUI:
         self.dp.message.outer_middleware(Guard(self))
         self.register()
 
+    @property
+    def _thresholds_running(self):
+        return self._active_report is not None and not self._active_report.done()
+
+    async def _history_report(self, fn, *args, **kwargs):
+        # A cancelled Telegram handler does not stop a running worker thread.
+        if self._thresholds_running:
+            return "Отчёт уже рассчитывается. Дождитесь завершения и повторите команду."
+        task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+        self._active_report = task
+
+        def release(done):
+            if self._active_report is done:
+                self._active_report = None
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(release)
+        return await asyncio.shield(task)
+
     # ---------- безопасность ----------
     def admin_id(self) -> int:
         return config.ADMIN_ID or int(self.db.state()["admin_id"] or 0)
 
     def rate_ok(self, uid: int) -> bool:
-        now, q = time.time(), self._hits[uid]
+        now = time.time()
+        if now-self._last_prune >= 60:
+            self._last_prune = now
+            for cache, ttl in ((self._hits, 10), (self._fails, 900)):
+                for key in list(cache):
+                    if not cache[key] or now - cache[key][-1] > ttl:
+                        del cache[key]
+        q = self._hits[uid]
         while q and now - q[0] > 10:
             q.popleft()
         if len(q) >= 6:
@@ -214,6 +243,8 @@ class TelegramUI:
                      f"Цикл: {f'{ago:.0f} с назад' if ago is not None else 'ещё не запускался'}",
                      f"Открыто: {len(self.db.open_trades())}/{cfg['max_open_trades']}",
                      self.price_source]
+            if self.health and self.health.latest:
+                lines.append(html.escape(self.health.latest))
             if cfg["max_loss_streak"] > 0:
                 lines.append(LOSS_STREAK_WARNING)
             if self.rt.blocked:
@@ -286,7 +317,7 @@ class TelegramUI:
         @d.message(Command("edge"))
         async def edge_report(m: Message):
             assets = self.settings.get("assets").split(",")
-            output = await asyncio.to_thread(edge.report, self.db.path, int(time.time()), assets)
+            output = await self._history_report(edge.report, self.db.path, int(time.time()), assets)
             chunk = ""
             for line in output.splitlines(keepends=True):
                 escaped = html.escape(line)
@@ -357,14 +388,14 @@ class TelegramUI:
         async def paper15model_report(m: Message):
             if self.research15 is None:
                 return await m.answer("Журнал 15 минут не подключён.")
-            output = await asyncio.to_thread(unified15.report, self.research15.path)
+            output = await self._history_report(unified15.report, self.research15.path)
             await m.answer(html.escape(output))
 
         @d.message(Command("impulse15", "impulse15_two"))
         async def impulse15_report(m: Message, command: CommandObject):
             if self.research15 is None:
                 return await m.answer("Журнал 15 минут не подключён.")
-            output = await asyncio.to_thread(impulse15.report, self.research15.path,
+            output = await self._history_report(impulse15.report, self.research15.path,
                                              endpoints=command.command == "impulse15_two")
             await m.answer(html.escape(output))
 
@@ -372,7 +403,7 @@ class TelegramUI:
         async def impulse15_audit_report(m: Message):
             if self.research15 is None:
                 return await m.answer("Журнал 15 минут не подключён.")
-            output = await asyncio.to_thread(impulse15_audit.report, self.research15.path)
+            output = await self._history_report(impulse15_audit.report, self.research15.path)
             await m.answer(html.escape(output))
 
         @d.message(Command("lag15", "lag15_start", "lag15_stop"))
@@ -391,7 +422,7 @@ class TelegramUI:
         async def eth15_chainlink_report(m: Message, command: CommandObject):
             if self.research15 is None:
                 return await m.answer("Журнал 15 минут не подключён.")
-            output = await asyncio.to_thread(eth15_chainlink.report, self.research15.path,
+            output = await self._history_report(eth15_chainlink.report, self.research15.path,
                                              twap=command.command == "eth15_twap")
             await m.answer(html.escape(output))
 
@@ -399,7 +430,7 @@ class TelegramUI:
         async def eth15_forward_report(m: Message):
             if self.research15 is None:
                 return await m.answer("Журнал 15 минут не подключён.")
-            output = await asyncio.to_thread(eth15_forward.report, self.research15.path)
+            output = await self._history_report(eth15_forward.report, self.research15.path)
             await m.answer(html.escape(output))
 
         @d.message(Command("eth15_exit"))
@@ -407,7 +438,7 @@ class TelegramUI:
             wallet = getattr(self.research15, "wallet", None)
             if wallet is None:
                 return await m.answer("Счёт ETH 15m недоступен.")
-            output = await asyncio.to_thread(eth15_exit.report, self.research15.path, wallet.path)
+            output = await self._history_report(eth15_exit.report, self.research15.path, wallet.path)
             await m.answer(html.escape(output))
 
         @d.message(Command("cross15"))
@@ -419,7 +450,7 @@ class TelegramUI:
             wallet = getattr(self.research15, "wallet", None)
             if wallet is None:
                 return await m.answer("Счёт ETH 15m недоступен.")
-            output = await asyncio.to_thread(eth15_exit_fixed.report, wallet)
+            output = await self._history_report(eth15_exit_fixed.report, wallet)
             await m.answer(html.escape(output))
 
         @d.message(Command("eth15", "eth15_start", "eth15_stop", "eth15_audit"))
@@ -440,7 +471,7 @@ class TelegramUI:
         async def paper15arb_report(m: Message):
             if self.research15 is None:
                 return await m.answer("Журнал 15 минут не подключён.")
-            output = await asyncio.to_thread(pair15.report, self.research15.path)
+            output = await self._history_report(pair15.report, self.research15.path)
             await m.answer(html.escape(output))
 
         @d.message(Command("paper15ws"))
@@ -458,31 +489,19 @@ class TelegramUI:
 
         @d.message(Command("btcfilters"))
         async def btc_filter_report(m: Message):
-            if self._thresholds_running:
-                return await m.answer("Сравнение уже считается.")
-            self._thresholds_running = True
-            try:
-                output = await asyncio.to_thread(btc_filters.report, self.db.path, int(time.time()), self.settings.all())
-                await m.answer(html.escape(output))
-            finally:
-                self._thresholds_running = False
+            output = await self._history_report(btc_filters.report, self.db.path, int(time.time()), self.settings.all())
+            await m.answer(html.escape(output))
 
         @d.message(Command("eththresholds", "ethmodels", "ethprices", "ethpace", "btcpapercheck", "ethdepth", "papercombo",
                            "papercombocost", "papersignal", "papercandidate"))
         async def eth_threshold_report(m: Message, command: CommandObject):
-            if self._thresholds_running:
-                return await m.answer("Сравнение уже считается.")
-            self._thresholds_running = True
-            try:
-                compare = {"ethmodels": eth_models.report, "ethprices": eth_prices.report,
-                           "eththresholds": eth_thresholds.report, "ethpace": eth_pace.report,
-                           "btcpapercheck": btc_band.report, "ethdepth": eth_depth.report,
-                           "papercombo": paper_combo.report, "papercombocost": paper_combo.cost_report,
-                           "papersignal": paper_signal.report, "papercandidate": paper_candidate.report}[command.command.lower()]
-                output = await asyncio.to_thread(compare, self.db.path, int(time.time()))
-                await m.answer(html.escape(output))
-            finally:
-                self._thresholds_running = False
+            compare = {"ethmodels": eth_models.report, "ethprices": eth_prices.report,
+                       "eththresholds": eth_thresholds.report, "ethpace": eth_pace.report,
+                       "btcpapercheck": btc_band.report, "ethdepth": eth_depth.report,
+                       "papercombo": paper_combo.report, "papercombocost": paper_combo.cost_report,
+                       "papersignal": paper_signal.report, "papercandidate": paper_candidate.report}[command.command.lower()]
+            output = await self._history_report(compare, self.db.path, int(time.time()))
+            await m.answer(html.escape(output))
 
         @d.message(Command("ethpaper", "ethpaper_start", "ethpaper_stop",
                            "ethpaper4", "ethpaper4_start", "ethpaper4_stop",

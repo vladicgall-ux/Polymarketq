@@ -12,7 +12,7 @@ THRESHOLDS = (0.02, 0.04, edge.MIN_EDGE)
 STAKE = 9.0  # Initial 3% of $300, fixed here to compare thresholds fairly.
 
 
-def _samples(windows, *, snapshot_fn=flow_learning.btc_snapshot, keep_ms=None):
+def _samples(windows, *, snapshot_fn=flow_learning.btc_snapshot, keep_ms=17_000):
     samples = {}
     for window in windows:
         found = snapshot_fn(window)

@@ -121,8 +121,9 @@ def summary(db, row, now):
     # Once finished, keep an immutable report; allow 15 min for official outcomes.
     view_ts = min(now, row["stop"] + SETTLEMENT_GRACE)
     with db._ro() as c:
-        windows = [window for window in paper_learning.windows_for(c, "ETH", view_ts)
-                   if window[0]["end_ts"] <= row["stop"]]
+        windows = [sample for window in paper_learning.windows_for(c, "ETH", view_ts)
+                   if window[0]["end_ts"] <= row["stop"]
+                   and (sample := oracle_learning.Prepared.select(window, flow_learning.snapshot)) is not None]
     _, _, (market, candidate) = oracle_learning.evaluate(
         windows, snapshot_fn=flow_learning.snapshot, forward_since=row["start"],
         candidate_gate=gate(row["profile"]))

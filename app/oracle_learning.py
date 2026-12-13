@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import islice
+from operator import mul
 
 from . import edge
 
@@ -73,7 +75,7 @@ def market_logit(prob):
 
 
 def predict(offset, x, weights, *, limited=True):
-    correction = sum(a * b for a, b in zip(x, weights))
+    correction = sum(map(mul, x, weights))
     if limited:
         correction = clip(correction, MAX_LOG_ODDS_CORRECTION)
     return 1 / (1 + math.exp(-(offset + correction)))
@@ -86,24 +88,43 @@ def fit(training):
     width = len(training[0][1])
     weights = [0.0] * width
     count = len(training)
+    columns = range(width)
     for _ in range(24):
         grad = [RIDGE * w for w in weights]
         for offset, x, won in training:
-            err = (predict(offset, x, weights, limited=False) - won) / count
-            for j in range(width):
+            # Same summation and update order as predict(..., limited=False).
+            logit = offset + sum(map(mul, x, weights))
+            err = (1 / (1 + math.exp(-logit)) - won) / count
+            for j in columns:
                 grad[j] += err * x[j]
         for j in range(width):
             weights[j] = clip(weights[j] - .40 * grad[j], 1)
     return tuple(weights)
 
 
+@dataclass(frozen=True)
+class Prepared:
+    """Features computed once from the entire original market, before trimming."""
+    rows: list
+    market: float
+    features: tuple
+
+    @classmethod
+    def select(cls, window, fn):
+        found = fn(window)
+        if found is None:
+            return None
+        index, _, market, features = found
+        return cls(edge.replay_window(window, index), market, features)
+
+
 def weights_as_of(windows, now):
     samples = []
     for window in windows:
-        found = snapshot(window)
-        if found is None:
+        sample = window if isinstance(window, Prepared) else Prepared.select(window, snapshot)
+        if sample is None:
             continue
-        _, row, market, features = found
+        row, market, features = sample.rows[0], sample.market, sample.features
         if row["known_ts"] + 1 <= now and row["observed_ms"] < now * 1000:
             samples.append((row["known_ts"], row["slug"], market_logit(market), features,
                             row["winner"].lower() == "up"))
@@ -114,10 +135,11 @@ def evaluate(windows, *, forward_since=None, snapshot_fn=snapshot, candidate_gat
              baseline_features=None):
     samples = []
     for window in windows:
-        found = snapshot_fn(window)
-        if found is None:
+        sample = window if isinstance(window, Prepared) else Prepared.select(window, snapshot_fn)
+        if sample is None:
             continue
-        i, row, market, x = found
+        window, i = sample.rows, 0
+        row, market, x = window[0], sample.market, sample.features
         samples.append((row["observed_ms"], row["known_ts"], row["slug"],
                         market, x, row["winner"].lower() == "up", window, i))
     samples.sort(key=lambda v: (v[0], v[2]))
