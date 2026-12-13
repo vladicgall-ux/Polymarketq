@@ -81,8 +81,8 @@ def evidence(asset, start, frame, threshold, fee, sigma, twap, flow, other):
 
 
 class Late15:
-    def __init__(self, research, pressure, paused, *, enabled=True):
-        self.research, self.pressure, self.paused = research, pressure, paused
+    def __init__(self, research, pressure, *, enabled=True):
+        self.research, self.pressure = research, pressure
         self.enabled = enabled
         self.history = {asset: deque(maxlen=13) for asset in ASSETS}
 
@@ -97,9 +97,41 @@ class Late15:
             CREATE INDEX IF NOT EXISTS late15_fit ON late15(model,asset,known);
             CREATE TABLE IF NOT EXISTS late15_cash(model INT PRIMARY KEY, cash REAL);
             INSERT OR IGNORE INTO late15_cash VALUES(0,300),(1,300);
+            CREATE TABLE IF NOT EXISTS late15_control (
+                id INTEGER PRIMARY KEY CHECK(id=1), started_ms INTEGER NOT NULL);
+            INSERT OR IGNORE INTO late15_control VALUES(1,0);
             CREATE TABLE IF NOT EXISTS late15_checks(
                 asset TEXT, stamp INT, reason TEXT, PRIMARY KEY(asset,stamp));
         """)
+
+    @staticmethod
+    def started_ms(db):
+        row = db.execute("SELECT started_ms FROM late15_control WHERE id=1").fetchone()
+        return row[0] if row else 0
+
+    def toggle(self, start):
+        if start:
+            if not self.enabled or not self.research.enabled:
+                return "Late15 PAPER: сбор или новые входы отключены на сервере."
+            if not self.research.twap_tick:
+                return "Late15 PAPER: нет подключения TWAP Chainlink, запуск не выполнен."
+        if not self.research.path.exists():
+            return "Late15 PAPER: ждём запуска журнала 15m."
+        with closing(self.research.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='late15_control'").fetchone():
+                return "Late15 PAPER: ждём первого цикла."
+            if start != bool(self.started_ms(db)):
+                db.execute("UPDATE late15_control SET started_ms=? WHERE id=1",
+                           (time.time_ns() // 1_000_000 + 1 if start else 0,))
+        if start:
+            return "Late15 PAPER включён для двух виртуальных счетов. Пауза основного бота не менялась."
+        return "Late15 PAPER остановлен. Новых входов не будет, открытые позиции будут рассчитаны."
+
+    def can_enter(self, db, stamp):
+        since = self.started_ms(db)
+        return bool(self.enabled and self.research.enabled and self.research.twap_tick
+                    and since and since <= stamp)
 
     def inputs(self, asset, start, frame, meta, *, first):
         """Freeze only on-loop stream state. Keep at most thirteen minute samples."""
@@ -137,10 +169,10 @@ class Late15:
         signal, reason = inputs
         if not signal:
             return None, {}, reason
-        if self.paused():
-            return None, {}, "пауза"
         with closing(self.research.connect()) as db:
             db.execute("BEGIN")
+            if not self.can_enter(db, stamp):
+                return None, {}, "Late15 PAPER остановлен"
             predictions = {i:self.calibrate(db, i, asset, signal.raw, stamp)
                            for i in range(len(MODELS)) if not i or signal.cross}
         return signal, predictions, None
@@ -150,9 +182,7 @@ class Late15:
         stamp = first["received_ms"]
         second, why = confirmation or (None, "нет повторного снимка")
         if signal:
-            if self.paused():
-                reason = "пауза"
-            elif not stamp <= ready <= stamp+2000 or not pair_ready(first, after, fee):
+            if not stamp <= ready <= stamp+2000 or not pair_ready(first, after, fee):
                 reason = "просрочен прогноз или стаканы"
             elif after["received_ms"] > (start+780)*1000:
                 reason = "меньше 120 с до конца"
@@ -165,6 +195,9 @@ class Late15:
                 reason = "не подтверждено через 5 с"
         with closing(self.research.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            # Serialize stop/start and the debit; a pre-start snapshot never opens a position.
+            if reason is None and not self.can_enter(db, stamp):
+                reason = "Late15 PAPER остановлен"
             if reason is None:
                 outcomes = []
                 for i, p in predictions.items():
@@ -212,18 +245,20 @@ class Late15:
     def report(self, now=None):
         now = int(time.time()) if now is None else now
         lines = ["BTC и ETH · поздний PAPER 15m · 20–70¢ · $9 за вход"]
-        if not self.research.enabled or not self.enabled:
-            lines.append("Сбор или новые входы отключены.")
-        elif self.paused():
-            lines.append("Пауза. Новые входы запрещены.")
-        elif not self.research.twap_tick:
-            lines.append("Нет подключения TWAP Chainlink. Входы заблокированы.")
         if not self.research.path.exists():
             return "\n".join(lines + ["Ждём запуска сбора."])
         with closing(self.research.connect()) as db:
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='late15'").fetchone():
-                return "\n".join(lines + ["Ждём первого цикла."])
             db.execute("BEGIN")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='late15_control'").fetchone():
+                return "\n".join(lines + ["Ждём первого цикла."])
+            if not self.research.enabled or not self.enabled:
+                lines.append("Сбор или новые входы отключены на сервере.")
+            elif not self.started_ms(db):
+                lines.append("Late15 PAPER остановлен. Запуск: /late15_start.")
+            elif not self.research.twap_tick:
+                lines.append("Нет подключения TWAP Chainlink. Входы заблокированы.")
+            else:
+                lines.append("Late15 PAPER включён. Стоп: /late15_stop.")
             for i, name in enumerate(MODELS):
                 cash = db.execute("SELECT cash FROM late15_cash WHERE model=?", (i,)).fetchone()[0]
                 opened = db.execute("""SELECT COUNT(*) FROM late15 WHERE model=? AND status='paper'

@@ -74,11 +74,13 @@ def test_bounded_flow_and_twap(monkeypatch):
     assert twap.research_snapshot("BTC",START,START)["decision"] == (START,100)
 
 
-def setup(tmp_path):
+def setup(tmp_path, *, active=True):
     db = DB(tmp_path/"main.db",300)
     research = r.Research15(db.path,twap_tick=lambda a,s,t: {"decision":(t-.1,101.)})
-    research.late = late.Late15(research,lambda a,t:(.001,.3),lambda:db.state()["paused"])
+    research.late = late.Late15(research, lambda a,t:(.001,.3))
     research.setup()
+    if active:
+        assert "включён" in research.late.toggle(True)
     return db, research
 
 
@@ -149,7 +151,7 @@ def test_fail_closed_and_watch(tmp_path,monkeypatch,problem):
         if problem == "spread":
             book["bids"] = [(.01,100)]
     if problem == "paused":
-        db.pause(True)
+        research.late.toggle(False)
     if problem == "missing":
         research.twap_tick = None
     if problem == "volume":
@@ -195,3 +197,70 @@ def test_rejected_forecasts_can_recover_without_using_future_outcomes(tmp_path,m
     with closing(research.connect()) as db:
         assert db.execute("SELECT model,status FROM late15 WHERE start=? ORDER BY model",
                           (START,)).fetchall() == [(0,"filter"),(1,"paper")]
+
+
+def test_independent_admin_commands_and_persisted_state(tmp_path, monkeypatch):
+    db, research = setup(tmp_path, active=False)
+    db.pause(True)
+    sample(research, monkeypatch)
+    assert "остановлен" in research.late.report()
+    assert not research.late.open_markets()
+
+    async def toggle():
+        monkeypatch.setattr(config, "TOKEN", "123456:example")
+        monkeypatch.setattr(config, "ADMIN_ID", 123)
+        ui = TelegramUI(db, Settings(db), Runtime())
+        ui.research15 = research
+        handler = next(h.callback for h in ui.dp.message.handlers if h.callback.__name__ == "late15_toggle")
+        owner = SimpleNamespace(from_user=SimpleNamespace(id=123),
+                                chat=SimpleNamespace(type="private"), answer=AsyncMock())
+        outsider = SimpleNamespace(from_user=SimpleNamespace(id=124), chat=owner.chat, answer=AsyncMock())
+        try:
+            cmd = SimpleNamespace(command="late15_start")
+            await handler(outsider, cmd)
+            outsider.answer.assert_not_awaited()
+            assert "остановлен" in research.late.report()
+            await handler(owner, cmd)
+            assert "включён" in owner.answer.await_args.args[0]
+        finally:
+            await ui.bot.session.close()
+
+    asyncio.run(toggle())
+    research.late = late.Late15(research, research.late.pressure)
+    research.setup()
+    assert "включён" in research.late.report()
+    sample(research, monkeypatch, start=START+900)
+    assert research.late.open_markets() == [("BTC", START+900)]
+    assert db.state()["paused"] and db.state()["balance"] == 300
+    assert "остановлен" in research.late.toggle(False)
+    research.update_result("BTC", START+900, "up", START+1801)
+    research.late.settle(START+1801)
+    assert not research.late.open_markets()
+    assert db.state()["paused"] and db.state()["balance"] == 300
+
+
+def test_stop_after_prepare_blocks_late_confirmation(tmp_path, monkeypatch):
+    _, research = setup(tmp_path)
+    observe = research.late.observe
+
+    def stop_then_observe(*args):
+        research.late.toggle(False)
+        observe(*args)
+
+    monkeypatch.setattr(research.late, "observe", stop_then_observe)
+    sample(research, monkeypatch)
+    assert not research.late.open_markets()
+    with closing(research.connect()) as src:
+        assert src.execute("SELECT cash FROM late15_cash").fetchall() == [(300.,), (300.,)]
+
+
+def test_cannot_start_without_required_services(tmp_path):
+    _, research = setup(tmp_path, active=False)
+    twap = research.twap_tick
+    research.twap_tick = None
+    assert "нет подключения" in research.late.toggle(True)
+    research.twap_tick = twap
+    research.late.enabled = False
+    assert "отключены" in research.late.toggle(True)
+    research.late.enabled = True
+    assert "остановлен" in research.late.report()

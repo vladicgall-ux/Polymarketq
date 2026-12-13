@@ -49,6 +49,8 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("eth15_twap", "Расчётная цена Chainlink ETH 15m PAPER"),
             ("eth15_chainlink", "Проверка Chainlink ETH 15m PAPER"),
             ("late15", "BTC и ETH 15m · гипотезы 20–70¢ PAPER"),
+            ("late15_start", "Запустить отдельные счета Late15 PAPER"),
+            ("late15_stop", "Остановить новые входы Late15 PAPER"),
             ("lag15", "BTC + ETH 15m: итог PAPER"),
             ("impulse15", "Краткий импульс BTC + ETH 15m PAPER"),
             ("impulse15_audit", "Почему ETH 15m пропускал окна"),
@@ -413,6 +415,16 @@ class TelegramUI:
             if late is None:
                 return await m.answer("Поздний PAPER 15m недоступен.")
             output = await self._history_report(late.report)
+            await m.answer(html.escape(output))
+
+        @d.message(Command("late15_start", "late15_stop"))
+        async def late15_toggle(m: Message, command: CommandObject):
+            if (not m.from_user or m.chat.type != "private" or m.from_user.id != self.admin_id()):
+                return
+            late = getattr(self.research15, "late", None)
+            if late is None:
+                return await m.answer("Поздний PAPER 15m недоступен.")
+            output = await asyncio.to_thread(late.toggle, command.command.lower() == "late15_start")
             await m.answer(html.escape(output))
 
         @d.message(Command("lag15", "lag15_start", "lag15_stop"))
