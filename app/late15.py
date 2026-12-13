@@ -1,5 +1,4 @@
 """Forward-only 15m research. No order client, no main-account writes."""
-from collections import deque
 from contextlib import closing
 from dataclasses import dataclass
 import math
@@ -36,8 +35,10 @@ def evidence(asset, start, frame, threshold, fee, sigma, twap, flow, other):
         return None, "нет свежего TWAP"
     spot = frame.get("reference_spot")
     if (not spot or spot.get("source") != "Binance aggTrade" or not 0 <= stamp-spot["ts"] <= 2
-            or not 0 < spot["price"] < math.inf or not flow):
-        return None, "нет свежего потока Binance"
+            or not 0 < spot["price"] < math.inf):
+        return None, "нет свежей цены Binance"
+    if not flow:
+        return None, "неполный поток сделок Binance 10 с"
     if not sigma:
         return None, "прогрев волатильности"
     if not fee or not pair15.fresh(frame, start):
@@ -81,10 +82,9 @@ def evidence(asset, start, frame, threshold, fee, sigma, twap, flow, other):
 
 
 class Late15:
-    def __init__(self, research, pressure, *, enabled=True):
-        self.research, self.pressure = research, pressure
+    def __init__(self, research, pressure, sigma, *, enabled=True):
+        self.research, self.pressure, self.sigma = research, pressure, sigma
         self.enabled = enabled
-        self.history = {asset: deque(maxlen=13) for asset in ASSETS}
 
     @staticmethod
     def setup(db):
@@ -134,25 +134,14 @@ class Late15:
                     and since and since <= stamp)
 
     def inputs(self, asset, start, frame, meta, *, first):
-        """Freeze only on-loop stream state. Keep at most thirteen minute samples."""
+        """Capture only inputs known by the decision snapshot."""
         stamp = frame["received_ms"]/1000
-        spot = frame.get("reference_spot")
-        history = self.history[asset]
-        if (first and spot and 0 <= stamp-spot["ts"] <= 2 and 0 < spot["price"] < math.inf
-                and spot["source"] == "Binance aggTrade"):
-            if history and not 45 <= spot["ts"]-history[-1][0] <= 75:
-                history.clear()
-            history.append((spot["ts"], spot["price"]))
         if first and not 600 <= stamp-start <= 780:
             return None
-        sigma = None
-        if len(history) >= 7:
-            changes = [math.log(b[1]/a[1]) for a,b in zip(history, list(history)[1:])]
-            sigma = max(1e-9, math.sqrt(sum(x*x for x in changes)/len(changes)))
         twap = self.research.twap_tick
         other = "ETH" if asset == "BTC" else "BTC"
         return evidence(asset, start, frame, meta.get("official_threshold"), pair15.schedule(meta["fee"]),
-                        sigma, twap(asset, start, stamp) if twap else None,
+                        self.sigma(asset, stamp), twap(asset, start, stamp) if twap else None,
                         self.pressure(asset, stamp), self.pressure(other, stamp))
 
     @staticmethod
@@ -244,7 +233,8 @@ class Late15:
 
     def report(self, now=None):
         now = int(time.time()) if now is None else now
-        lines = ["BTC и ETH · поздний PAPER 15m · 20–70¢ · $9 за вход"]
+        lines = ["BTC и ETH · поздний PAPER 15m · 20–70¢ · $9 за вход",
+                 "Прогрев: закрытые 1m свечи Binance, независимо от стакана."]
         if not self.research.path.exists():
             return "\n".join(lines + ["Ждём запуска сбора."])
         with closing(self.research.connect()) as db:

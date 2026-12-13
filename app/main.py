@@ -72,7 +72,7 @@ async def main():
                                enabled=os.getenv("PAPER_15M_COLLECT", "1").strip() != "0")
     ui.research15.wallet = Eth15Wallet(ui.research15)
     ui.research15.lag_wallet = Lag15Wallet(ui.research15)
-    ui.research15.late = Late15(ui.research15, spot_stream.pressure, enabled=late_enabled)
+    ui.research15.late = Late15(ui.research15, spot_stream.pressure, spot_stream.late_sigma, enabled=late_enabled)
     ui.pair15_ws = Pair15WS(ui.research15, enabled=ui.research15.enabled and
                             os.getenv("PAPER_15M_WS", "1").strip() != "0")
     eth_flow = BinanceFlow()

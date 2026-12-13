@@ -1,4 +1,5 @@
 import asyncio
+import math
 from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -77,7 +78,7 @@ def test_bounded_flow_and_twap(monkeypatch):
 def setup(tmp_path, *, active=True):
     db = DB(tmp_path/"main.db",300)
     research = r.Research15(db.path,twap_tick=lambda a,s,t: {"decision":(t-.1,101.)})
-    research.late = late.Late15(research, lambda a,t:(.001,.3))
+    research.late = late.Late15(research, lambda a,t:(.001,.3), lambda a,t:1e-9)
     research.setup()
     if active:
         assert "включён" in research.late.toggle(True)
@@ -89,8 +90,6 @@ def sample(research, monkeypatch, *, start=START, asset="BTC", ask=.55, mutate=N
     if mutate:
         mutate(first,after)
     meta = {"official_threshold":100.,"fee":FEE,"source":"test","closed":False}
-    for sec in range(60,600,60):
-        research.late.inputs(asset,start,frame(start+sec),meta,first=True)
     research.get_meta = AsyncMock(return_value=meta)
     research.frame = AsyncMock(side_effect=[first,after])
     research.spot_tick = lambda a:(start+600,101.)
@@ -226,7 +225,7 @@ def test_independent_admin_commands_and_persisted_state(tmp_path, monkeypatch):
             await ui.bot.session.close()
 
     asyncio.run(toggle())
-    research.late = late.Late15(research, research.late.pressure)
+    research.late = late.Late15(research, research.late.pressure, research.late.sigma)
     research.setup()
     assert "включён" in research.late.report()
     sample(research, monkeypatch, start=START+900)
@@ -264,3 +263,60 @@ def test_cannot_start_without_required_services(tmp_path):
     assert "отключены" in research.late.toggle(True)
     research.late.enabled = True
     assert "остановлен" in research.late.report()
+
+
+def ingest_close(stream, minute, price, monkeypatch, *, closed=True, delay=0, asset="BTC"):
+    event_time = minute + 59.999
+    monkeypatch.setattr(r.time, "time", lambda: event_time + delay)
+    stream.ingest({"data": {"s": asset+"USDT", "E": round(event_time*1000),
+                             "k": {"i": "1m", "t": minute*1000, "o": str(price),
+                                   "c": str(price), "x": closed}}})
+
+
+def test_late_sigma_uses_only_consecutive_final_closes_known_at_snapshot(monkeypatch):
+    stream = BinanceCandles()
+    for i in range(6):
+        ingest_close(stream, START+i*60, 100+i, monkeypatch)
+    seventh = START+360
+    ingest_close(stream, seventh, 106, monkeypatch, closed=False)
+    assert stream.late_sigma("BTC", START+421) is None
+    ingest_close(stream, seventh, 106, monkeypatch, delay=2)
+    assert stream.late_sigma("BTC", START+421) is None
+    assert stream.late_sigma("BTC", START+423) == pytest.approx(
+        (sum((math.log((101+i)/(100+i)))**2 for i in range(6))/6)**0.5)
+    assert stream.late_sigma("ETH", START+423) is None
+    # A missing candle, unlike a missing book, never carries stale volatility forward.
+    ingest_close(stream, START+480, 108, monkeypatch)
+    assert stream.late_sigma("BTC", START+541) is None
+    for i in range(9,24):
+        ingest_close(stream, START+i*60, 100+i, monkeypatch)
+    assert len(stream._late_closes["BTC"]) == 13
+
+
+def test_late15_can_open_after_book_gap_with_continuous_candles(tmp_path, monkeypatch):
+    _, research = setup(tmp_path)
+    stream = BinanceCandles()
+    research.late.sigma = stream.late_sigma
+    for i in range(10):
+        ingest_close(stream, START+i*60, 101, monkeypatch)
+    # No book samples led up to this call; the websocket provided volatility independently.
+    sample(research, monkeypatch)
+    with closing(research.connect()) as src:
+        assert src.execute("SELECT cash FROM late15_cash").fetchall() == [(291.,),(291.,)]
+
+
+@pytest.mark.parametrize("with_price,reason", [
+    (False, "нет свежей цены Binance"),
+    (True, "неполный поток сделок Binance 10 с"),
+])
+def test_report_splits_missing_spot_from_missing_flow(tmp_path, monkeypatch, with_price, reason):
+    _, research = setup(tmp_path)
+    research.late.pressure = lambda a,t: None
+
+    def mutate(first, after):
+        if not with_price:
+            first.pop("reference_spot")
+
+    sample(research, monkeypatch, mutate=mutate)
+    assert reason in research.late.report(START+601)
+    assert not research.late.open_markets()

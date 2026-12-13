@@ -28,6 +28,8 @@ class BinanceCandles:
         # Last trade, signed base volume and total per second, independent of tick rate.
         self._flow = {symbol: deque(maxlen=16) for symbol in ("BTC", "ETH")}
         self._agg_id = {}
+        # Separate, bounded history from the existing Binance kline stream for Late15.
+        self._late_closes = {asset: {} for asset in ("BTC", "ETH")}
         self._btc_ticks = deque(maxlen=32)
         self.on_update = on_update
 
@@ -48,6 +50,14 @@ class BinanceCandles:
                 self._btc_ticks[-1] = tick
             else:
                 self._btc_ticks.append(tick)
+        if candle.get("x") is True and asset in self._late_closes and minute % 60 == 0:
+            closed = self._late_closes[asset]
+            row = closed.get(minute)
+            if row is None:
+                # A finalized close is immutable; duplicate messages must not replace its receipt time.
+                closed[minute] = (max(ts, time.time()), close)
+                for old in sorted(closed)[:-13]:
+                    del closed[old]
         rows = self.candles.setdefault(asset, {})
         if minute not in rows or ts >= rows[minute][0]:
             previous = rows.get(minute)
@@ -57,6 +67,21 @@ class BinanceCandles:
         cutoff = max(rows) - 120
         for old in [old for old in rows if old < cutoff]:
             del rows[old]
+
+    def late_sigma(self, asset, observed):
+        """One-minute log-return RMS from 7 to 13 consecutive, already observed closes."""
+        last = int(observed) // 60 * 60 - 60
+        rows = self._late_closes.get(asset, {})
+        prices = []
+        for minute in range(last, last - 13 * 60, -60):
+            row = rows.get(minute)
+            if row is None or row[0] > observed:
+                break
+            prices.append(row[1])
+        if len(prices) < 7:
+            return None
+        changes = [math.log(a) - math.log(b) for a, b in zip(prices, prices[1:])]
+        return max(1e-9, math.sqrt(sum(x * x for x in changes) / len(changes)))
 
     def btc_impulse(self, now):
         """BTC log return in basis points, ~10 seconds on fresh, ordered spot updates."""
