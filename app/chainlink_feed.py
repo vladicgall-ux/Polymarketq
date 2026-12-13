@@ -13,21 +13,21 @@ log = logging.getLogger(__name__)
 
 
 class ChainlinkFeed:
-    def __init__(self, credentials, chainlink_key, on_update=None, *, twap=False):
+    def __init__(self, credentials, chainlink_key, on_update=None, *, twap=False, include_btc=False):
         self.auth = {"op": "auth", "rid": "a1", "auth": credentials, "chainlink_api_key": chainlink_key}
         self.twap = twap
+        self.symbols = ("ethusd",) if twap and not include_btc else tuple(SYMBOLS)
         self.channel = "price.crypto.twap" if twap else "price.crypto"
         self.latest = {}
         self.on_update = on_update
         self.opening = {}
 
     def subscription(self):
-        symbols = ("ethusd",) if self.twap else SYMBOLS
         return {"op": "subscribe", "rid": "s1", "subscriptions": [
             {"channel": self.channel, "filter": {
                 "symbol": symbol, "provider": "chainlink",
                 **({"window_seconds": 60} if self.twap else {}),
-            }} for symbol in symbols
+            }} for symbol in self.symbols
         ]}
 
     def ingest(self, message):
@@ -37,7 +37,7 @@ class ChainlinkFeed:
         asset = SYMBOLS.get(payload.get("symbol"))
         if not asset or payload.get("source") != "chainlink":
             return
-        if self.twap and (asset != "ETH" or payload.get("window_seconds") != 60):
+        if self.twap and (payload.get("symbol") not in self.symbols or payload.get("window_seconds") != 60):
             return
         previous = self.latest.get(asset)
         for point in payload.get("data", [payload]):

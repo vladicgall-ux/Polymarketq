@@ -25,6 +25,9 @@ class BinanceCandles:
     def __init__(self, on_update=None):
         self.candles = {}
         self.last_trade = {}
+        # Last trade, signed base volume and total per second, independent of tick rate.
+        self._flow = {symbol: deque(maxlen=16) for symbol in ("BTC", "ETH")}
+        self._agg_id = {}
         self._btc_ticks = deque(maxlen=32)
         self.on_update = on_update
 
@@ -100,6 +103,39 @@ class BinanceCandles:
         previous = self.last_trade.get(asset)
         if previous is None or stamp >= previous[0]:
             self.last_trade[asset] = (stamp, price)
+        rows = self._flow.get(asset)
+        if rows is None or type(event.get("m")) is not bool or (previous and stamp < previous[0]):
+            return
+        try:
+            qty, index = float(event["q"]), int(event["a"])
+        except (KeyError, ValueError, TypeError, OverflowError):
+            return
+        if not math.isfinite(qty) or qty <= 0 or index <= self._agg_id.get(asset, -1):
+            return
+        self._agg_id[asset] = index
+        signed = -qty if event["m"] else qty
+        if rows and int(rows[-1][0]) == int(stamp):
+            _, _, delta, volume = rows.pop()
+            signed += delta
+            qty += volume
+        rows.append((stamp, price, signed, qty))
+
+    def pressure(self, asset, now):
+        """Ten seconds of observed returns and taker imbalance, or no confirmation."""
+        ticks = [row for row in self._flow.get(asset, ()) if 0 <= now-row[0] <= 12]
+        if (not ticks or now-ticks[-1][0] > 2 or now-ticks[0][0] < 10
+                or any(b[0]-a[0] > 3 for a, b in zip(ticks, ticks[1:]))):
+            return None
+        volume = sum(t[3] for t in ticks[1:])
+        if not volume or not math.isfinite(volume):
+            return None
+        return (math.log(ticks[-1][1]/ticks[0][1]), sum(t[2] for t in ticks[1:])/volume)
+
+    def _clear_trades(self):
+        self.last_trade.clear()
+        self._agg_id.clear()
+        for rows in self._flow.values():
+            rows.clear()
 
     def with_trade(self, asset, candles, now):
         tick = self.last_trade.get(asset)
@@ -142,7 +178,7 @@ class BinanceCandles:
     async def run(self):
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(self._run_stream("kline_1m", self.ingest, self._clear_candles))
-            tasks.create_task(self._run_stream("aggTrade", self.ingest_trade, self.last_trade.clear))
+            tasks.create_task(self._run_stream("aggTrade", self.ingest_trade, self._clear_trades))
 
 
 def parse_binance(rows):

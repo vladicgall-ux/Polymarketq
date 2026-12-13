@@ -98,7 +98,7 @@ class Eth15Wallet:
         market, prob, payload = forecast
         if prob is None:
             return Plan(*args, "мало истории", market)
-        choice, reason = u.decide(start, payload, prob, stake)
+        choice, reason = u.decide(start, payload, prob, stake, band=u.PAPER_BAND)
         return Plan(*args, reason, market, prob, choice)
 
     def observe(self, plan, ready_ms, first, after, fee):
@@ -123,7 +123,7 @@ class Eth15Wallet:
                     reason = "прогноз просрочен"
                 else:
                     payload = {"fee": fee, "first": first, "after": after}
-                    fill, reason = u.confirm(start, payload, plan.choice, stake, ready_ms)
+                    fill, reason = u.confirm(start, payload, plan.choice, stake, ready_ms, band=u.PAPER_BAND)
                     if fill:
                         side, qty = fill
                         fill_ms = after["received_ms"]

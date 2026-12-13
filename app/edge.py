@@ -8,7 +8,7 @@ from contextlib import closing
 from pathlib import Path
 
 from .config import WINDOW_SECONDS
-from .execution import simulate_buy
+from .execution import PAPER_BAND, simulate_buy
 
 STAKE = 10.0
 MIN_TRAIN = 30
@@ -66,11 +66,11 @@ def fee_schedule(row):
     return None
 
 
-def fill(row, side, slip, *, stake=STAKE):
+def fill(row, side, slip, *, stake=STAKE, band=None):
     fee = fee_schedule(row)
     if fee is None or row["features"].get("spot_guard") is not False:
         return None
-    return simulate_buy(levels(row, side), stake, 0, slip, fee)
+    return simulate_buy(levels(row, side), stake, 0, slip, fee, band=band)
 
 
 def quote_is_fresh(row, side, *, not_before=None):
@@ -90,7 +90,7 @@ def select_signal(row, adjusted, *, strict=False, stake=STAKE):
     return signal_diagnostics(row, adjusted, strict=strict, stake=stake)[0]
 
 
-def signal_diagnostics(row, adjusted, *, strict=False, stake=STAKE, min_edge=None):
+def signal_diagnostics(row, adjusted, *, strict=False, stake=STAKE, min_edge=None, band=None):
     """Same signal selection, plus the furthest filter reached and best net edge."""
     if not in_entry_window(row, strict):
         return None, "снимок вне периода входа", None
@@ -100,16 +100,18 @@ def signal_diagnostics(row, adjusted, *, strict=False, stake=STAKE, min_edge=Non
     stage = 0
     reasons = ("вероятность ниже порога", "нет свежего стакана", "недостаточная глубина для ставки",
                "расчётная цена вне 10–90¢", "недостаточное преимущество после расходов")
+    if band:
+        reasons = (*reasons[:2], "мало глубины в пределах 20–70¢ с расходами", *reasons[3:])
     threshold = (STRICT_MIN_EDGE if strict else MIN_EDGE) if min_edge is None else min_edge
     for side, probability in (("up", p), ("down", 1 - p)):
         raw = row["p_up"] if side == "up" else 1 - row["p_up"]
         if strict and min(raw, probability) < STRICT_MIN_PROBABILITY:
             continue
         stage = max(stage, 1)
-        if not quote_is_fresh(row, side):
+        if not quote_is_fresh(row, side) or (band and not quote_is_fresh(row, "down" if side == "up" else "up")):
             continue
         stage = max(stage, 2)
-        sim = fill(row, side, BASE_SLIP, stake=stake)
+        sim = fill(row, side, BASE_SLIP, stake=stake, band=band)
         if sim is None:
             continue
         stage = max(stage, 3)
@@ -137,7 +139,7 @@ def replay_outcome(window, signal_index, side, probability, delay, adverse, *, s
     return (sim["shares"] if won else 0) - STAKE, None
 
 
-def replay_fill(window, signal_index, side, probability, delay, adverse, *, strict=False, stake=STAKE, min_edge=None):
+def replay_fill(window, signal_index, side, probability, delay, adverse, *, strict=False, stake=STAKE, min_edge=None, band=None):
     """Price/depth test independent of the market's eventual outcome."""
     signal = window[signal_index]
     ts = signal["observed_ms"]
@@ -148,15 +150,16 @@ def replay_fill(window, signal_index, side, probability, delay, adverse, *, stri
         return None, "нет снимка в срок"
     if not in_entry_window(candidate, strict):
         return None, "снимок вне окна входа или непригоден"
-    if not quote_is_fresh(candidate, side, not_before=target if delay else None):
+    required = ("up", "down") if band else (side,)
+    if not all(quote_is_fresh(candidate, s, not_before=target if delay else None) for s in required):
         return None, "нет свежего стакана после задержки"
     if fee_schedule(candidate) is None:
         return None, "нет известной комиссии"
     if candidate["features"].get("spot_guard") is not False:
         return None, "спот-фильтр или нет его замера"
-    sim = fill(candidate, side, BASE_SLIP + adverse, stake=stake)
+    sim = fill(candidate, side, BASE_SLIP + adverse, stake=stake, band=band)
     if not sim:
-        return None, "нет исполнимой глубины по этой цене"
+        return None, "мало глубины в пределах 20–70¢ с расходами" if band else "нет исполнимой глубины по этой цене"
     if sim["entry"] > 0.90:
         return None, "цена выше лимита"
     threshold = (STRICT_MIN_EDGE if strict else MIN_EDGE) if min_edge is None else min_edge

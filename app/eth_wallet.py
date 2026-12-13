@@ -173,7 +173,7 @@ class EthWallet:
             prob = oracle_learning.predict(oracle_learning.market_logit(market), features[:4], weights)
             if stake > 0:
                 candidate, why, best_edge = edge.signal_diagnostics(
-                    signal, lambda _: prob, stake=stake, min_edge=self.min_edge)
+                    signal, lambda _: prob, stake=stake, min_edge=self.min_edge, band=edge.PAPER_BAND)
             else:
                 candidate, why, best_edge = None, "недостаточно свободного баланса", None
             if candidate is None:
@@ -186,7 +186,7 @@ class EthWallet:
             ):
                 return
             fill, reason = edge.replay_fill(
-                window, signal_index, side, chance, *edge.PRIMARY_SCENARIO, stake=stake, min_edge=self.min_edge)
+                window, signal_index, side, chance, *edge.PRIMARY_SCENARIO, stake=stake, min_edge=self.min_edge, band=edge.PAPER_BAND)
             # If a late poll/restart missed the execution, do not claim a stale fill.
             if (fill is None or fill["observed_ms"] < free_since_ms
                     or now * 1000 - fill["observed_ms"] > 12000):

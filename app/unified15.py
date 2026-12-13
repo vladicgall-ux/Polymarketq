@@ -11,7 +11,7 @@ from datetime import datetime, timezone, timedelta
 
 from . import oracle_learning as lr, pair15, paper_signal
 from .research15 import ASSETS, WINDOW, LAG_MS, pair_ready
-from .execution import fee_per_share
+from .execution import PAPER_BAND, fee_per_share, in_band
 
 STAKE = 9.
 EDGE = .02
@@ -43,13 +43,15 @@ def sample(start, payloads):
     return None
 
 
-def shares(frame, side, fee, stake=STAKE):
+def shares(frame, side, fee, stake=STAKE, *, band=None):
     cash, qty = stake, 0.
     for p, depth in sorted(frame["books"][side]["asks"]):
         price = p+SLIPPAGE
         if not 0 < price < 1 or not math.isfinite(depth) or depth <= 0:
             continue
         cost = price+fee_per_share(price, fee)
+        if band and not in_band(p, cost, band):
+            return None
         n = min(depth, cash/cost)
         qty += n
         cash -= n*cost
@@ -76,7 +78,7 @@ def book_sample(start, payloads):
     return None
 
 
-def decide(start, payload, prob, stake=STAKE):
+def decide(start, payload, prob, stake=STAKE, *, band=None):
     """Choose one side using only data available at the signal."""
     fee = pair15.schedule(payload.get("fee"))
     first = payload.get("first")
@@ -89,18 +91,20 @@ def decide(start, payload, prob, stake=STAKE):
     choices = []
     thin = False
     for side, p in (("up", prob), ("down", 1-prob)):
-        q = shares(first, side, fee, stake)
+        q = shares(first, side, fee, stake, band=band)
         if q is None:
             thin = True
         elif p-stake/q >= EDGE-EPS:
             choices.append((p-stake/q, side, p))
     if not choices:
+        if band and thin:
+            return None, "нет преимущества или глубины в пределах 20–70¢"
         return None, "не хватило глубины, нет доступного преимущества" if thin else "нет преимущества"
     _, side, p = max(choices)
     return (side, p), "сигнал"
 
 
-def confirm(start, payload, choice, stake, ready_ms):
+def confirm(start, payload, choice, stake, ready_ms, *, band=None):
     fee = pair15.schedule(payload.get("fee"))
     first, after = payload["first"], payload.get("after")
     if not pair_ready(first, after, fee) or not pair15.fresh(after, start):
@@ -109,9 +113,9 @@ def confirm(start, payload, choice, stake, ready_ms):
             any(after["books"][s]["stamp_ms"] < ready_ms + LAG_MS for s in pair15.SIDES)):
         return None, "не выдержана задержка после прогноза"
     side, p = choice
-    q = shares(after, side, fee, stake)
+    q = shares(after, side, fee, stake, band=band)
     if not q:
-        return None, "нет глубины после задержки"
+        return None, "нет глубины после задержки в пределах 20–70¢" if band else "нет глубины после задержки"
     if p-stake/q < EDGE-EPS:
         return None, "преимущество исчезло после задержки"
     return (side, q), "открыто"

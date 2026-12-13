@@ -68,7 +68,7 @@ def candidate(start, threshold, prior, first):
 def fill(start, side, threshold, fee, first, after, stake):
     if fee is None or not stake:
         return "нет комиссии или средств", None
-    before_qty = unified15.shares(first, side, fee, stake)
+    before_qty = unified15.shares(first, side, fee, stake, band=unified15.PAPER_BAND)
     if not before_qty or not .20-unified15.EPS <= stake/before_qty <= .65+unified15.EPS:
         return "нет глубины или цена вне 20–65¢", None
     if not pair_ready(first, after, fee) or not pair15.fresh(after, start):
@@ -77,7 +77,7 @@ def fill(start, side, threshold, fee, first, after, stake):
     sign = 1 if side == "up" else -1
     if not tick or tick[0] <= earlier[0] or sign*move_bps(tick[1], threshold) < 5:
         return "импульс не подтвердился", None
-    qty = unified15.shares(after, side, fee, stake)
+    qty = unified15.shares(after, side, fee, stake, band=unified15.PAPER_BAND)
     if not qty or not .20-unified15.EPS <= stake/qty <= min(.65, stake/before_qty+.02)+unified15.EPS:
         return "цена или глубина ухудшились", None
     return "открыто", qty

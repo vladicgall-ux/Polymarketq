@@ -367,7 +367,8 @@ class Engine:
             if decision.action != "BUY":
                 continue
             asks = up_asks if decision.token == snap.up_token else dn_asks
-            fill = simulate_buy(asks, 10.0, cfg["fee_pct"], cfg["slippage"], cfg.get("fee_schedule"))
+            fill = simulate_buy(asks, 10.0, cfg["fee_pct"], cfg["slippage"], cfg.get("fee_schedule"),
+                                band=(cfg["min_price"], cfg["max_price"]))
             if not fill or fill["entry"] > cfg["max_price"] or decision.p - fill["break_even"] < decision.need:
                 continue
             if variant == "filtered" and not self.confirmed(previous_candidate, snap.slug, decision.token, now, fingerprint):
@@ -411,9 +412,10 @@ class Engine:
         if stake < cfg["min_stake_usd"] or stake > balance:
             self.rt.skip[asset] = f"ставка ${stake:.2f} ниже минимума ${cfg['min_stake_usd']:.2f}"
             return
-        sim = simulate_buy(asks, stake, cfg["fee_pct"], cfg["slippage"], cfg.get("fee_schedule"))
+        sim = simulate_buy(asks, stake, cfg["fee_pct"], cfg["slippage"], cfg.get("fee_schedule"),
+                           band=(cfg.get("min_price", .20), cfg["max_price"]))
         if not sim:
-            self.rt.skip[asset] = "в стакане не хватает глубины"
+            self.rt.skip[asset] = "не хватает глубины в пределах лимита 20–70¢ с расходами"
             return
         if sim["entry"] > cfg["max_price"]:
             self.rt.skip[asset] = f"цена исполнения {sim['entry']:.3f} выше лимита {cfg['max_price']:.3f}"

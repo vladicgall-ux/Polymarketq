@@ -48,6 +48,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("eth15_forward", "Сравнение моделей ETH 15m PAPER"),
             ("eth15_twap", "Расчётная цена Chainlink ETH 15m PAPER"),
             ("eth15_chainlink", "Проверка Chainlink ETH 15m PAPER"),
+            ("late15", "BTC и ETH 15m · гипотезы 20–70¢ PAPER"),
             ("lag15", "BTC + ETH 15m: итог PAPER"),
             ("impulse15", "Краткий импульс BTC + ETH 15m PAPER"),
             ("impulse15_audit", "Почему ETH 15m пропускал окна"),
@@ -404,6 +405,14 @@ class TelegramUI:
             if self.research15 is None:
                 return await m.answer("Журнал 15 минут не подключён.")
             output = await self._history_report(impulse15_audit.report, self.research15.path)
+            await m.answer(html.escape(output))
+
+        @d.message(Command("late15"))
+        async def late15_report(m: Message):
+            late = getattr(self.research15, "late", None)
+            if late is None:
+                return await m.answer("Поздний PAPER 15m недоступен.")
+            output = await self._history_report(late.report)
             await m.answer(html.escape(output))
 
         @d.message(Command("lag15", "lag15_start", "lag15_stop"))
