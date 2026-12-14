@@ -412,6 +412,19 @@ class TelegramUI:
             output = await self._history_report(impulse15_audit.report, self.research15.path)
             await m.answer(html.escape(output))
 
+        @d.message(Command("late15_timing", "late15_timing_start", "late15_timing_stop"))
+        async def late15_timing_handler(m: Message, command: CommandObject):
+            late = getattr(self.research15, "late", None)
+            if late is None:
+                return await m.answer("Сравнение Late15 недоступно.")
+            if command.command == "late15_timing":
+                output = await self._history_report(late.timing_report)
+            else:
+                if (not m.from_user or m.chat.type != "private" or m.from_user.id != self.admin_id()):
+                    return
+                output = await asyncio.to_thread(late.toggle_timing, command.command.endswith("_start"))
+            await m.answer(html.escape(output))
+
         @d.message(Command("late15_capacity"))
         async def late15_capacity_report(m: Message):
             if self.research15 is None:

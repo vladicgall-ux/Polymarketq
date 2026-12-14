@@ -290,7 +290,13 @@ class Research15:
         except sqlite3.Error:
             probe_active = False
             log.warning("Late15 TWAP: state unavailable", exc_info=True)
-        if (lag_active or late) and (420 if probe_active else 600) <= now-start < 840 and meta.get("official_threshold") is None:
+        try:
+            timing_active = bool(late and 300 <= now-start <= 780
+                                 and await asyncio.to_thread(late.timing_collecting, start))
+        except sqlite3.Error:
+            timing_active = False
+            log.warning("Late15 timing: state unavailable", exc_info=True)
+        if (lag_active or late) and (300 if timing_active else 420 if probe_active else 600) <= now-start < 840 and meta.get("official_threshold") is None:
             # The opening event cache may predate the official threshold publication.
             # Failure must not break the existing collector.
             try:
@@ -359,6 +365,12 @@ class Research15:
             except Exception:
                 error = "ошибка расчёта ETH15"
                 log.exception("15m: forecast failed")
+        timing_first = None
+        if timing_active:
+            try:
+                timing_first = late.inputs(asset, start, first, meta, first=True, probe=True, timing=True)
+            except Exception:
+                log.exception("Late15 timing inputs failed")
         late_plans = {}
         if late:
             # Capture both variants without yielding so they see the same stream state.
@@ -397,6 +409,12 @@ class Research15:
                     confirmations[probe] = late.inputs(asset, start, second, meta, first=False, probe=probe)
                 except Exception:
                     log.exception("Late15 confirmation failed (probe=%s)", probe)
+        timing_second = None
+        if timing_first and timing_first[0] and second:
+            try:
+                timing_second = late.inputs(asset, start, second, meta, first=False, probe=True, timing=True)
+            except Exception:
+                log.exception("Late15 timing confirmation failed")
         inserted = await asyncio.to_thread(self.save, asset, start, first["received_ms"]//60000, meta, first, second)
         if inserted and plan:
             await asyncio.to_thread(self.wallet.observe, plan, ready_ms, first, second, meta["fee"])
@@ -413,6 +431,12 @@ class Research15:
                                             forecast, ready_ms, confirmations.get(probe), probe)
                 except Exception:
                     log.exception("Late15 observation failed (probe=%s)", probe)
+        if inserted and timing_first:
+            try:
+                await asyncio.to_thread(late.observe_timing, asset, start, first, second,
+                                        meta["fee"], timing_first, timing_second)
+            except Exception:
+                log.exception("Late15 timing observation failed")
         self.errors[asset] = error
 
     async def run(self):
