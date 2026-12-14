@@ -250,13 +250,17 @@ class Late15:
                         status = "cash"
                     else:
                         status = "paper"
-                    if probe and status == "paper":
-                        # Only unfilled, unresolved forecasts may yield to a later qualifying minute.
-                        db.execute("""DELETE FROM late15 WHERE model=? AND asset=? AND start=?
-                                   AND status='filter' AND known IS NULL""", (PROBE,asset,start))
-                    inserted = db.execute("""INSERT OR IGNORE INTO late15
+                    # A later qualified signal can replace only an unresolved rejection.
+                    # A zero rowcount means no entry and therefore no second debit.
+                    inserted = db.execute("""INSERT INTO late15
                         (model,asset,start,signal_ms,fill_ms,side,raw,probability,quote,qty,status,watch)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(model,asset,start,watch) DO UPDATE SET
+                            signal_ms=excluded.signal_ms, fill_ms=excluded.fill_ms,
+                            side=excluded.side, raw=excluded.raw, probability=excluded.probability,
+                            quote=excluded.quote, qty=excluded.qty, status=excluded.status
+                        WHERE late15.status='filter' AND late15.known IS NULL
+                          AND excluded.status='paper' AND excluded.signal_ms>late15.signal_ms""",
                         (i,asset,start,stamp,after["received_ms"],signal.side,signal.raw,p,second.quote,
                          second.qty if status == "paper" else None,status,status == "watch")).rowcount
                     if inserted:
@@ -351,7 +355,7 @@ class Late15:
                 lines += [f"Побед {wins} из {n} ({wins/n:.1%}) · {n/max(1,days):.1f} закр./день",
                           f"Итог ${total:+.2f} · ROI на оборот {total/(n*STAKE):+.2%} · к старту {total/INITIAL:+.2%}",
                           f"Без лучшей ${total-best:+.2f} · макс. просадка по закрытым ${dd:.2f}",
-                          f"BTC ${assets['BTC']:+.2f} · ETH ${assets['ETH']:+.2f} · Brier {brier:.3f}",
+                          f"BTC ${assets['BTC']:+.2f} · ETH ${assets['ETH']:+.2f} · Brier {brier/n:.3f}",
                           "За 4 недели до сегодня, $ " + " / ".join(f"{p:+.2f}" for p in reversed(weeks)),
                           "Прогноз → факт " + " · ".join(f"{s/k:.1%} → {w/k:.1%} ({k})"
                                                        for k,w,s in buckets if k)]

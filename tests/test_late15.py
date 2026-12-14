@@ -130,6 +130,9 @@ def test_sample_settlement_learning_and_registered_report(tmp_path,monkeypatch):
             await handler(m)
             output = m.answer.await_args.args[0]
             assert output.count("Побед 1 из 2") == 2 and "ROI на оборот -" in output
+            # Both forecasts were 0.97, one win and one loss per model.
+            mean_error = ((.97-1)**2 + .97**2) / 2
+            assert output.count(f"Brier {mean_error:.3f}") == 2
             assert "Без лучшей $-9.00" in output and "Предварительно" in output
         finally:
             await ui.bot.session.close()
@@ -501,3 +504,44 @@ def test_probe_stop_mid_confirmation_leaves_control_running(tmp_path, monkeypatc
         assert research.late.started_ms(db)
         assert not research.late.probe_started_ms(db)
         assert db.execute("SELECT cash FROM late15_cash WHERE model=2").fetchone() == (300.,)
+
+
+def test_both_flow_models_retry_only_after_filter_and_debit_once(tmp_path, monkeypatch):
+    _, research = setup(tmp_path)
+    # A small move is insufficient at minute 10, then clears both probability gates.
+    research.twap_tick = lambda a, s, t: {"decision": (t-.1, 100.05 if t < s+660 else 101.)}
+    sample(research, monkeypatch)
+    with closing(research.connect()) as db:
+        assert db.execute("SELECT model,status FROM late15 ORDER BY model").fetchall() == [
+            (0, "filter"), (1, "filter")]
+        assert db.execute("SELECT SUM(cash) FROM late15_cash").fetchone() == (600.,)
+    for sec in (660, 720):
+        now = START + sec
+        research.frame = AsyncMock(side_effect=[frame(now, .50), frame(now+6, .50)])
+        monkeypatch.setattr(r.time, "time", lambda: now)
+        asyncio.run(research.sample(None, "BTC", now))
+    with closing(research.connect()) as db:
+        assert db.execute("""SELECT model,status,signal_ms,fill_ms FROM late15
+                             ORDER BY model""").fetchall() == [
+            (i, "paper", (START+660)*1000, (START+666)*1000) for i in (0, 1)]
+        assert db.execute("SELECT cash FROM late15_cash ORDER BY model").fetchall() == [(291.,), (291.,)]
+    research.update_result("BTC", START, "down", START+901)
+    research.late.settle(START+901)
+    report = research.late.report(START+902)
+    assert report.count("Итог $-9.00") == 2
+    assert report.count("Brier 0.941") == 2
+
+
+@pytest.mark.parametrize("prior", ["newer", "resolved"])
+def test_filter_retry_never_rewrites_later_or_settled_signal(tmp_path, monkeypatch, prior):
+    _, research = setup(tmp_path)
+    with closing(research.connect()) as db, db:
+        stamp = (START + (660 if prior == "newer" else 540))*1000
+        known = None if prior == "newer" else START+901
+        db.execute("""INSERT INTO late15(model,asset,start,signal_ms,known,status,watch)
+                      VALUES(0,'BTC',?,?,?,'filter',0)""", (START, stamp, known))
+    sample(research, monkeypatch)
+    with closing(research.connect()) as db:
+        assert db.execute("SELECT status,signal_ms,known FROM late15 WHERE model=0").fetchone() == (
+            "filter", stamp, known)
+        assert db.execute("SELECT cash FROM late15_cash ORDER BY model").fetchall() == [(300.,), (291.,)]
