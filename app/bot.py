@@ -17,7 +17,7 @@ from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup,
 )
 
-from . import impulse15, impulse15_audit
+from . import impulse15, impulse15_audit, late15_capacity
 from . import adaptive_eth, btc_band, btc_filters, calibration, config, cross15, edge, eth15_chainlink, eth15_exit, eth15_exit_fixed, eth15_forward, eth_depth, eth_fast, eth_models, eth_pace, eth_prices, eth_thresholds, groq_review, latency, paper_candidate, paper_combo, paper_signal, pair15, unified15
 from .research import timing_report
 from .settings import SPECS, Settings, parse
@@ -49,6 +49,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("eth15_twap", "Расчётная цена Chainlink ETH 15m PAPER"),
             ("eth15_chainlink", "Проверка Chainlink ETH 15m PAPER"),
             ("late15", "BTC и ETH 15m · гипотезы 20–70¢ PAPER"),
+            ("late15_capacity", "PAPER 15m · доступные входы по минутам"),
             ("late15_start", "Запустить отдельные счета Late15 PAPER"),
             ("late15_stop", "Остановить новые входы Late15 PAPER"),
             ("late15_twap_start", "Включить отдельный TWAP PAPER"),
@@ -409,6 +410,13 @@ class TelegramUI:
             if self.research15 is None:
                 return await m.answer("Журнал 15 минут не подключён.")
             output = await self._history_report(impulse15_audit.report, self.research15.path)
+            await m.answer(html.escape(output))
+
+        @d.message(Command("late15_capacity"))
+        async def late15_capacity_report(m: Message):
+            if self.research15 is None:
+                return await m.answer("Журнал 15 минут не подключён.")
+            output = await self._history_report(late15_capacity.report, self.research15.path)
             await m.answer(html.escape(output))
 
         @d.message(Command("late15"))
