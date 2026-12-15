@@ -201,7 +201,27 @@ class Late15:
                                f"без лучшей ${total-max(gains):+.2f}, просадка ${drawdown:.2f}." if rows else "Нет закрытых, ROI не измерен."))
                 recent = sum(now-DAY < row[2] <= now for row in rows)
                 early = sum(row[4]/1000-row[5] < 420 for row in rows)
-                text.append(f"  Закрыто за последние 24 ч: {recent}; входов до 7-й минуты: {early}.")
+                text.append(f"  Закрыто за последние 24 ч: {recent}; сигнал до 7-й минуты (среди закрытых): {early}.")
+            # Compare actual fills on the same market, not merely aggregate counts.
+            # The first-day cohort is anchored to activation, not report time or settlement.
+            cutoff = first + DAY * 1000
+            observed_end = min(cutoff, (now + 1) * 1000)
+            early_model, later_model = TIMING[0][0], TIMING[1][0]
+            fills = {early_model: {}, later_model: {}}
+            for model, asset, start, fill_ms in db.execute("""SELECT model,asset,start,fill_ms
+                FROM late15 WHERE model IN (?,?) AND status='paper' AND fill_ms>=? AND fill_ms<?
+                AND start*1000>=?""", (early_model,later_model,first,observed_end,first)):
+                fills[model][asset,start] = fill_ms
+            early, later = fills[early_model], fills[later_model]
+            common = early.keys() & later.keys()
+            earlier_on_common = sum(early[key] < later[key] for key in common)
+            early_confirmed = sum(stamp < (start+TIMING[1][1])*1000
+                                  for (_, start), stamp in early.items())
+            text.append("Исполнения первых 24 ч" + (" (пока неполный период):" if now*1000 < cutoff else ":"))
+            text.append(f"  Только с 5-й: {len(early.keys()-later.keys())}; "
+                        f"только с 7-й: {len(later.keys()-early.keys())}; оба: {len(common)}.")
+            text.append(f"  На общих рынках вариант с 5-й исполнился раньше: {earlier_on_common}. "
+                        f"Подтверждённых исполнений до 7-й минуты: {early_confirmed}.")
             if now*1000-first < DAY*1000:
                 text.append("Первые сутки ещё не закончились.")
             return "\n".join(text)

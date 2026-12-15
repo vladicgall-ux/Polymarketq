@@ -41,7 +41,7 @@ def test_timing_forward_pairs_no_duplicate_or_legacy_change(tmp_path, monkeypatc
     report=research.late.timing_report(start+900)
     assert report.count("Закрыто 1, побед 1") == 2
     assert "Закрывшихся рынков с проверкой: 1" in report
-    assert "входов до 7-й минуты: 1" in report
+    assert "сигнал до 7-й минуты (среди закрытых): 1" in report
     assert main.state()["balance"] == 300
     assert "остановлены" in research.late.toggle_timing(False)
     eligible(research,monkeypatch,start+900,300)
@@ -61,3 +61,33 @@ def test_timing_report_telegram_does_not_start_test(tmp_path, monkeypatch):
     msg.answer.assert_not_awaited()
     asyncio.run(handler(msg,SimpleNamespace(command="late15_timing")))
     assert "Новые входы выключены" in msg.answer.call_args.args[0]
+
+
+
+def test_timing_first_day_pairs_confirmed_fills_only(tmp_path, monkeypatch):
+    _, research = setup(tmp_path, active=False)
+    first = START + 15
+    cutoff = first + late.DAY
+    monkeypatch.setattr(late.time, "time_ns", lambda: first * 10**9 - 1)
+    research.late.toggle_timing(True)
+    day1 = START + 900
+    with closing(research.connect()) as db, db:
+        def put(model, asset, start, signal, fill, status="paper"):
+            db.execute("""INSERT INTO late15(model,asset,start,signal_ms,fill_ms,status,watch)
+                          VALUES(?,?,?,?,?,?,?)""",
+                       (model,asset,start,signal*1000,fill*1000,status,int(status=="watch")))
+        put(3, "BTC", day1, day1+415, day1+421)
+        put(4, "BTC", day1, day1+430, day1+436)
+        put(3, "ETH", day1, day1+310, day1+316)
+        put(4, "ETH", day1+900, day1+1320, day1+1326)
+        put(3, "BTC", day1+900, day1+1320, day1+1326, "watch")
+        put(3, "BTC", day1+1800, day1+2110, day1+2116, "filter")
+        put(3, "BTC", cutoff-300, cutoff-6, cutoff)  # Exact end excluded.
+    report = research.late.timing_report(cutoff+3600)
+    assert "Только с 5-й: 1; только с 7-й: 1; оба: 1." in report
+    assert "На общих рынках вариант с 5-й исполнился раньше: 1." in report
+    assert "Подтверждённых исполнений до 7-й минуты: 1." in report
+    assert report.count("Нет закрытых, ROI не измерен.") == 2
+    partial = research.late.timing_report(day1+425)
+    assert "Исполнения первых 24 ч (пока неполный период):" in partial
+    assert "Только с 5-й: 2; только с 7-й: 0; оба: 0." in partial
