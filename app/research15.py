@@ -13,6 +13,7 @@ import time
 
 import httpx
 
+from . import maker15
 from .market_data import CLOB, GAMMA, _jl, market_fee, parse_asks
 
 ASSETS = ("BTC", "ETH")
@@ -144,6 +145,10 @@ class Research15:
                 CREATE TABLE IF NOT EXISTS markets (
                     asset TEXT, start INT, source TEXT, winner TEXT, known_ts INT,
                     retry_at INT NOT NULL, PRIMARY KEY(asset, start));
+                CREATE TABLE IF NOT EXISTS depth15 (
+                    asset TEXT, start INT, side TEXT, cost REAL, supported INT,
+                    PRIMARY KEY(asset,start),
+                    FOREIGN KEY(asset,start) REFERENCES markets(asset,start) ON DELETE CASCADE);
                 CREATE TABLE IF NOT EXISTS snapshots (
                     asset TEXT, start INT, minute INT, received_ms INT,
                     ready INT NOT NULL, payload TEXT NOT NULL,
@@ -163,6 +168,8 @@ class Research15:
             inserted = db.execute("""INSERT OR IGNORE INTO snapshots
                           (asset,start,minute,received_ms,ready,payload) VALUES (?,?,?,?,?,?)""",
                        (asset, start, minute, first["received_ms"], ready, payload))
+            if inserted.rowcount == 1:
+                maker15.remember(db,asset,start,first,second,meta["fee"])
             return inserted.rowcount == 1
 
     def pending(self, now):
