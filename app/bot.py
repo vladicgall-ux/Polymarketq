@@ -49,6 +49,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("eth15_twap", "Расчётная цена Chainlink ETH 15m PAPER"),
             ("eth15_chainlink", "Проверка Chainlink ETH 15m PAPER"),
             ("late15", "BTC и ETH 15m · гипотезы 20–70¢ PAPER"),
+            ("alt15", "SOL и DOGE 15m · добавочные окна"),
             ("vol5", "BTC и ETH 5m · импульс и волатильность"),
             ("depth15", "BTC и ETH 15m · перевес в стакане 2:1"),
             ("late15_book", "TWAP и стакан · новые входы и архив"),
@@ -137,6 +138,7 @@ class TelegramUI:
         self.eth_wallet2 = None
         self.feed_health = None
         self.research15 = None
+        self.alt15 = None
         self.pair15_ws = None
         self.health = None
         self._active_report = None
@@ -431,6 +433,13 @@ class TelegramUI:
                 if (not m.from_user or m.chat.type != "private" or m.from_user.id != self.admin_id()):
                     return
                 output = await asyncio.to_thread(late.toggle_timing, command.command.endswith("_start"))
+            await m.answer(html.escape(output))
+
+        @d.message(Command("alt15"))
+        async def alt15_report(m: Message):
+            if self.alt15 is None:
+                return await m.answer("Наблюдение SOL и DOGE не подключено.")
+            output = await self._history_report(self.alt15.report)
             await m.answer(html.escape(output))
 
         @d.message(Command("vol5"))

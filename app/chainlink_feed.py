@@ -13,6 +13,8 @@ log = logging.getLogger(__name__)
 
 
 class ChainlinkFeed:
+    symbol_map = SYMBOLS
+
     def __init__(self, credentials, chainlink_key, on_update=None, *, twap=False, include_btc=False):
         self.auth = {"op": "auth", "rid": "a1", "auth": credentials, "chainlink_api_key": chainlink_key}
         self.twap = twap
@@ -34,7 +36,7 @@ class ChainlinkFeed:
         if message.get("channel") != self.channel:
             return
         payload = message.get("payload", {})
-        asset = SYMBOLS.get(payload.get("symbol"))
+        asset = self.symbol_map.get(payload.get("symbol"))
         if not asset or payload.get("source") != "chainlink":
             return
         if self.twap and (payload.get("symbol") not in self.symbols or payload.get("window_seconds") != 60):

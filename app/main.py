@@ -6,7 +6,7 @@ from pathlib import Path
 from .chainlink_feed import ChainlinkFeed
 from .health import Health, worker_finished
 
-from . import config
+from . import alt15, config
 from .bot import BINANCE_WARNING, TelegramUI
 from .adaptive_eth import AdaptiveEth
 from .db import DB
@@ -70,6 +70,12 @@ async def main():
                                chainlink_tick=chainlink.research_snapshot if chainlink else None,
                                twap_tick=twap.research_snapshot if twap else None,
                                enabled=os.getenv("PAPER_15M_COLLECT", "1").strip() != "0")
+    alt_enabled = ui.research15.enabled and os.getenv("PAPER_ALT15", "0").strip() == "1"
+    if alt_enabled and Path(db.path).resolve() == ui.research15.path.with_name("alt15.sqlite3").resolve():
+        logging.warning("SOL и DOGE отключены из-за совпадения путей SQLite")
+        alt_enabled = False
+    alt_feed = alt15.AltFeed(credentials, chainlink_key) if alt_enabled and twap else None
+    ui.alt15 = alt15.Observer(ui.research15.path, enabled=alt_enabled, feed=alt_feed)
     ui.research15.wallet = Eth15Wallet(ui.research15)
     ui.research15.lag_wallet = Lag15Wallet(ui.research15)
     ui.research15.late = Late15(ui.research15, spot_stream.pressure, spot_stream.late_sigma,
@@ -101,6 +107,10 @@ async def main():
         tasks.append(asyncio.create_task(ui.research15.run()))
         if twap:
             tasks.append(asyncio.create_task(twap.run()))
+    if ui.alt15.enabled:
+        tasks.append(asyncio.create_task(ui.alt15.run()))
+        if alt_feed:
+            tasks.append(asyncio.create_task(alt_feed.run()))
     if ui.pair15_ws.enabled:
         tasks.append(asyncio.create_task(ui.pair15_ws.run()))
     if groq:
