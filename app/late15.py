@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import math
 import time
 
-from . import pair15
+from . import book15, pair15
 from .execution import PAPER_BAND, fee_per_share, simulate_buy
 from .research15 import ASSETS, LAG_MS, WINDOW, pair_ready
 
@@ -125,6 +125,8 @@ class Late15:
                 asset TEXT, start INT, stamp INT, reason TEXT, PRIMARY KEY(asset,start,stamp));
         """)
 
+        book15.setup(db)
+
     def toggle_timing(self, enabled):
         if enabled and not (self.enabled and self.research.enabled and self.research.twap_tick):
             return "Для сравнения нужен работающий сбор с TWAP."
@@ -152,7 +154,7 @@ class Late15:
         with closing(self.research.connect()) as db:
             return self.timing_active(db, start)
 
-    def observe_timing(self, asset, start, first, after, fee, inputs, confirmation):
+    def prepare_timing(self, asset, start, first, inputs):
         stamp = first["received_ms"]
         signal, reason = inputs
         predictions = {}
@@ -162,9 +164,27 @@ class Late15:
             with closing(self.research.connect()) as db:
                 p = self.calibrate(db, PROBE, asset, signal.raw, stamp)
             predictions = {model:p for model, minimum, _ in TIMING if stamp/1000-start >= minimum}
-        # Forward quote-pair simulation, anchored to first receipt, not live order latency.
-        self.observe(asset, start, first, after, fee, (signal, predictions, reason),
-                     stamp, confirmation, probe=True, timing=True)
+        return signal, predictions, reason
+
+    def book_report(self, now=None):
+        now = int(time.time()) if now is None else now
+        if not self.research.path.exists():
+            return "Ждём запуска журнала 15m."
+        with closing(self.research.connect()) as db:
+            db.execute("BEGIN")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='late15_book'").fetchone():
+                return "Ждём первого цикла 15m."
+            model = TIMING[0][0]
+            enabled = db.execute("SELECT since_ms FROM late15_timing_control WHERE id=1").fetchone()[0]
+            lines = ["PAPER · фильтр TWAP и стакана", "Проверка включена." if enabled and self.enabled
+                     and self.research.enabled and self.research.twap_tick else "Новые входы недоступны."]
+            lines += book15.forward(db, model, now, STAKE, INITIAL)
+            lines += ["", "История за 14 дней · пересчёт, отдельно от новых входов",
+                      "Только исполненные PAPER со снимками. Периоды могут пересекаться."]
+            for i, name in ((model, "С 5-й минуты"), (PROBE, "Отдельный TWAP с 7-й")):
+                lines += [name, *book15.archive(db, i, now, STAKE, PROBE_MIN, EDGE)]
+            lines.append("Счета не суммировать. Для управления используйте /late15_timing_start и /late15_timing_stop.")
+            return "\n".join(lines)
 
     def timing_report(self, now=None):
         now = int(time.time()) if now is None else now
@@ -174,33 +194,32 @@ class Late15:
             text = ["BTC + ETH 15m · PAPER · старт с 5-й / 7-й минуты",
                     "Раздельно по $300, ставка $9, 20–70¢ с расходами; правила одинаковы.",
                     "Общая калибровка TWAP. Второй снимок через 5–12 с от первого.",
-                    "Включено, только новые рынки." if since else "Новые входы выключены."]
+                    "Включено, только новые рынки." if since and self.timing_active(db, now) else "Новые входы выключены."]
             if not first:
+                text.append("Архив · /late15_book. Запуск сравнения · /late15_timing_start.")
                 return "\n".join(text)
             coverage = db.execute("""SELECT COUNT(*) FROM
                 (SELECT DISTINCT asset,start FROM late15_timing_checks
-                 WHERE start*1000>=? AND start+?<=? AND stamp<=?)""",
-                (first,WINDOW,now,now)).fetchone()[0]
-            text.append(f"Закрывшихся рынков с проверкой: {coverage}.")
+                 WHERE start*1000>=? AND start+?<=? AND stamp BETWEEN ? AND ?)""",
+                (first,WINDOW,now,now-7*DAY,now)).fetchone()[0]
+            period = " за 7 дней" if now*1000-first > 7*DAY*1000 else ""
+            text.append(f"Закрывшихся рынков с проверкой{period}: {coverage}.")
             for model, _, name in TIMING:
                 cash = db.execute("SELECT cash FROM late15_cash WHERE model=?", (model,)).fetchone()[0]
                 opened = db.execute("SELECT COUNT(*) FROM late15 WHERE model=? AND status='paper' AND known IS NULL", (model,)).fetchone()[0]
-                rows = db.execute("""SELECT qty,won,known,asset,signal_ms,start FROM late15
-                    WHERE model=? AND status='paper' AND known<=?
-                    ORDER BY known,start,asset""", (model,now)).fetchall()
-                gains = [qty*won-STAKE for qty,won,*_ in rows]
-                total = sum(gains)
-                equity = peak = drawdown = 0.
-                for net in gains:
-                    equity += net
-                    peak = max(peak, equity)
-                    drawdown = max(drawdown, peak-equity)
-                text.append(f"{name}: свободно ${cash:.2f}, открыто {opened}. "
-                            + (f"Закрыто {len(rows)}, побед {sum(row[1] for row in rows)}, "
-                               f"P/L ${total:+.2f}, ROI {total/(STAKE*len(rows)):+.2%}, "
-                               f"без лучшей ${total-max(gains):+.2f}, просадка ${drawdown:.2f}." if rows else "Нет закрытых, ROI не измерен."))
-                recent = sum(now-DAY < row[2] <= now for row in rows)
-                early = sum(row[4]/1000-row[5] < 420 for row in rows)
+                stats = book15.Stats()
+                recent = early = 0
+                for qty, won, known, stamp, start in db.execute("""SELECT qty,won,known,signal_ms,start
+                        FROM late15 WHERE model=? AND status='paper' AND known<=?
+                        ORDER BY known,start,asset""", (model,now)):
+                    stats.add(qty, won, STAKE)
+                    recent += now-DAY < known <= now
+                    early += stamp < (start+420)*1000
+                text.append(f"{name} · свободно ${cash:.2f}, открыто {opened}. "
+                            + (f"Закрыто {stats.n}, побед {stats.wins}, P/L ${stats.net:+.2f}, "
+                               f"ROI {stats.net/(STAKE*stats.n):+.2%}, "
+                               f"без лучшей ${stats.net-stats.best:+.2f}, просадка ${stats.dd:.2f}."
+                               if stats.n else "Нет закрытых, ROI не измерен."))
                 text.append(f"  Закрыто за последние 24 ч: {recent}; сигнал до 7-й минуты (среди закрытых): {early}.")
             # Compare actual fills on the same market, not merely aggregate counts.
             # The first-day cohort is anchored to activation, not report time or settlement.
@@ -224,6 +243,8 @@ class Late15:
                         f"Подтверждённых исполнений до 7-й минуты: {early_confirmed}.")
             if now*1000-first < DAY*1000:
                 text.append("Первые сутки ещё не закончились.")
+            text += ["", *book15.forward(db, early_model, now, STAKE, INITIAL),
+                     "Проверка по архиву · /late15_book"]
             return "\n".join(text)
 
     @staticmethod
@@ -280,7 +301,8 @@ class Late15:
                 db.execute("UPDATE late15_probe_control SET started_ms=0 WHERE id=1")
         if start:
             return "Late15 PAPER включён для двух исходных счетов. Пауза основного бота не менялась."
-        return "Late15 PAPER остановлен. Новых входов не будет, открытые позиции будут рассчитаны."
+        return ("Late15 PAPER остановлен. Открытые позиции будут рассчитаны. "
+                "Для отдельного сравнения и фильтра стакана действует /late15_timing_stop.")
 
     def can_enter(self, db, stamp):
         since = self.started_ms(db)
@@ -382,6 +404,9 @@ class Late15:
                         outcomes.append(status)
                         if status == "paper":
                             db.execute("UPDATE late15_cash SET cash=cash-? WHERE model=?", (STAKE,i))
+                            if timing and i == TIMING[0][0]:
+                                book15.record(db, asset, start, first, after, signal, second, p,
+                                              STAKE, INITIAL, PROBE_MIN, EDGE)
                 reason = {"paper":"вход", "watch":"наблюдение 70–75¢", "filter":"низкая оценка",
                           "cash":"нет средств", None:"уже учтено"}.get("paper" if "paper" in outcomes else next(iter(outcomes),None))
             if timing:

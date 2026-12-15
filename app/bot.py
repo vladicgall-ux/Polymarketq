@@ -49,6 +49,10 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("eth15_twap", "Расчётная цена Chainlink ETH 15m PAPER"),
             ("eth15_chainlink", "Проверка Chainlink ETH 15m PAPER"),
             ("late15", "BTC и ETH 15m · гипотезы 20–70¢ PAPER"),
+            ("late15_book", "TWAP и стакан · новые входы и архив"),
+            ("late15_timing", "PAPER · сравнение с 5-й и 7-й минуты"),
+            ("late15_timing_start", "Включить сравнение и фильтр стакана"),
+            ("late15_timing_stop", "Остановить сравнение и фильтр стакана"),
             ("late15_capacity", "PAPER 15m · доступные входы по минутам"),
             ("late15_start", "Запустить отдельные счета Late15 PAPER"),
             ("late15_stop", "Остановить новые входы Late15 PAPER"),
@@ -412,12 +416,14 @@ class TelegramUI:
             output = await self._history_report(impulse15_audit.report, self.research15.path)
             await m.answer(html.escape(output))
 
-        @d.message(Command("late15_timing", "late15_timing_start", "late15_timing_stop"))
+        @d.message(Command("late15_book", "late15_timing", "late15_timing_start", "late15_timing_stop"))
         async def late15_timing_handler(m: Message, command: CommandObject):
             late = getattr(self.research15, "late", None)
             if late is None:
                 return await m.answer("Сравнение Late15 недоступно.")
-            if command.command == "late15_timing":
+            if command.command == "late15_book":
+                output = await self._history_report(late.book_report)
+            elif command.command == "late15_timing":
                 output = await self._history_report(late.timing_report)
             else:
                 if (not m.from_user or m.chat.type != "private" or m.from_user.id != self.admin_id()):

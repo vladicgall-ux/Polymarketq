@@ -358,6 +358,12 @@ class Research15:
         error = None
         plan = None
         ready_ms = first["received_ms"]
+        timing_first = None
+        if timing_active:
+            try:
+                timing_first = late.inputs(asset, start, first, meta, first=True, probe=True, timing=True)
+            except Exception:
+                log.exception("Late15 timing inputs failed")
         if self.wallet and asset == "ETH" and 300 <= ready_ms/1000-start < 360:
             try:
                 plan = await asyncio.to_thread(self.wallet.prepare, asset, start, first, meta["fee"])
@@ -365,12 +371,6 @@ class Research15:
             except Exception:
                 error = "ошибка расчёта ETH15"
                 log.exception("15m: forecast failed")
-        timing_first = None
-        if timing_active:
-            try:
-                timing_first = late.inputs(asset, start, first, meta, first=True, probe=True, timing=True)
-            except Exception:
-                log.exception("Late15 timing inputs failed")
         late_plans = {}
         if late:
             # Capture both variants without yielding so they see the same stream state.
@@ -389,11 +389,21 @@ class Research15:
                     ready_ms = math.ceil(time.time()*1000)
                 except Exception:
                     log.exception("Late15 forecast failed (probe=%s)", probe)
+        timing_plan = None
+        timing_ready = first["received_ms"]
+        if timing_first:
+            try:
+                timing_plan = await asyncio.to_thread(late.prepare_timing, asset, start, first, timing_first)
+                timing_ready = math.ceil(time.time()*1000)
+            except Exception:
+                log.exception("Late15 timing prediction failed")
         # A late model must not hold up the sampler or trade an old confirmation.
         if ((plan and plan.choice) or any(p[0] for p in late_plans.values())) and ready_ms <= first["received_ms"] + 2000:
             due_ms = max(first["received_ms"], ready_ms) + LAG_MS
         else:
             due_ms = first["received_ms"] + LAG_MS
+        if timing_plan and timing_plan[0] and timing_ready <= first["received_ms"] + 2000:
+            due_ms = max(due_ms, timing_ready + LAG_MS)
         await asyncio.sleep(max(0., due_ms/1000-time.time()))
         if time.time() < start + WINDOW:
             try:
@@ -431,10 +441,10 @@ class Research15:
                                             forecast, ready_ms, confirmations.get(probe), probe)
                 except Exception:
                     log.exception("Late15 observation failed (probe=%s)", probe)
-        if inserted and timing_first:
+        if inserted and timing_plan:
             try:
-                await asyncio.to_thread(late.observe_timing, asset, start, first, second,
-                                        meta["fee"], timing_first, timing_second)
+                await asyncio.to_thread(late.observe, asset, start, first, second, meta["fee"],
+                                        timing_plan, timing_ready, timing_second, probe=True, timing=True)
             except Exception:
                 log.exception("Late15 timing observation failed")
         self.errors[asset] = error
