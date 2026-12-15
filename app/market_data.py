@@ -63,6 +63,7 @@ def parse_event(ev: dict):
             "tokens": [str(t) for t in tokens[:2]], "outcomes": [str(o) for o in outcomes[:2]],
             "closed": bool(m.get("closed")), "prices": _jl(m.get("outcomePrices"), []),
             "fee_schedule": market_fee(m),
+            "resolution_source": m.get("resolutionSource") or ev.get("resolutionSource"),
             "chainlink": any("chainlink" in str(source).lower() for source in
                              (m.get("resolutionSource"), ev.get("resolutionSource"), m.get("description"),
                               ev.get("description"))),

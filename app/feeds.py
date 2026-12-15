@@ -262,6 +262,10 @@ class PriceFeed:
     def btc_impulse(self, now):
         return self.stream.btc_impulse(now) if self.stream else None
 
+    def uses_binance(self, asset):
+        cached = self._cache.get(asset)
+        return bool(cached and cached[2])
+
     async def klines(self, asset: str):
         candles = await self._klines(asset)
         # The Binance trade is USDT-based: do not mix it into Coinbase USD candles.

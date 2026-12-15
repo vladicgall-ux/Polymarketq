@@ -26,10 +26,10 @@ def read(folder):
     return windows
 
 
-def fetch_metadata(windows):
+def fetch_metadata(windows, *, minutes=15):
     # Public Polymarket endpoints only. Run explicitly, outside the bot.
     slugs = sorted({slug for start,slug in windows
-                    if slug in (f"btc-updown-15m-{start}",f"eth-updown-15m-{start}")})
+                    if slug in (f"btc-updown-{minutes}m-{start}",f"eth-updown-{minutes}m-{start}")})
     result = {}
     for i in range(0,len(slugs),48):
         keys = slugs[i:i+48]

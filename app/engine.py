@@ -7,7 +7,7 @@ import sqlite3
 import logging
 import time
 
-from . import config, risk
+from . import config, risk, vol5
 from .calibration import comparison_report
 from .execution import simulate_buy
 from .feeds import sigma_per_sec, window_open
@@ -301,6 +301,12 @@ class Engine:
         if not blocked:
             await self.try_paper_entry(meta, snap, op, epoch, now, cfg, previous_candidate,
                                        fingerprint, up_asks, dn_asks, received)
+
+        if (asset in ("BTC", "ETH") and 75 <= observed-epoch < 80
+                and (slug, 15) not in self._timing.samples
+                and meta.get("resolution_source") == f"https://data.chain.link/streams/{asset.lower()}-usd-twap-60s-streams"
+                and getattr(self.feed, "uses_binance", lambda _: False)(asset)):
+            details["vol5_signal"] = vol5.signal(kl, epoch)
 
         if asset == "ETH" and self.eth_flow is not None:
             details["binance_flow"] = self.eth_flow.snapshot(observed)
