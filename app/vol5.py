@@ -119,16 +119,18 @@ def _frame(payload, stamp, earliest=0):
     return [*payload["up_asks"][0], *payload["down_asks"][0]]
 
 
-def _windows(db, now):
+def _windows(db, now, *, since=None, until=None):
     # Release the read lock between chunks, even with a long observation history.
-    for low in range(now-14*86400, now+301, 3600):
+    low_bound = now-14*86400 if since is None else since
+    high_bound = now+301 if until is None else until
+    for low in range(low_bound, high_bound, 3600):
         rows = db.execute("""
             SELECT l.slug,l.asset,l.end_ts,l.observed_ms,l.snapshot,o.winner,o.known_ts
             FROM market_log l LEFT JOIN market_log_outcomes o
               ON l.slug=o.slug AND l.end_ts=o.end_ts
             WHERE l.end_ts>=? AND l.end_ts<? AND l.bucket BETWEEN 14 AND 18
               AND l.asset IN ('BTC','ETH') AND l.observed_ms<=?
-            ORDER BY l.end_ts,l.slug,l.observed_ms""", (low, low+3600, now*1000)).fetchall()
+            ORDER BY l.end_ts,l.slug,l.observed_ms""", (low, min(low+3600, high_bound), now*1000)).fetchall()
         for slug, group in groupby(rows, key=lambda row: row[0]):
             samples = {}
             for _, asset, end, stamp, payload, winner, known in group:
