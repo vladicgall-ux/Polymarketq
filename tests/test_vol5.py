@@ -101,3 +101,31 @@ def test_engine_to_telegram_offline(tmp_path, monkeypatch):
             await ui.bot.session.close()
     asyncio.run(go())
     assert db.state()["balance"] == 300 and db.state()["paused"] and not db.open_trades()
+
+
+def test_forward_excludes_history_and_pending_and_does_not_mix_candidates(tmp_path, monkeypatch):
+    import json
+
+    def rows():
+        def sample(start, ms):
+            return json.dumps({"vol5": ["normal", "down"],
+                               "up_asks": [[.60, 10]], "down_asks": [[.42, 10]],
+                               "book_seen_ms": {"up": start+ms, "down": start+ms},
+                               "fee_schedule": [.05, 1]})
+        for asset, delta, winner in (
+            ("BTC", -300, "up"), ("BTC", 0, "up"), ("BTC", 300, "down"),
+            ("ETH", 0, "up"), ("ETH", 300, None),
+        ):
+            start = (v.FORWARD_START + delta)*1000
+            yield asset, start, {ms: sample(start, ms) for ms in (75000, 81000)}, winner
+
+    db = DB(tmp_path / "test.db", 300)
+    monkeypatch.setattr(v, "_windows", lambda *_: rows())
+    output = v.report(db.path, v.FORWARD_START+900)
+    history, forward = output.split("Новые окна")
+    assert "Разворот · 2/3" in history
+    assert "3/30 закрыто" in forward and "BTC 2/288 / ETH 2/288" in forward
+    assert "BTC: 1/2" in forward and "без лучшей" in forward
+    assert "ETH: 1/1" in forward and "ждут 1" in forward
+    assert "сутки ещё идут" in forward
+    assert db.state()["balance"] == 300 and not db.open_trades()

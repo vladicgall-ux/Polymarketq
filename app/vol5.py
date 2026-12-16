@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from itertools import groupby
 import json
 import math
@@ -16,6 +17,9 @@ RULES = ("Фаворит", "Импульс", "Разворот", "По режи�
 STATES = ("calm", "normal", "high")
 SIDES = ("up", "down")
 SIZE = 9
+LOCAL = timezone(timedelta(hours=5))
+FORWARD_START = int(datetime(2026, 12, 17, tzinfo=LOCAL).timestamp())
+FORWARD_RULE = {"BTC": RULES[2], "ETH": RULES[0]}
 
 
 def signal(bars, start):
@@ -87,6 +91,7 @@ class Score:
     wins: int = 0
     spent: float = 0.0
     pending: int = 0
+    best: float | None = None
 
     def add(self, trade, winner):
         if winner not in SIDES:
@@ -96,6 +101,8 @@ class Score:
         self.n += 1
         self.wins += int(side == winner)
         self.spent += SIZE * cost
+        pnl = SIZE * (int(side == winner) - cost)
+        self.best = pnl if self.best is None else max(self.best, pnl)
 
     def line(self):
         wait = f" · ждут {self.pending}" if self.pending else ""
@@ -131,9 +138,32 @@ def _windows(db, now):
                 yield asset, (end-300)*1000, samples, outcome
 
 
+def _forward_lines(now, daily):
+    lines = ["", "Новые окна с 17.12 00:00 UTC+5 · BTC разворот, ETH фаворит",
+             "Правила заморожены. Даты и закрытые исполнения отдельно от истории."]
+    if now < FORWARD_START:
+        return lines + ["Отсечка ещё не наступила."]
+    if not daily:
+        return lines + ["Нет пригодных новых окон."]
+    for day, by_asset in sorted(daily.items())[-3:]:
+        booked = sum(score.n for score, _ in by_asset.values())
+        observed = " / ".join(
+            f"{asset} {by_asset[asset][1]}/288" if asset in by_asset else f"{asset} 0/288"
+            for asset in FORWARD_RULE)
+        start = int(datetime.fromisoformat(day).replace(tzinfo=LOCAL).timestamp())
+        suffix = " (сутки ещё идут)" if now < start+86400 else ""
+        lines.append(f"{day}{suffix} · {booked}/30 закрыто · проверено {observed}")
+        for asset, (score, _) in sorted(by_asset.items()):
+            net = SIZE*score.wins-score.spent
+            trimmed = f" · без лучшей ${net-score.best:+.2f}" if score.n > 1 else ""
+            lines.append(f"  {asset}: {score.line()}{trimmed}")
+    lines.append("Сумма по активам без общего лимита позиций, не портфель.")
+    return lines
+
+
 def report(path, now):
     now = int(now)
-    counts, scores = Counter(), defaultdict(Score)
+    counts, scores, daily = Counter(), defaultdict(Score), {}
     with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro", uri=True)) as db:
         for asset, start, samples, winner in _windows(db, now):
             pair = select(sorted(samples))
@@ -161,6 +191,14 @@ def report(path, now):
                 counts["bad"] += 1
                 continue
             counts["checked"] += 1
+            if start >= FORWARD_START*1000:
+                day = datetime.fromtimestamp(start/1000, LOCAL).date().isoformat()
+                by_asset = daily.setdefault(day, {})
+                score, checked = by_asset.get(asset, (Score(), 0))
+                by_asset[asset] = (score, checked+1)
+                candidate = trades.get(FORWARD_RULE[asset])
+                if candidate is not None:
+                    score.add(candidate, winner)
             if not trades:
                 counts["pass"] += 1
             for name, trade in trades.items():
@@ -179,4 +217,4 @@ def report(path, now):
             lines.append(f"{label} · {scores[asset, state].line()}")
         lines.append(f"Обычная с +3¢ вместо +2¢ · {scores[asset, 'stress'].line()}")
     lines.append("\nВарианты пересекаются. Баланс не меняется.")
-    return "\n".join(lines)
+    return "\n".join(lines + _forward_lines(now, daily))
