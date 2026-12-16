@@ -159,3 +159,37 @@ def test_rest_attempt_survives_failed_book(tmp_path, monkeypatch, failed):
         assert "Ошибок первого стакана после запроса REST: 1." in report
     else:
         assert "резерв REST 1" in report
+
+
+def test_slow_late15_plan_does_not_expire_independent_eth15_plan(tmp_path, monkeypatch):
+    c = setup(tmp_path)
+    t = START+300
+    clock = SimpleNamespace(now=float(t))
+    monkeypatch.setattr(r, "time", SimpleNamespace(time=lambda: clock.now))
+    c.get_meta = AsyncMock(return_value=META)
+    c.frame = AsyncMock(side_effect=[frame(t), frame(t+5.25)])
+    sleep = AsyncMock()
+    monkeypatch.setattr(r.asyncio, "sleep", sleep)
+    monkeypatch.setattr(u.lr, "fit", lambda rows: (0., 0.))
+
+    def predict(*args):
+        clock.now = t+.25
+        return .8
+
+    def late_prepare(*args):
+        clock.now = t+2.25
+        return (object(), {}, None)
+
+    observed = []
+    c.late = SimpleNamespace(enabled=True, probe=False, timing_collecting=lambda start: False,
+                             inputs=lambda *args, **kwargs: (object(), None),
+                             prepare=late_prepare, observe=lambda *args: observed.append(args))
+    monkeypatch.setattr(u.lr, "predict", predict)
+    asyncio.run(c.sample(None, "ETH", t))
+
+    sleep.assert_awaited_once_with(3.)
+    assert observed[0][6] == (t+2.25)*1000
+    with closing(c.wallet.connect()) as db:
+        assert db.execute("SELECT ready_ms, fill_ms FROM forecasts").fetchone() == (
+            (t+.25)*1000, (t+5.25)*1000)
+        assert db.execute("SELECT cash FROM state").fetchone()[0] == 291
