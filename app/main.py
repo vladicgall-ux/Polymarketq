@@ -6,7 +6,7 @@ from pathlib import Path
 from .chainlink_feed import ChainlinkFeed
 from .health import Health, worker_finished
 
-from . import alt15, config
+from . import alt15, config, reverse5_alerts
 from .bot import BINANCE_WARNING, TelegramUI
 from .adaptive_eth import AdaptiveEth
 from .db import DB
@@ -100,6 +100,8 @@ async def main():
              asyncio.create_task(engine.send_entry_messages()), asyncio.create_task(spot_stream.run()),
              asyncio.create_task(engine.run_fast_settlement()), asyncio.create_task(engine.run_trade_outbox()),
              asyncio.create_task(md.prefetch_next(settings)), asyncio.create_task(learner.run()), asyncio.create_task(adaptive.run())]
+    if os.getenv("PAPER_REVERSE5_ALERTS", "1").strip() == "1":
+        tasks.append(asyncio.create_task(reverse5_alerts.run(db.path, ui)))
     tasks.extend(asyncio.create_task(wallet.run()) for wallet in (ui.eth_wallet, ui.eth_wallet4, ui.eth_wallet2))
     if "ETH" in settings.get("assets").split(","):
         tasks.extend(asyncio.create_task(coro) for coro in (eth_flow.run(), ui.feed_health.run()))

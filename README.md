@@ -513,3 +513,28 @@ Groq выбирает один из типов проверки с фиксир�
 Для локальной проверки в Linux с установленными зависимостями выполните `python tools/bench_paper.py`. Скрипт создаёт временные синтетические данные для 300 рынков 5m и 180 рынков 15m каждого актива, запускает каждую проверку в отдельном процессе и выводит время, пиковый RSS и отпечаток результата. Строка `forecast` измеряет 20 расчётов. Сравнивайте версии на одинаковой машине и версии Python. Этот тест не измеряет доходность.
 
 Подходы к ограничению истории и очередей сверены с [Hummingbot](https://github.com/hummingbot/hummingbot/blob/master/hummingbot/data_feed/candles_feed/candles_base.py), [Freqtrade](https://github.com/freqtrade/freqtrade/blob/develop/freqtrade/data/dataprovider.py) и [документацией websockets](https://websockets.readthedocs.io/en/16.0/topics/memory.html). Описание метрик есть в [документации Linux](https://docs.kernel.org/admin-guide/cgroup-v2.html).
+
+### BTC 5m: sessions, sizing and protection (PAPER)
+
+`/btc5sessions` is separate from the original `/btcreverse5`. It replays BTC
+market windows from 2026-12-17 19:30 to 2026-12-24 19:30 (UTC+5, end exclusive),
+with three independent $300 paper balances: fixed $9, 3% of available balance
+rounded down to cents, and the same 3% with protection. The protection skips
+high-volatility observations (existing vol5 definition) or a deterioration in
+the selected side's best ask of at least one cent between the same two
+snapshots. The original entry checks, fees, +2¢, 70¢ cap, full depth and one
+open position remain in force. Variants share input windows, not positions.
+
+Session buckets use actual simulated entry timestamps, not outcome publication.
+Shanghai, Hong Kong, London and NYSE equity clocks are optional observational
+labels, including overlaps, Asian midday breaks and Dec 24 half days for
+Hong Kong and London. The report also groups results by pre-entry volatility. The report shows only closed trades in P/L and
+ROI and distinguishes trades unique to each branch. Session performance is
+observational, not a time filter. Nothing updates the main balance or pause.
+
+The unprotected 3% branch sends PAPER entry and settlement notices to the bot
+administrator, with UP/DOWN, cost, stake, free cash, P/L, and a market link.
+Polling runs every 20 seconds; no backfill on startup. A separate local SQLite
+receipt file beside the main DB deduplicates send attempts across restarts.
+Transport failures may leave a notice undelivered; the report still shows the
+journal result. Set `PAPER_REVERSE5_ALERTS=0` to disable notices.

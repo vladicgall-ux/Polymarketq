@@ -16,7 +16,7 @@ STAKE = 9.
 BANK = 300.
 
 
-def entry(start, samples):
+def entry(start, samples, *, stake=STAKE):
     pair = vol5.select(sorted(samples))
     if not pair:
         return None, "нет пары снимков"
@@ -36,11 +36,11 @@ def entry(start, samples):
             return None, "разворот не прошёл условия"
         side, _ = result
         i = 0 if side == "up" else 2
-        # The $9 fill must fit at the displayed best ask at both snapshots.
-        buy = [simulate_buy([frame[i:i+2]], STAKE, 0., .02, fee, band=PAPER_BAND)
+        # The entire stake must fit at the displayed best ask at both snapshots.
+        buy = [simulate_buy([frame[i:i+2]], stake, 0., .02, fee, band=PAPER_BAND)
                for frame in (a, b)]
         if not all(buy) or not math.isfinite(buy[1]["shares"]):
-            return None, "на $9 не хватает глубины"
+            return None, "на $9 не хватает глубины" if stake == STAKE else "не хватает глубины на ставку"
         return (side, buy[1]["shares"], start+u), None
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError):
         return None, "некорректный снимок"
