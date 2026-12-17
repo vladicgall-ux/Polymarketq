@@ -119,7 +119,7 @@ def _frame(payload, stamp, earliest=0):
     return [*payload["up_asks"][0], *payload["down_asks"][0]]
 
 
-def _windows(db, now, *, since=None, until=None):
+def _windows(db, now, *, since=None, until=None, include_known=False):
     # Release the read lock between chunks, even with a long observation history.
     low_bound = now-14*86400 if since is None else since
     high_bound = now+301 if until is None else until
@@ -137,7 +137,8 @@ def _windows(db, now, *, since=None, until=None):
                 samples.setdefault(stamp-(end-300)*1000, payload)
             if slug == f"{asset.lower()}-updown-5m-{end-300}":
                 outcome = winner.lower() if winner and known and end <= known <= now else None
-                yield asset, (end-300)*1000, samples, outcome
+                row = (asset, (end-300)*1000, samples, outcome)
+                yield (*row, known if outcome else None) if include_known else row
 
 
 def _forward_lines(now, daily):
