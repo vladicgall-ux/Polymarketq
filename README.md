@@ -538,3 +538,31 @@ Polling runs every 20 seconds; no backfill on startup. A separate local SQLite
 receipt file beside the main DB deduplicates send attempts across restarts.
 Transport failures may leave a notice undelivered; the report still shows the
 journal result. Set `PAPER_REVERSE5_ALERTS=0` to disable notices.
+
+### BTC adaptive PAPER v1 (`/adaptive5`)
+
+Independent read-only experiment, 19 Dec 2026 12:00 to 26 Dec 12:00 Chelyabinsk
+(UTC+5). Main account, original `/btcreverse5`, `/btc5sessions`, and `/vol5`
+remain unchanged. A new versioned field stores only pre-entry candle features;
+no historical backfill. Binance is guidance, settlement is Polymarket.
+
+* Trend: agreement of prior 5/15 closed-minute returns, normalized by the prior
+  minute RMS; directional efficiency thresholds .45/.30; first completed minute
+  agrees (at least .5 RMS). Bounce hypothesis: the same directional prior market
+  moves, first completed minute against them; both require non-decreasing
+  normalized selected-side ask at second fresh snapshot. High-volatility or
+  uncertain regime skips. This is not a calibrated probability or verified edge.
+* Both frames must meet the existing all-in price and liquidity requirements;
+  simulated full stake at best ask including Gamma fee, 2¢ and 5–12s. No real orders.
+* Independent $300 paper accounts replay the same new interval: reversal $9,
+  reversal 3%, a 3% reversal control restricted to windows with new features,
+  adaptive 3%, adaptive 3% with 6% day-start loss/peak giveback cap
+  (worst-case entry stake included; stops until new local day), and adaptive
+  3% with a temporary pause after three consecutive settled losses (30 minutes,
+  then two eligible same-mode/side observations no more than 10 minutes apart;
+  a rejected observation resets confirmation). Separate no-trade baseline. Closed outcomes
+  used only when known, one outstanding position. Day attribution by known time.
+* No threshold retuning on this interval. A live deployment during/after start
+  means missing new features and reduced coverage; do not compare unreported
+  missed windows as successful predictions. Profit, drawdown, execution count,
+  daily P/L and sensitivity without best trade must be checked before conclusions.
