@@ -70,14 +70,14 @@ def classify(feat):
         return None, 'нет новых признаков'
 
 
-def entry(start, samples, stake):
+def entry(start, samples, stake, *, classifier=classify):
     pair = vol5.select(sorted(samples))
     if not pair:
         return None, 'нет пары снимков'
     t,u = pair
     try:
         first, second = json.loads(samples[t]), json.loads(samples[u])
-        side, reason = classify(first.get('adaptive5'))
+        side, reason = classifier(first.get('adaptive5'))
         if side is None:
             return None, reason
         a = vol5._frame(first, start+t)
@@ -186,10 +186,11 @@ class Result:
         self.opened = None
 
 
-def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False):
+def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
+           start_at=START, end_at=END, adaptive_entry=entry):
     r = Result()
     for asset,start,samples,winner,known in rows:
-        if asset != 'BTC' or not START*1000 <= start < END*1000:
+        if asset != 'BTC' or not start_at*1000 <= start < end_at*1000:
             continue
         pair = vol5.select(sorted(samples))
         if not pair:
@@ -209,7 +210,7 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False):
             r.skips['не хватает баланса'] += 1
             continue
         if adaptive:
-            trade,reason = entry(start,samples,stake)
+            trade,reason = adaptive_entry(start,samples,stake)
         else:
             trade,reason = reverse5.entry(start,samples,stake=stake)
             if trade:
