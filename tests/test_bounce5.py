@@ -83,3 +83,59 @@ def test_handler_reads_real_journal_with_comparison(tmp_path, monkeypatch):
     assert 'Новый отскок: 1/1' in out and 'открыто 1' in out
     assert db.state()['paused'] and db.state()['balance']==300 and not db.open_trades()
     assert adaptive5.report(db.path,start+550) == before
+
+
+@pytest.mark.parametrize('feat,direction', [
+    (feature(z15=-.99, body=1), 'up'),
+    (feature(z15=.99, body=-1), 'down'),
+    (feature(z15=0, body=1), None),
+    (feature(z15=-.99, e15=.29, body=1), None),
+    (feature(z15=-.99, body=.49), None),
+    (feature(z15=-.99, body=-1), None),
+    (feature(z15=-.99, body=1, state='high'), None),
+    (feature(z15=float('nan'), body=1), None),
+])
+def test_strength_candidate_changes_only_strength(feat, direction):
+    assert bounce5.classify(feat)[0] is None
+    assert bounce5.classify_without_strength(feat)[0] == direction
+
+
+def test_strength_candidate_respects_execution_and_new_cutoff():
+    start = bounce5.STRENGTH_START
+    feat = feature(z15=-.99, body=1)
+    for kwargs, expected in [({}, True), ({'stale': True}, False),
+                             ({'price': .69}, False), ({'size': 2}, False),
+                             ({'shift': -.01}, False), ({'shift': .03}, False)]:
+        _, t, samples, *_ = row(start, feat=feat, **kwargs)
+        assert bool(bounce5.entry_without_strength(t, samples, 9)[0]) == expected
+        assert bounce5.entry(t, samples, 9)[0] is None
+    rows = [row(start-300, feat=feat), row(start, feat=feat), row(start+300, feat=feat)]
+    before = '\n'.join(bounce5.strength_report(rows, start-1))
+    pending = '\n'.join(bounce5.strength_report(rows[:2], start+309))
+    after = '\n'.join(bounce5.strength_report(rows, start+550))
+    assert 'ещё не начались' in before
+    assert 'Общих окон: 1' in pending and '0 закрытий · ROI не измерен · открыто 1' in pending
+    assert 'Общих окон: 2' in after
+    assert 'Контроль: с порогом силы 15m: 0 закрытий' in after
+    assert 'Кандидат: без порога силы 15m: 1/1' in after
+    assert 'открыто 1' in after
+
+
+def test_full_report_strength_section_read_only(tmp_path):
+    db = DB(tmp_path/'journal.db', 300)
+    db.pause(True)
+    start = bounce5.STRENGTH_START
+    feat = feature(z15=-.99, body=1)
+    for epoch in [start-300,start,start+300]:
+        _, base, samples, *_ = row(epoch, feat=feat)
+        slug = f'btc-updown-5m-{epoch}'
+        for elapsed, sample in samples.items():
+            db.log_market(slug,'BTC',epoch+300,elapsed//5000,base+elapsed,.5,sample)
+        db.finalize_market_log(slug,epoch+300,epoch+310,'up')
+    before = db.state()
+    out = bounce5.report(db.path,start+550)
+    old, new = out.split('Проверка порога силы 15m')
+    assert 'общих пар 3' in old and 'Новый отскок: 0 закрытий' in old
+    assert 'Общих окон: 2' in new and 'Кандидат: без порога силы 15m: 1/1' in new
+    assert len(out) < 4096
+    assert db.state() == before and not db.open_trades()

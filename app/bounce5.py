@@ -11,16 +11,17 @@ from . import adaptive5 as v1, vol5
 
 START = int(datetime(2026, 12, 20, tzinfo=vol5.LOCAL).timestamp())
 END = v1.END
+STRENGTH_START = int(datetime(2026, 12, 20, 12, tzinfo=vol5.LOCAL).timestamp())
 
 
-def classify(feat):
+def classify(feat, *, require_strength=True):
     # Reuse v1 validation and high-volatility rejection, not its trend decision.
     _, reason = v1.classify(feat)
     if reason in ('нет новых признаков', 'некорректные признаки',
                   'защита высокой волатильности'):
         return None, reason
     z15, e15, body = (feat[k] for k in ('z15', 'e15', 'body'))
-    if abs(z15) < 1 or e15 < .30:
+    if (require_strength and abs(z15) < 1) or e15 < .30:
         return None, 'нет выраженного движения за 15 минут'
     if abs(body) < .5:
         return None, 'слабая первая минута'
@@ -31,6 +32,33 @@ def classify(feat):
 
 def entry(start, samples, stake):
     return v1.entry(start, samples, stake, classifier=classify)
+
+
+def classify_without_strength(feat):
+    return classify(feat, require_strength=False)
+
+
+def entry_without_strength(start, samples, stake):
+    return v1.entry(start, samples, stake, classifier=classify_without_strength)
+
+
+def strength_report(common, now):
+    title = ('Проверка порога силы 15m · PAPER · с 20.12 12:00 Челябинск. '
+             'Одинаковые окна, расходы и дневная защита 6%.')
+    if now < STRENGTH_START:
+        return [title, 'Новые окна сравнения ещё не начались.']
+    windows = [r for r in common if STRENGTH_START*1000 <= r[1] < END*1000]
+    lines = [title, f'Общих окон: {len(windows)}.']
+    for label, fn in [
+        ('Контроль: с порогом силы 15m', entry),
+        ('Кандидат: без порога силы 15m', entry_without_strength),
+    ]:
+        r = v1.replay(windows, now, adaptive=True, dynamic=True, protected=True,
+                      start_at=STRENGTH_START, end_at=END, adaptive_entry=fn)
+        lines.append(f'{label}: {v1.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
+        if r.skips:
+            lines.append('  Пропуски: '+', '.join(f'{k}: {n}' for k,n in r.skips.most_common(3)))
+    return lines
 
 
 def feature_for(samples, start, now):
@@ -99,6 +127,7 @@ def report(path, now):
         lines += [f'{label}: {v1.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}']
         if r.skips and adaptive and fn is entry:
             lines += ['  Пропуски: '+', '.join(f'{k}: {n}' for k,n in r.skips.most_common(5))]
+    lines += strength_report(common, now)
     lines += ['Только чтение журнала. Основная стратегия, счета и прежние тесты не изменены.']
     return '\n'.join(lines)
 
