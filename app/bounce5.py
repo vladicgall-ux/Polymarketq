@@ -7,10 +7,11 @@ import json
 from pathlib import Path
 import sqlite3
 
-from . import adaptive5 as v1, vol5
+from . import adaptive5 as v1, reverse5, reverse5_sessions, vol5
 
 START = int(datetime(2026, 12, 20, tzinfo=vol5.LOCAL).timestamp())
 END = v1.END
+ROUTE_START = int(datetime(2026, 12, 20, 17, tzinfo=vol5.LOCAL).timestamp())
 STRENGTH_START = int(datetime(2026, 12, 20, 12, tzinfo=vol5.LOCAL).timestamp())
 
 
@@ -58,6 +59,66 @@ def strength_report(common, now):
         lines.append(f'{label}: {v1.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
         if r.skips:
             lines.append('  Пропуски: '+', '.join(f'{k}: {n}' for k,n in r.skips.most_common(3)))
+    return lines
+
+
+def route_classifier(feat):
+    side, reason = v1.classify(feat)
+    if side is None and reason == 'неопределённый тренд':
+        return classify(feat)
+    return side, reason
+
+
+def protected_fill(samples, fill, reason):
+    if fill is None:
+        return None, reason
+    try:
+        rejection = reverse5_sessions.protection(samples, fill[0])
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return None, 'нет данных для защиты'
+    return (None, rejection) if rejection else (fill, None)
+
+
+def protected_reverse(start, samples, stake):
+    trade, reason = reverse5.entry(start, samples, stake=stake)
+    return protected_fill(samples, (*trade, 'разворот') if trade else None, reason)
+
+
+def routed_entry(start, samples, stake):
+    pair = vol5.select(sorted(samples))
+    if not pair:
+        return None, 'нет пары снимков'
+    try:
+        feat = json.loads(samples[pair[0]]).get('adaptive5')
+        _, reason = v1.classify(feat)
+        if reason in ('нет новых признаков', 'некорректные признаки',
+                      'защита высокой волатильности'):
+            return None, reason
+        if feat['state'] == 'calm':
+            trade, reason = protected_reverse(start, samples, stake)
+            return ((*trade[:3], 'тихий рынок: разворот'), None) if trade else (None, reason)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return None, 'некорректный снимок'
+    # Never substitute a different signal after a rejected execution.
+    trade, reason = v1.entry(start, samples, stake, classifier=route_classifier)
+    return protected_fill(samples, trade, reason)
+
+
+def route_report(common, now):
+    title = ('Адаптивные режимы против защищённого разворота · PAPER · с 20.12 17:00 Челябинск. '
+             'Одинаковые окна, расходы, защита по цене/волатильности и дневной лимит 6%.')
+    if now < ROUTE_START:
+        return [title, 'Новые окна сравнения ещё не начались.']
+    windows = [r for r in common if ROUTE_START*1000 <= r[1] < END*1000]
+    lines = [title, f'Общих окон: {len(windows)}.']
+    for label, fn in [('Защищённый разворот', protected_reverse), ('Адаптивные режимы', routed_entry)]:
+        r = v1.replay(windows, now, adaptive=True, dynamic=True, protected=True,
+                      start_at=ROUTE_START, end_at=END, adaptive_entry=fn)
+        lines.append(f'{label}: {v1.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
+        if label == 'Адаптивные режимы':
+            lines.append('  Входы по режиму: ' + (', '.join(f'{k}: {n}' for k,n in r.modes.items()) or 'нет'))
+            if r.skips:
+                lines.append('  Пропуски: ' + ', '.join(f'{k}: {n}' for k,n in r.skips.most_common(3)))
     return lines
 
 
@@ -128,6 +189,7 @@ def report(path, now):
         if r.skips and adaptive and fn is entry:
             lines += ['  Пропуски: '+', '.join(f'{k}: {n}' for k,n in r.skips.most_common(5))]
     lines += strength_report(common, now)
+    lines += route_report(common, now)
     lines += ['Только чтение журнала. Основная стратегия, счета и прежние тесты не изменены.']
     return '\n'.join(lines)
 

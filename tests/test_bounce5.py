@@ -139,3 +139,47 @@ def test_full_report_strength_section_read_only(tmp_path):
     assert 'Общих окон: 2' in new and 'Кандидат: без порога силы 15m: 1/1' in new
     assert len(out) < 4096
     assert db.state() == before and not db.open_trades()
+
+
+def test_routed_regimes_and_execution_guards():
+    start = bounce5.ROUTE_START
+    for feat, mode in [
+        (feature(state='calm', z5=0, z15=0), 'тихий рынок: разворот'),
+        (feature(), 'тренд'),
+        (feature(z5=0, z15=-2, body=1), 'отскок'),
+        (feature(state='high'), None),
+        (feature(z5=0, z15=0), None),
+    ]:
+        _, t, samples, *_ = row(start, feat=feat)
+        fill, _ = bounce5.routed_entry(t, samples, 9)
+        assert (fill[3] if fill else None) == mode
+    for fn in (bounce5.protected_reverse, bounce5.routed_entry):
+        for kwargs in ({'shift': .01}, {'stale': True}, {'size': 2}):
+            _, t, samples, *_ = row(start, feat=feature(state='calm'), **kwargs)
+            assert fn(t, samples, 9)[0] is None
+
+
+def test_route_forward_only_same_day_limit():
+    start = bounce5.ROUTE_START
+    data = [row(start+i*300, 'down') for i in range(-1,5)]
+    assert 'ещё не начались' in bounce5.route_report(data, start-1)[1]
+    result = '\n'.join(bounce5.route_report(data, start+1750))
+    assert 'Общих окон: 5' in result
+    assert result.count('0/2 побед') == 2
+    assert 'тренд: 2' in result
+
+
+def test_route_report_sample_stays_under_telegram_limit(tmp_path):
+    db = DB(tmp_path/'journal.db', 300)
+    start = bounce5.ROUTE_START
+    for i, feat in enumerate([feature(state='calm'), feature(), feature(z5=0, z15=-2),
+                              feature(state='high'), feature(z5=0, z15=0)]):
+        epoch = start+300*i
+        _, base, samples, *_ = row(epoch, feat=feat)
+        slug = f'btc-updown-5m-{epoch}'
+        for elapsed, sample in samples.items():
+            db.log_market(slug,'BTC',epoch+300,elapsed//5000,base+elapsed,.5,sample)
+        db.finalize_market_log(slug,epoch+300,epoch+310,'up')
+    report = bounce5.report(db.path, start+1750)
+    assert 'Адаптивные режимы против защищённого разворота' in report
+    assert 'тихий рынок: разворот: 1' in report and len(report) < 4096
