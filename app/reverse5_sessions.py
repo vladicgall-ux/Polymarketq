@@ -89,7 +89,8 @@ class Event:
         return f"{self.start}:{self.kind}"
 
 
-def replay(rows, now, *, dynamic=False, protected=False):
+def replay(rows, now, *, dynamic=False, protected=False,
+           start_at=START, end_at=END, calm_only=False):
     balance = peak = reverse5.BANK
     total = dd = 0.
     opened = None
@@ -113,7 +114,7 @@ def replay(rows, now, *, dynamic=False, protected=False):
         opened = None
 
     for asset, start, samples, winner, known in rows:
-        if asset != "BTC" or not START * 1000 <= start < END * 1000:
+        if asset != "BTC" or not start_at * 1000 <= start < end_at * 1000:
             continue
         pair = vol5.select(sorted(samples))
         if pair is None:
@@ -133,6 +134,9 @@ def replay(rows, now, *, dynamic=False, protected=False):
             continue
         if opened is not None:
             skips["предыдущая позиция не рассчитана"] += 1
+            continue
+        if calm_only and regime_for(samples) != "calm":
+            skips["не низкая волатильность"] += 1
             continue
         side, shares, _ = trade
         reason = protection(samples, side) if protected else None
