@@ -14,6 +14,7 @@ from pathlib import Path
 import sqlite3
 
 from . import reverse5, vol5
+from .reverse5_sessions import Event
 from .execution import PAPER_BAND, simulate_buy
 
 START = int(datetime(2026, 12, 19, 12, tzinfo=vol5.LOCAL).timestamp())
@@ -168,6 +169,9 @@ class Result:
     guard: DayGuard = field(default_factory=DayGuard)
     recovery: Recovery = field(default_factory=Recovery)
 
+    events: list = field(default_factory=list)
+    entry_event: Event | None = None
+
     def settle(self, through):
         if self.opened is None:
             return
@@ -183,14 +187,21 @@ class Result:
         self.dd = max(self.dd,self.peak-self.balance)
         self.closed.append((known*1000,stake,payout-stake,mode))
         self.recovery.settle(known*1000,payout-stake)
+        if self.entry_event is not None:
+            e = self.entry_event
+            self.events.append(Event('close', known*1000, e.start, e.entered, side,
+                                     stake, e.cost, self.balance,
+                                     self.balance-reverse5.BANK, payout-stake))
+            self.entry_event = None
         self.opened = None
 
 
 def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
-           start_at=START, end_at=END, adaptive_entry=entry):
+           start_at=START, end_at=END, adaptive_entry=entry,
+           market_asset="BTC", collect_events=False):
     r = Result()
     for asset,start,samples,winner,known in rows:
-        if asset != 'BTC' or not start_at*1000 <= start < end_at*1000:
+        if asset != market_asset or not start_at*1000 <= start < end_at*1000:
             continue
         pair = vol5.select(sorted(samples))
         if not pair:
@@ -228,6 +239,10 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
             continue
         r.balance -= stake
         r.opened = (side,shares,stake,winner,known,mode)
+        if collect_events:
+            r.entry_event = Event('open', stamp, start, stamp, side, stake, stake/shares,
+                                  r.balance, r.balance+stake-reverse5.BANK)
+            r.events.append(r.entry_event)
         r.modes[mode] += 1
     r.settle(now*1000)
     return r

@@ -7,7 +7,7 @@ import sqlite3
 import logging
 import time
 
-from . import adaptive5, config, risk, vol5
+from . import adaptive5, config, eth_bounce5, risk, vol5
 from .calibration import comparison_report
 from .execution import simulate_buy
 from .feeds import sigma_per_sec, window_open
@@ -307,7 +307,8 @@ class Engine:
                 and meta.get("resolution_source") == f"https://data.chain.link/streams/{asset.lower()}-usd-twap-60s-streams"
                 and getattr(self.feed, "uses_binance", lambda _: False)(asset)):
             details["vol5_signal"] = vol5.signal(kl, epoch)
-            if asset == "BTC" and adaptive5.START <= epoch < adaptive5.END:
+            if ((asset == "BTC" and adaptive5.START <= epoch < adaptive5.END)
+                    or (asset == "ETH" and eth_bounce5.START <= epoch < eth_bounce5.END)):
                 details["adaptive5_signal"] = adaptive5.features(kl, epoch)
 
         if asset == "ETH" and self.eth_flow is not None:
