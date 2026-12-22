@@ -7,7 +7,7 @@ import sqlite3
 import logging
 import time
 
-from . import adaptive5, config, eth_bounce5, risk, vol5
+from . import adaptive5, chart5, config, eth_bounce5, risk, vol5
 from .calibration import comparison_report
 from .execution import simulate_buy
 from .feeds import sigma_per_sec, window_open
@@ -310,6 +310,8 @@ class Engine:
             if ((asset == "BTC" and adaptive5.START <= epoch < adaptive5.END)
                     or (asset == "ETH" and eth_bounce5.START <= epoch < eth_bounce5.END)):
                 details["adaptive5_signal"] = adaptive5.features(kl, epoch)
+            if chart5.START <= epoch < chart5.END:
+                details["chart5_signal"] = chart5.features(kl, epoch)
 
         if asset == "ETH" and self.eth_flow is not None:
             details["binance_flow"] = self.eth_flow.snapshot(observed)

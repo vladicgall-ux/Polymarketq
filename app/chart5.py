@@ -1,0 +1,113 @@
+"""Frozen, independent BTC/ETH PAPER study of completed five-minute candle bodies.
+Uses contiguous existing Binance 1m bars; no extra feed requests or live orders.
+"""
+from contextlib import closing
+from datetime import datetime
+import json
+import math
+from pathlib import Path
+import sqlite3
+
+from . import adaptive5, vol5
+
+START = int(datetime(2026, 12, 22, 15, tzinfo=vol5.LOCAL).timestamp())
+END = START + 7 * 86400
+VERSION = 1
+MIN_COST = .27
+
+
+def features(bars, start):
+    base = adaptive5.features(bars, start)
+    if base is None or start % 300:
+        return None
+    # 11 complete 5m bodies, strictly before the current contract opens.
+    # The closed first minute is a separate confirmation; never the live tail.
+    try:
+        prior = bars[-57:-2]
+        if len(prior) != 55 or any(r['t'] != start-3300+i*60 for i,r in enumerate(prior)):
+            return None
+        bodies = [math.log(prior[i+4]['c']/prior[i]['o']) for i in range(0,55,5)]
+        scale = math.sqrt(sum(x*x for x in bodies[:-2])/9)
+        if not math.isfinite(scale) or scale <= 0 or not all(math.isfinite(x) for x in bodies):
+            return None
+        return {'v':VERSION,'state':base['state'],'prev5':bodies[-2]/scale,
+                'last5':bodies[-1]/scale,'body1':base['body']}
+    except (KeyError, ValueError, TypeError, OverflowError, ZeroDivisionError):
+        return None
+
+
+def classify(feat):
+    try:
+        if feat['v'] != VERSION or feat['state'] not in vol5.STATES:
+            return None,'нет признаков графика 5m'
+        a,b,c = (feat[k] for k in ('prev5','last5','body1'))
+        if not all(math.isfinite(x) for x in (a,b,c)):
+            return None,'некорректные признаки'
+        if feat['state'] == 'high':
+            return None,'высокая волатильность'
+        if a*b <= 0 or min(abs(a),abs(b)) < .5 or abs(b) < 1:
+            return None,'нет двух направленных свечей 5m'
+        if abs(c) < .5:
+            return None,'слабая первая минута'
+        return ('up' if c>0 else 'down'), ('продолжение 5m' if c*b>0 else 'отскок 5m')
+    except (KeyError, TypeError, ValueError):
+        return None,'нет признаков графика 5m'
+
+
+def feature_for(samples, start, now):
+    pair = vol5.select(sorted(samples))
+    if not pair or start+pair[1] > now*1000:
+        return None
+    try:
+        f = json.loads(samples[pair[0]]).get('chart5')
+        return f if isinstance(f,dict) and f.get('v')==VERSION else None
+    except (ValueError,TypeError,AttributeError):
+        return None
+
+
+def entry(start,samples,stake):
+    f = feature_for(samples,start,(start+300000)//1000)
+    return fill(start,samples,stake,lambda _:classify(f))
+
+
+def control(start,samples,stake):
+    # Existing reversal signal, with the same book checks, confirmation and cost.
+    def classifier(_):
+        f = feature_for(samples,start,(start+300000)//1000)
+        try:
+            if f['state']=='high': return None,'высокая волатильность'
+            c=f['body1']
+            if not math.isfinite(c) or c==0: return None,'нет направления'
+            return ('down' if c>0 else 'up'),'разворот контроль'
+        except (KeyError,TypeError,ValueError):
+            return None,'нет признаков графика 5m'
+    return fill(start,samples,stake,classifier)
+
+
+def fill(start,samples,stake,classifier):
+    trade,reason=adaptive5.entry(start,samples,stake,classifier=classifier)
+    if trade and stake/trade[1] < MIN_COST-1e-12:
+        return None,"итоговая цена ниже 27¢"
+    return trade,reason
+
+
+def report(path,now):
+    lines=['BTC и ETH · тела закрытых свечей 5m · PAPER',
+           '22.12 15:00 – 29.12 15:00 Челябинск. $300 на вариант и актив, 3%, одна позиция.',
+           'Две направленные закрытые свечи 5m; первая закрытая минута подтверждает продолжение/отскок. Без порога 15m.',
+           'Те же снимки 5–12 с, комиссия, +2¢, итоговая цена 27–70¢, защита 6%. Сравнение на общих новых окнах.']
+    if now<START: return '\n'.join(lines+['Новые окна ещё не начались.'])
+    if now>=START+13*86400: return '\n'.join(lines+['Журнал мог быть очищен; итоги недоступны.'])
+    with closing(sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro',uri=True,timeout=3)) as db:
+        rows=list(vol5._windows(db,now,since=START+300,until=min(END+1,now+301),include_known=True))
+    for asset in ('BTC','ETH'):
+        raw=[r for r in rows if r[0]==asset and START*1000<=r[1]<END*1000]
+        common=[r for r in raw if feature_for(r[2],r[1],now) is not None]
+        lines.append(f'{asset}: {len(raw)} окон, общих с признаками {len(common)}.')
+        for label, fn in [('Контроль',control),('График 5m',entry)]:
+            r=adaptive5.replay(common,now,adaptive=True,dynamic=True,protected=True,start_at=START,end_at=END,
+                                adaptive_entry=fn,market_asset=asset,collect_events=True)
+            lines.append(f'  {label}: {adaptive5.summary(r.closed)} · свободно ${r.balance:.2f} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
+            if r.modes: lines.append('    Режимы: '+', '.join(f'{k}: {v}' for k,v in r.modes.items()))
+            if label=='График 5m' and r.skips: lines.append('    Пропуски: '+', '.join(f'{k}: {v}' for k,v in r.skips.most_common(4)))
+    return '\n'.join(lines+['Окна принимаются.' if now<END else 'Новые окна завершены.','Только журнал; реальные ордера отсутствуют.'])

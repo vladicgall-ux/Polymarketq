@@ -7,10 +7,10 @@ import sqlite3
 from . import reverse5_sessions as sessions, vol5
 
 START = int(datetime(2026, 12, 21, 14, tzinfo=vol5.LOCAL).timestamp())
-END = START + 7 * 86400
+END = int(datetime(2026, 12, 22, 14, tzinfo=vol5.LOCAL).timestamp())  # user ended experiment
 TITLE = (
     "BTC 5m · защита и низкая волатильность · PAPER\n"
-    "21.12 14:00 – 28.12 14:00 Челябинск, только новые окна.\n"
+    "21.12 14:00 – 22.12 14:00 Челябинск, только новые окна.\n"
     "Два независимых счёта по $300, ставка 3%, одна позиция. "
     "Одинаковые комиссия, +2¢, 5–12 с, лимит 70¢ и защита. "
     "Единственное отличие: кандидат допускает только calm (отношение ≤0,8)."

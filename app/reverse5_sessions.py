@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from . import reverse5, vol5
 
 START = int(datetime(2026, 12, 17, 19, 30, tzinfo=vol5.LOCAL).timestamp())
-END = START + 7 * 86400
+END = int(datetime(2026, 12, 22, 14, tzinfo=vol5.LOCAL).timestamp())  # user ended experiment
 NY = ZoneInfo("America/New_York")
 SH = ZoneInfo("Asia/Shanghai")
 HK = ZoneInfo("Asia/Hong_Kong")
@@ -176,12 +176,14 @@ def fmt_event(e):
 
 def report(path, now):
     lines = ["BTC 5m · сессии и защита · PAPER",
-             "17.12 19:30 – 24.12 19:30 Челябинск. По $300 на вариант, одна позиция.",
+             "17.12 19:30 – 22.12 14:00 Челябинск. По $300 на вариант, одна позиция.",
              "Текущий тест по $9 не меняется. Здесь варианты начинаются с одной новой отсечки."]
     if now < START:
         return "\n".join(lines + ["Новые окна ещё не начались."])
     if now >= START + 13 * 86400:
         return "\n".join(lines + ["Исходный журнал уже может быть очищен."])
+    if now >= END:
+        lines.append("Завершён по решению пользователя; новые входы запрещены, прежние рассчитываются.")
     rows = rows_for(path, now)
     outputs = {}
     for name, dyn, protect in (("Контроль $9", False, False), ("3% без защиты", True, False),

@@ -17,7 +17,7 @@ from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup,
 )
 
-from . import impulse15, impulse15_audit, late15_capacity, maker15, vol5, cal5, reverse5, reverse5_sessions, adaptive5, bounce5, calm5, calm5_audit, eth_bounce5, mirror5, mirror5wide
+from . import impulse15, impulse15_audit, late15_capacity, maker15, vol5, cal5, reverse5, reverse5_sessions, adaptive5, bounce5, calm5, calm5_audit, eth_bounce5, mirror5, mirror5wide, chart5
 from . import adaptive_eth, btc_band, btc_filters, calibration, config, cross15, edge, eth15_chainlink, eth15_exit, eth15_exit_fixed, eth15_forward, eth_depth, eth_fast, eth_models, eth_pace, eth_prices, eth_thresholds, groq_review, latency, paper_candidate, paper_combo, paper_signal, pair15, unified15
 from .research import timing_report
 from .settings import SPECS, Settings, parse
@@ -55,6 +55,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("adaptive5", "BTC 5m · адаптивный PAPER"),
             ("bounce5", "BTC 5m · отдельный отскок PAPER"),
             ("mirror5", "BTC 5m · зеркальный разворот · PAPER"),
+            ("chart5", "BTC/ETH · свечи 5m · PAPER"),
             ("mirror5wide", "BTC 5m · зеркало 27–70¢ · PAPER"),
             ("ethbounce5", "ETH 5m · отскок и сравнение с BTC · PAPER"),
             ("btcreverse5", "BTC 5m · виртуальный портфель разворота"),
@@ -489,6 +490,11 @@ class TelegramUI:
         async def mirror5_report(m: Message):
             selected = (getattr(m, 'text', None) or '').partition(' ')[2].strip()
             output = await self._history_report(mirror5.report, self.db.path, int(time.time()), selected)
+            await m.answer(html.escape(output))
+
+        @d.message(Command("chart5"))
+        async def chart5_report(m: Message):
+            output = await self._history_report(chart5.report, self.db.path, int(time.time()))
             await m.answer(html.escape(output))
 
         @d.message(Command("mirror5wide"))
