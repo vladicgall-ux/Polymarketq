@@ -1,0 +1,57 @@
+"""Forward-only PAPER test of mirror price deterioration; frozen separate books."""
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+import sqlite3
+
+from . import adaptive5, mirror5, vol5
+
+START = int(datetime(2026, 12, 22, 10, tzinfo=vol5.LOCAL).timestamp())
+END = START + 7 * 86400
+MIN_COST = .27
+
+
+def entry(start, samples, stake, *, relaxed=False):
+    return mirror5.entry(start, samples, stake, mirror=True, min_fill_cost=MIN_COST,
+                         max_move=None if relaxed else .020000001)
+
+
+def report(path, now):
+    lines = [
+        'BTC 5m · зеркальная цена 27–70¢ · отдельный PAPER',
+        '22.12 10:00 – 29.12 10:00 Челябинск · $300 на вариант · 3% · одна позиция.',
+        'Тот же исходный сигнал и свежие снимки 5–12 с, полная глубина, комиссия и +2¢. '
+        '27–70¢ — итоговая цена за контракт со всеми расходами.',
+        'Вариант без отсечения роста: конечная цена может вырасти более чем на 2¢, '
+        'но максимальная цена и прочие проверки не меняются.',
+    ]
+    if now < START:
+        return '\n'.join(lines+['Новые окна ещё не начались.'])
+    if now >= START+13*86400:
+        return '\n'.join(lines+['Исходный журнал мог быть очищен; итоги недоступны.'])
+    with closing(sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro', uri=True, timeout=3)) as db:
+        rows = [r for r in vol5._windows(db, now, since=START+300,
+                                         until=min(END+1, now+301), include_known=True)
+                if r[0] == 'BTC']
+    lines += [f'Наблюдалось окон BTC: {len(rows)}.',
+              'Окна принимаются.' if now < END else 'Новые входы завершены.']
+    opened = []
+    results = []
+    for label, fn in [
+        ('Старое зеркало 20–70¢, рост ≤2¢', lambda s,w,k: mirror5.entry(s,w,k,mirror=True)),
+        ('Контроль 27–70¢, рост ≤2¢', entry),
+        ('Кандидат 27–70¢, без отсечения роста', lambda s,w,k: entry(s,w,k,relaxed=True)),
+    ]:
+        r = adaptive5.replay(rows, now, adaptive=True, dynamic=True, start_at=START,
+                             end_at=END, adaptive_entry=fn, collect_events=True)
+        results.append(r)
+        opened.append({e.start for e in r.events if e.kind == 'open'})
+        lines.append(f'{label}: {adaptive5.summary(r.closed)} · свободно ${r.balance:.2f} · '
+                     f'открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
+        if r.skips:
+            lines.append('  Пропуски: '+', '.join(f'{why}: {n}' for why,n in r.skips.most_common(5)))
+    _, c, m = opened
+    lines += [f'27–70¢: оба {len(c&m)}, только с ограничением {len(c-m)}, только без ограничения {len(m-c)}.',
+              'Разница включает занятость позиции и размер ставки; общий журнал только для чтения.',
+              'Основной счёт, исходная стратегия и предыдущие тесты не изменены. Реальных ордеров нет.']
+    return '\n'.join(lines)

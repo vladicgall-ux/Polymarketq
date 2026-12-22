@@ -12,7 +12,7 @@ START = int(datetime(2026, 12, 22, 8, tzinfo=vol5.LOCAL).timestamp())
 END = START + 7 * 86400
 
 
-def entry(start, samples, stake, *, mirror=False, details=None):
+def entry(start, samples, stake, *, mirror=False, details=None, max_move=.020000001, min_fill_cost=None):
     if not mirror:
         trade, reason = reverse5.entry(start, samples, stake=stake)
         return ((*trade, 'контроль'), None) if trade else (None, reason)
@@ -38,12 +38,14 @@ def entry(start, samples, stake, *, mirror=False, details=None):
         if details is not None:
             # Informational only: inspect the same two quotes used for the decision.
             details[start] = (side, a[i], b[i], a[i+1], b[i+1], stake, fee)
-        if b[i] > a[i] + .020000001:
+        if max_move is not None and b[i] > a[i] + max_move:
             return None, 'ухудшилась цена противоположной стороны'
         fills = [simulate_buy([frame[i:i+2]], stake, 0., .02, fee, band=PAPER_BAND)
                  for frame in (a, b)]
         if not all(fills):
             return None, 'цена или глубина противоположной стороны'
+        if min_fill_cost is not None and fills[1]['break_even'] < min_fill_cost-1e-12:
+            return None, 'итоговая цена ниже 27¢'
         return (side, fills[1]['shares'], start+u, 'зеркало'), None
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError):
         return None, 'некорректный снимок'
