@@ -29,10 +29,11 @@ def _local(ts: float) -> str:
 
 
 class Engine:
-    def __init__(self, db, settings, md, feed, strategy, notifier, rt, chainlink=None, groq=None, eth_fast=None, eth_flow=None):
+    def __init__(self, db, settings, md, feed, strategy, notifier, rt, chainlink=None, groq=None, eth_fast=None, eth_flow=None, twap5=None):
         self.db, self.settings, self.md, self.feed = db, settings, md, feed
         self.strategy, self.notifier, self.rt = strategy, notifier, rt
         self.chainlink = chainlink
+        self.twap5 = twap5
         self.groq = groq
         self.eth_fast = eth_fast
         self.eth_flow = eth_flow
@@ -307,6 +308,16 @@ class Engine:
             if up_bid is not None or down_bid is not None:
                 details["bid_snapshot"]={"up":up_bid,"down":down_bid}
         observed = now + (time.monotonic() - started)
+        if (asset in ("BTC", "ETH") and 70 <= observed-epoch < 95
+                and meta.get("resolution_source") == f"https://data.chain.link/streams/{asset.lower()}-usd-twap-60s-streams"):
+            reader = getattr(self.md, "reference_opening", None)
+            gamma = reader(asset, epoch, observed) if reader else None
+            twap = self.twap5.research_snapshot(asset, epoch, observed) if self.twap5 else {}
+            # Only data known at sampling time. Do not mix the official TWAP
+            # with Binance features or replace the frozen PAPER candidate rules.
+            details["reference5"] = {"gamma_opening": gamma,
+                                     "twap_opening": twap.get("opening"),
+                                     "twap_decision": twap.get("decision")}
         # Commit eligible PAPER entries before the research-only writes.
         if not blocked:
             await self.try_paper_entry(meta, snap, op, epoch, now, cfg, previous_candidate,

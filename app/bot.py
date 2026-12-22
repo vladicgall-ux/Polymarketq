@@ -57,6 +57,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("mirror5", "BTC 5m · зеркальный разворот · PAPER"),
             ("chart5", "BTC/ETH · свечи 5m · PAPER"),
             ("fill5audit", "BTC/ETH · исполнение и глубина PAPER"),
+            ("source5", "BTC/ETH · проверка источников данных PAPER"),
             ("mirror5wide", "BTC 5m · зеркало 27–70¢ · PAPER"),
             ("ethbounce5", "ETH 5m · отскок и сравнение с BTC · PAPER"),
             ("btcreverse5", "BTC 5m · виртуальный портфель разворота"),
@@ -141,6 +142,9 @@ class TelegramUI:
     def __init__(self, db, settings: Settings, rt):
         self.db, self.settings, self.rt = db, settings, rt
         self.latency = None
+        self.chainlink_feed = None
+        self.twap_feed = None
+        self.market_data = None
         self.groq = None
         self.lab = None
         self.learner = None
@@ -509,6 +513,32 @@ class TelegramUI:
                 part += line + "\n"
             if part:
                 await m.answer(html.escape(part.rstrip()))
+
+        @d.message(Command("source5"))
+        async def source5_report(m: Message):
+            now = time.time()
+            lines = ["BTC/ETH 5m · источники данных · PAPER",
+                     "Binance и официальный Chainlink TWAP — разные источники; правила не меняются."]
+            for title, feed in (("Chainlink spot", self.chainlink_feed), ("Chainlink TWAP 60s", self.twap_feed)):
+                if feed is None:
+                    lines.append(title + ": не настроен")
+                    continue
+                health = feed.health(now)
+                fresh = ", ".join(f"{a} {age:.2f}с" for a, age in sorted(health["fresh"].items())) or "нет"
+                lines.append(f"{title}: {health['state']} · свежие: {fresh} · обновлений с запуска {health['count']} · "
+                             f"переподключений {health['reconnects']}; последняя ошибка {health['last_error'] or 'нет'}")
+            if self.market_data is not None:
+                health = self.market_data.sequence_health()
+                lines.append(f"Стакан WS: отслеживаются {health['tracked']} исходов, ожидают снимка {health['pending']}; "
+                             f"разрывов {health.get('gap',0)}, восстановлено {health.get('recovered',0)}, "
+                             f"старых/повторных {health.get('duplicate',0)}.")
+                epoch=int(now)//300*300
+                for asset in ("BTC", "ETH"):
+                    row=self.market_data.reference_opening(asset,epoch,now)
+                    value=f"{row[0]:.6f} (известен через {row[1]-epoch:.1f}с)" if row else "нет подтверждённого значения"
+                    lines.append(f"{asset} · официальный старт Gamma: {value}")
+            lines.append("Состояние источников не является результатом стратегии. Реальных ордеров нет.")
+            await m.answer(html.escape("\n".join(lines)))
 
         @d.message(Command("mirror5wide"))
         async def mirror5wide_report(m: Message):

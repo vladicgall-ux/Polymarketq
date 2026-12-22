@@ -158,6 +158,32 @@ def report(path,now):
         if taken:
             lines.append(f'  Медиана второго снимка {statistics.median(p[1] for p in taken)/1000:.1f}с после открытия.')
         lines.append(f'  Снимки bid для будущей проверки раннего выхода: {bids}.')
+        reference_windows = gamma = twap = both = opening_pairs = agreement = 0
+        for r in subset:
+            ref_rows = []
+            for raw in r[2].values():
+                try:
+                    ref = json.loads(raw).get("reference5")
+                    if isinstance(ref, dict):
+                        ref_rows.append(ref)
+                except (ValueError, TypeError, AttributeError):
+                    continue
+            if ref_rows:
+                reference_windows += 1
+                gamma += int(any(ref.get("gamma_opening") for ref in ref_rows))
+                twap += int(any(ref.get("twap_decision") for ref in ref_rows))
+                both += int(any(ref.get("gamma_opening") and ref.get("twap_decision") for ref in ref_rows))
+                for ref in ref_rows:
+                    try:
+                        a, b = ref["gamma_opening"], ref["twap_opening"]
+                        if a and b:
+                            opening_pairs += 1
+                            agreement += int(math.isclose(float(a[0]),float(b[1]),rel_tol=0,abs_tol=1e-6))
+                            break
+                    except (KeyError, TypeError, ValueError, IndexError):
+                        continue
+        lines.append(f"  Отдельный аудит источника: окон {reference_windows}, официальный старт Gamma {gamma}, свежий TWAP {twap}, оба {both}; старт Gamma и TWAP совпал {agreement}/{opening_pairs}.")
+
     lines.append('Исторические метки known_ts относятся к прежнему сбору; после исправления время записывается по фактическому получению ответа.')
     for asset,label,kind,since in KINDS:
         eligible=[]

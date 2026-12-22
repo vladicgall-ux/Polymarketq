@@ -35,7 +35,7 @@ def announce_price_source(ui, chainlink):
         logging.warning(BINANCE_WARNING)
         ui.price_source = BINANCE_WARNING
     else:
-        ui.price_source = "Источник цены: Chainlink"
+        ui.price_source = "Источник цены: Chainlink настроен; наличие свежих данных проверяется отдельно. При отсутствии используется Binance PAPER."
 
 
 async def main():
@@ -63,18 +63,20 @@ async def main():
     chainlink_key = os.getenv("POLYBOLT_CHAINLINK_API_KEY", "").strip()
     chainlink = ChainlinkFeed(credentials, chainlink_key) if chainlink_key and all(credentials.values()) else None
     late_enabled = os.getenv("PAPER_LATE15", "1").strip() != "0"
-    twap = (ChainlinkFeed(credentials, chainlink_key, twap=True, include_btc=late_enabled)
-            if chainlink and os.getenv("PAPER_15M_TWAP", "1").strip() != "0" else None)
+    twap_15_enabled = os.getenv("PAPER_15M_TWAP", "1").strip() != "0"
+    reference_5_enabled = os.getenv("PAPER_5M_REFERENCE", "1").strip() != "0"
+    twap = (ChainlinkFeed(credentials, chainlink_key, twap=True, include_btc=late_enabled or reference_5_enabled)
+            if chainlink and (twap_15_enabled or reference_5_enabled) else None)
     spot_stream = BinanceCandles()
     ui.research15 = Research15(db.path, spot_stream.last_trade.get,
                                chainlink_tick=chainlink.research_snapshot if chainlink else None,
-                               twap_tick=twap.research_snapshot if twap else None,
+                               twap_tick=twap.research_snapshot if twap and twap_15_enabled else None,
                                enabled=os.getenv("PAPER_15M_COLLECT", "1").strip() != "0")
     alt_enabled = ui.research15.enabled and os.getenv("PAPER_ALT15", "0").strip() == "1"
     if alt_enabled and Path(db.path).resolve() == ui.research15.path.with_name("alt15.sqlite3").resolve():
         logging.warning("SOL и DOGE отключены из-за совпадения путей SQLite")
         alt_enabled = False
-    alt_feed = alt15.AltFeed(credentials, chainlink_key) if alt_enabled and twap else None
+    alt_feed = alt15.AltFeed(credentials, chainlink_key) if alt_enabled and twap and twap_15_enabled else None
     ui.alt15 = alt15.Observer(ui.research15.path, enabled=alt_enabled, feed=alt_feed)
     ui.research15.wallet = Eth15Wallet(ui.research15)
     ui.research15.lag_wallet = Lag15Wallet(ui.research15)
@@ -90,12 +92,15 @@ async def main():
     if groq_enabled and not groq:
         logging.warning("Groq PAPER: GROQ_API_KEY не задан, наблюдение выключено")
     engine = Engine(db, settings, md, PriceFeed(md.client, stream=spot_stream),
-                    AdaptiveStrategy(), ui, rt, chainlink, groq=groq, eth_fast=eth_fast, eth_flow=eth_flow)
+                    AdaptiveStrategy(), ui, rt, chainlink, groq=groq, eth_fast=eth_fast, eth_flow=eth_flow, twap5=twap if reference_5_enabled else None)
     announce_price_source(ui, engine.chainlink)
     ui.groq = groq
     md.on_update = engine.book_updated
     spot_stream.on_update = engine.market_updated
     ui.latency = engine.latency
+    ui.chainlink_feed = chainlink
+    ui.twap_feed = twap
+    ui.market_data = md
     tasks = [asyncio.create_task(engine.run()), asyncio.create_task(engine.run_reports()),
              asyncio.create_task(engine.send_entry_messages()), asyncio.create_task(spot_stream.run()),
              asyncio.create_task(engine.run_fast_settlement()), asyncio.create_task(engine.run_trade_outbox()),
@@ -109,8 +114,8 @@ async def main():
         tasks.extend(asyncio.create_task(coro) for coro in (eth_flow.run(), ui.feed_health.run()))
     if ui.research15.enabled:
         tasks.append(asyncio.create_task(ui.research15.run()))
-        if twap:
-            tasks.append(asyncio.create_task(twap.run()))
+    if twap and (reference_5_enabled or ui.research15.enabled):
+        tasks.append(asyncio.create_task(twap.run()))
     if ui.alt15.enabled:
         tasks.append(asyncio.create_task(ui.alt15.run()))
         if alt_feed:

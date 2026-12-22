@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from heapq import nsmallest
+from collections import Counter
 import json
 import logging
 import math
@@ -49,6 +50,18 @@ def market_fee(m):
     return None
 
 
+def _public_opening(ev):
+    """Official opening reference only; never use the final price in a live sample."""
+    try:
+        value = (ev.get("eventMetadata") or {}).get("priceToBeat")
+        if isinstance(value, bool):
+            return None
+        value = float(value)
+        return value if math.isfinite(value) and value > 0 else None
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def parse_event(ev: dict):
     markets = (ev or {}).get("markets") or []
     if not markets:
@@ -64,6 +77,7 @@ def parse_event(ev: dict):
             "closed": bool(m.get("closed")), "prices": _jl(m.get("outcomePrices"), []),
             "resolution_status": m.get("resolutionStatus") or m.get("umaResolutionStatus"),
             "fee_schedule": market_fee(m),
+            "opening_reference": _public_opening(ev),
             "resolution_source": m.get("resolutionSource") or ev.get("resolutionSource"),
             "chainlink": any("chainlink" in str(source).lower() for source in
                              (m.get("resolutionSource"), ev.get("resolutionSource"), m.get("description"),
@@ -122,6 +136,9 @@ class MarketData:
         self._rest_books = {}
         self._rest_retry = {}
         self._retired_streams = set()
+        self._reference_openings = {}
+        self._reference_retry = {}
+        self._sequence_totals = Counter()
 
     async def close(self):
         tasks = [s.task for s in (*self._streams.values(), *self._warm_streams.values())] + list(self._retired_streams)
@@ -138,7 +155,44 @@ class MarketData:
         data = r.json()
         if not isinstance(data,list) or not data or data[0].get("slug") != slug:
             return None
-        return parse_event(data[0])
+        meta = parse_event(data[0])
+        if meta:
+            self._remember_reference(slug, meta, time.time())
+        return meta
+
+    def _remember_reference(self, slug, meta, received):
+        """Archive when the official opening was first available, never backfill."""
+        try:
+            asset, _, _, raw_start = slug.split("-")
+            start = int(raw_start)
+        except (ValueError, TypeError):
+            return
+        if (asset not in ("btc", "eth") or slug != slug_for(asset,start)
+                or not start <= received < start + config.WINDOW_SECONDS
+                or meta.get("closed")
+                or meta.get("resolution_source") != f"https://data.chain.link/streams/{asset}-usd-twap-60s-streams"):
+            return
+        value = meta.get("opening_reference")
+        if value is not None:
+            self._reference_openings.setdefault(slug, (value, received))
+        cutoff = received - 900
+        self._reference_openings = {k:v for k,v in self._reference_openings.items() if v[1] >= cutoff}
+
+    def reference_opening(self, asset, epoch, observed):
+        value = self._reference_openings.get(slug_for(asset, epoch))
+        return value if value and epoch <= value[1] <= observed else None
+
+    async def _reference_prefetch(self, asset, epoch, now):
+        slug = slug_for(asset, epoch)
+        if slug in self._reference_openings or self._reference_retry.get(slug, 0) > now:
+            return
+        self._reference_retry[slug] = now + 10
+        self._reference_retry = {k:v for k,v in self._reference_retry.items() if v >= now - 900}
+        try:
+            async with asyncio.timeout(1.5):
+                await self._event(slug)
+        except Exception as exc:
+            log.debug("Gamma opening reference unavailable: %s", type(exc).__name__)
 
     async def event(self, slug: str):
         now = time.time()
@@ -157,7 +211,13 @@ class MarketData:
     async def prefetch_next(self, settings):
         while True:
             now = time.time()
-            boundary = window_epoch(now) + config.WINDOW_SECONDS
+            epoch = window_epoch(now)
+            boundary = epoch + config.WINDOW_SECONDS
+            # Refresh an opening reference missed by the pre-start cache,
+            # outside the event/quote processing path and at bounded frequency.
+            if 0 <= now-epoch <= 100:
+                assets = [a for a in settings.get("assets").split(",") if a in ("BTC", "ETH")]
+                await asyncio.gather(*(self._reference_prefetch(asset, epoch, now) for asset in assets))
             if boundary - now <= 15:
                 try:
                     assets = settings.get("assets").split(",")
@@ -187,6 +247,7 @@ class MarketData:
             self._bid_snapshot.pop(token, None)
             self._rest_books.pop(token, None)
             self._rest_retry.pop(token, None)
+        self._sequence_totals.update(getattr(stream, "sequence_counts", {}))
         self._retired_streams.add(stream.task)
         stream.task.add_done_callback(self._retired_streams.discard)
         stream.task.cancel()
@@ -328,6 +389,16 @@ class MarketData:
         return {token: (stream.updated_at[token],
                         nsmallest(12, ((p, size) for p, size in levels.items() if 0 < p < 1 and size > 0)))
                 for token, levels in stream.books.items() if now - stream.updated_at[token] <= .15}
+
+    def sequence_health(self):
+        counts = self._sequence_totals.copy()
+        active = 0
+        pending = 0
+        for stream in (*self._streams.values(), *self._warm_streams.values()):
+            counts.update(getattr(stream, "sequence_counts", {}))
+            active += len(getattr(stream, "sequence", {}))
+            pending += len(getattr(stream, "resync", {}))
+        return {"tracked": active, "pending": pending, **counts}
 
     def book_seen_ms(self, token: str):
         return self._book_seen.get(token)

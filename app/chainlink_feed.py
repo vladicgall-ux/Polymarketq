@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import math
+import time
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
@@ -23,6 +24,11 @@ class ChainlinkFeed:
         self.latest = {}
         self.on_update = on_update
         self.opening = {}
+        self.health_state = "not_connected"
+        self.last_received = None
+        self.received_count = 0
+        self.last_error = None
+        self.reconnects = 0
 
     def subscription(self):
         return {"op": "subscribe", "rid": "s1", "subscriptions": [
@@ -54,8 +60,13 @@ class ChainlinkFeed:
                 continue
             if asset not in self.latest or ts > self.latest[asset][0]:
                 self.latest[asset] = (ts, price)
-            period = 900 if self.twap else 300
-            epoch = int(ts) // period * period
+                self.last_received = time.time()
+                self.received_count += 1
+                self.health_state = "receiving"
+                self.last_error = None
+            # Both 5m and 15m use a 60s TWAP; store exact 5m boundaries.
+            # Existing 15m lookup still reads the same boundary keys.
+            epoch = int(ts) // 300 * 300
             if ts - epoch <= (0 if self.twap else 2):
                 key = (asset, epoch)
                 if key not in self.opening or ts < self.opening[key][0]:
@@ -81,11 +92,22 @@ class ChainlinkFeed:
             "decision": latest if latest and latest[0] >= epoch and 0 <= observed - latest[0] <= 5 else None,
         }
 
+    def health(self, now):
+        fresh = {asset: round(max(0., now - tick[0]), 3)
+                 for asset, tick in self.latest.items() if 0 <= now - tick[0] <= 5}
+        return {"state": self.health_state, "fresh": fresh, "count": self.received_count,
+                "last_error": self.last_error, "reconnects": self.reconnects,
+                "received_age": (round(max(0., now - self.last_received), 3)
+                                 if self.last_received is not None else None)}
+
     async def run(self):
         delay = 1
         while True:
+            stage = "connect"
             try:
                 async with connect(URL, open_timeout=8, close_timeout=2) as ws:
+                    stage = "auth"
+                    self.health_state = "auth_wait"
                     await ws.send(json.dumps(self.auth))
                     async with asyncio.timeout(10):
                         async for raw in ws:
@@ -93,19 +115,35 @@ class ChainlinkFeed:
                             if ack.get("op") == "authed":
                                 break
                             if ack.get("op") == "error":
+                                self.health_state = "auth_rejected"
                                 raise ValueError("Authentication rejected")
                         else:
                             raise ValueError("Connection closed before authentication")
+                    stage = "subscribe"
+                    self.health_state = "subscribe_wait"
                     await ws.send(json.dumps(self.subscription()))
                     while True:
                         async with asyncio.timeout(20):
                             message = json.loads(await ws.recv())
                         if message.get("op") == "error":
+                            self.health_state = "subscription_rejected"
                             raise ValueError("Subscription rejected")
+                        if message.get("op") == "subscribed":
+                            stage = "stream"
+                            self.health_state = "subscribed"
                         self.ingest(message)
+                        if self.health_state == "receiving":
+                            stage = "stream"
                         delay = 1
             except (OSError, WebSocketException, ValueError, TypeError, AttributeError) as exc:
                 self.latest.clear()
-                log.warning("PolyBolt %s reconnect: %s", self.channel, type(exc).__name__)
+                if self.health_state not in ("auth_rejected", "subscription_rejected"):
+                    self.health_state = stage + "_error"
+                self.last_error = self.health_state
+                self.reconnects += 1
+                if self.health_state in ("auth_rejected", "subscription_rejected"):
+                    delay = max(delay, 10)
+                # Never print the remote error payload, credentials, or URL.
+                log.warning("PolyBolt %s reconnect: %s (%s)", self.channel, self.health_state, type(exc).__name__)
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60)
