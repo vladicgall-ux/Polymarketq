@@ -198,7 +198,8 @@ class Result:
 
 def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
            start_at=START, end_at=END, adaptive_entry=entry,
-           market_asset="BTC", collect_events=False, audit=None, pair_selector=None):
+           market_asset="BTC", collect_events=False, audit=None, pair_selector=None,
+           wait_pair=None, exact_pair=False):
     r = Result()
 
     def record(window, reason):
@@ -217,6 +218,15 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
         if stamp > now*1000:
             continue
         r.settle(stamp)
+        if r.opened is not None and wait_pair is not None:
+            # Only select at/after the recorded receipt of the actual outcome,
+            # never another price after a failed execution.
+            known=r.opened[4]
+            later=wait_pair(start,samples,known*1000) if known is not None and known*1000<=now*1000 else None
+            if later and start+later[1]<=now*1000:
+                pair=later
+                stamp=start+pair[1]
+                r.settle(stamp)
         if r.opened is not None:
             r.skips['предыдущая позиция не рассчитана'] += 1
             record(start, 'предыдущая позиция не рассчитана')
@@ -228,7 +238,7 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
             record(start, 'не хватает баланса')
             continue
         if adaptive:
-            trade,reason = adaptive_entry(start,samples,stake)
+            trade,reason = adaptive_entry(start,{t:samples[t] for t in pair} if exact_pair else samples,stake)
         else:
             trade,reason = reverse5.entry(start,samples,stake=stake)
             if trade:

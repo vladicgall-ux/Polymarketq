@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import sqlite3
 
@@ -12,7 +13,7 @@ START = int(datetime(2026, 12, 22, 8, tzinfo=vol5.LOCAL).timestamp())
 END = START + 7 * 86400
 
 
-def entry(start, samples, stake, *, mirror=False, details=None, max_move=.020000001, min_fill_cost=None):
+def entry(start, samples, stake, *, mirror=False, details=None, max_move=.020000001, min_fill_cost=None, full_depth=False):
     if not mirror:
         trade, reason = reverse5.entry(start, samples, stake=stake)
         return ((*trade, 'контроль'), None) if trade else (None, reason)
@@ -40,8 +41,17 @@ def entry(start, samples, stake, *, mirror=False, details=None, max_move=.020000
             details[start] = (side, a[i], b[i], a[i+1], b[i+1], stake, fee)
         if max_move is not None and b[i] > a[i] + max_move:
             return None, 'ухудшилась цена противоположной стороны'
-        fills = [simulate_buy([frame[i:i+2]], stake, 0., .02, fee, band=PAPER_BAND)
-                 for frame in (a, b)]
+        # Keep the signal and all legacy defaults frozen. Only the execution
+        # book of the opposite side changes in the independent depth audit.
+        if full_depth:
+            books = [_depth(payload, side, frame[i:i+2])
+                     for payload, frame in ((first, a), (second, b))]
+            if not all(books):
+                return None, 'некорректная глубина противоположной стороны'
+        else:
+            books = [[frame[i:i+2]] for frame in (a, b)]
+        fills = [simulate_buy(book, stake, 0., .02, fee, band=PAPER_BAND)
+                 for book in books]
         if not all(fills):
             return None, 'цена или глубина противоположной стороны'
         if min_fill_cost is not None and fills[1]['break_even'] < min_fill_cost-1e-12:
@@ -49,6 +59,25 @@ def entry(start, samples, stake, *, mirror=False, details=None, max_move=.020000
         return (side, fills[1]['shares'], start+u, 'зеркало'), None
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError):
         return None, 'некорректный снимок'
+
+
+def _depth(payload, side, best):
+    """Use exactly the recorded (up to 10) ordered levels; never invent fills."""
+    levels = payload.get(side + '_asks')
+    if not isinstance(levels, (list, tuple)) or not 1 <= len(levels) <= 10:
+        return None
+    result = []
+    for level in levels:
+        if not isinstance(level, (list, tuple)) or len(level) != 2:
+            return None
+        ask, size = level
+        if (type(ask) not in (int, float) or type(size) not in (int, float)
+                or not math.isfinite(ask) or not math.isfinite(size)
+                or not 0 < ask < 1 or size <= 0
+                or (result and ask <= result[-1][0])):
+            return None
+        result.append((ask, size))
+    return result if tuple(best) == result[0] else None
 
 
 def _detail(reason, quote):

@@ -23,6 +23,7 @@ class OrderBookStream:
         self.ask_source_ms = {}
         self.bid_source_ms = {}
         self.sequence = {}  # per outcome, shared by bid and ask deltas
+        self._numbered_tokens = set()  # do not silently downgrade an already sequenced token
         self.resync = {}  # outcome -> monotonic time when invalidated
         self.sequence_counts = {"gap": 0, "duplicate": 0, "recovered": 0}
         self.last_used = time.monotonic()
@@ -83,6 +84,10 @@ class OrderBookStream:
                     if self._invalidate(token): requests.add(token)
                     continue
                 previous = self.sequence.get(token)
+                if position is None and token in self._numbered_tokens:
+                    if self._invalidate(token):requests.add(token)
+                    changed=True
+                    continue
                 if (position and previous and position[0] == previous[0] and position[1] < previous[1]):
                     self.sequence_counts["duplicate"] += 1
                     continue
@@ -92,6 +97,11 @@ class OrderBookStream:
                 # Validate before publishing either half of the full snapshot.
                 asks = {price: size for price, size in map(self.level, event["asks"]) if size}
                 bids = {price: size for price, size in map(self.level, event.get("bids", [])) if size}
+                if position is not None and position==previous and (
+                        asks!=self.books.get(token) or ("bids" in event and bids!=self.bids.get(token))):
+                    if self._invalidate(token):requests.add(token)
+                    changed=True
+                    continue
                 self.books[token] = asks
                 self.updated_at[token] = time.monotonic()
                 self.ask_source_ms[token] = source
@@ -107,6 +117,7 @@ class OrderBookStream:
                     self.sequence.pop(token, None)
                 else:
                     self.sequence[token] = position
+                    self._numbered_tokens.add(token)
                 if self.resync.pop(token, None) is not None:
                     self.sequence_counts["recovered"] += 1
                     requests.discard(token)
@@ -154,6 +165,7 @@ class OrderBookStream:
                     price, size = self.level(change)
                     if position is not None:
                         self.sequence[token] = position
+                        self._numbered_tokens.add(token)
                     times[token] = time.monotonic()
                     stamps[token] = source
                     changed = changed or book.get(price, 0) != size

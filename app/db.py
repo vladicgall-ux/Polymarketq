@@ -54,6 +54,10 @@ class DB:
                       "slug TEXT NOT NULL, asset TEXT NOT NULL, end_ts INTEGER NOT NULL, bucket INTEGER NOT NULL, "
                       "observed_ms INTEGER NOT NULL, p_up REAL NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(slug,bucket))")
             c.execute("CREATE INDEX IF NOT EXISTS ix_market_log_end ON market_log(end_ts)")
+            c.execute("CREATE TABLE IF NOT EXISTS market_log_fresh5 ("
+                      "slug TEXT NOT NULL, asset TEXT NOT NULL, end_ts INTEGER NOT NULL, sec INTEGER NOT NULL, "
+                      "observed_ms INTEGER NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(slug,sec))")
+            c.execute("CREATE INDEX IF NOT EXISTS ix_market_log_fresh5_end ON market_log_fresh5(end_ts)")
             c.execute("CREATE TABLE IF NOT EXISTS timing_entries ("
                       "slug TEXT NOT NULL, variant TEXT NOT NULL, asset TEXT NOT NULL, end_ts INTEGER NOT NULL, "
                       "entry_sec REAL NOT NULL, threshold_sec INTEGER NOT NULL, side TEXT NOT NULL, entry REAL NOT NULL, "
@@ -321,6 +325,11 @@ class DB:
             c.execute("INSERT OR IGNORE INTO market_log VALUES (?, ?, ?, ?, ?, ?, ?)",
                       (slug, asset, end_ts, bucket, observed_ms, p_up, snapshot))
 
+    def log_fresh5(self, slug, asset, end_ts, sec, observed_ms, snapshot):
+        with self._tx() as c:
+            c.execute("INSERT OR IGNORE INTO market_log_fresh5 VALUES (?, ?, ?, ?, ?, ?)",
+                      (slug, asset, end_ts, sec, observed_ms, snapshot))
+
     def log_timing(self, slug, variant, asset, end_ts, elapsed, threshold, side, fill, stake):
         with self._tx() as c:
             c.execute("INSERT OR IGNORE INTO timing_entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -367,7 +376,7 @@ class DB:
 
     def prune_market_log(self, cutoff, *, eth_cutoff=None):
         with self._tx() as c:
-            for table in ("market_log", "timing_entries"):
+            for table in ("market_log", "market_log_fresh5", "timing_entries"):
                 c.execute(f"DELETE FROM {table} WHERE end_ts<?", (cutoff,))
             c.execute("DELETE FROM eth_fast WHERE end_ts<?",
                       (cutoff if eth_cutoff is None else min(eth_cutoff, cutoff),))

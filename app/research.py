@@ -47,6 +47,7 @@ class TimingExperiment:
         self.recorded = set()
         self.pending = {}
         self.samples = set()
+        self.fresh5_samples = set()
 
     def advance(self, epoch):
         if epoch != self.epoch:
@@ -54,6 +55,7 @@ class TimingExperiment:
             self.recorded.clear()
             self.pending.clear()
             self.samples.clear()
+            self.fresh5_samples.clear()
 
     def observe(self, snap, cfg, asks, epoch, observed, fingerprint, blocked, details):
         self.advance(epoch)
@@ -64,6 +66,21 @@ class TimingExperiment:
             payload = pack_snapshot(cfg=cfg, elapsed=snap.elapsed, blocked=blocked, regime=snap.regime, **details)
             self.db.log_market(snap.slug, snap.asset, end, bucket, int(observed * 1000), snap.p_up, payload)
             self.samples.add(sample)
+
+        # Extra bounded first-fresh-per-second journal for independent PAPER
+        # comparison; original market_log snapshots remain untouched.
+        from . import fresh5, vol5
+        sec = int(observed - epoch)
+        fresh_key = (snap.slug, sec)
+        if (fresh5.START <= epoch < fresh5.END and snap.asset in ("BTC", "ETH")
+                and 75 <= sec <= 91 and fresh_key not in self.fresh5_samples):
+            payload = pack_snapshot(cfg=cfg, elapsed=observed-epoch, blocked=blocked,
+                                    regime=snap.regime, **details)
+            item = json.loads(payload)
+            if (vol5._frame(item, int(observed*1000)) and item.get("fee_schedule")
+                    and (sec >= 80 or item.get("adaptive5") is not None)):
+                self.db.log_fresh5(snap.slug, snap.asset, end, sec, int(observed*1000), payload)
+                self.fresh5_samples.add(fresh_key)
 
         for variant, seconds in (("early", min(cfg["early_entry_seconds"], cfg["min_elapsed"])),
                                  ("standard", cfg["min_elapsed"])):

@@ -117,3 +117,49 @@ def test_real_journal_report_and_telegram(tmp_path,monkeypatch):
     assert result and all(len(s)<4096 for s in result)
     assert 'единый портфель' in result[0]
     assert db.state()==before and not db.open_trades()
+
+
+def consistent_row(*args,**kwargs):
+    asset,start,samples,winner,known=row(*args,**kwargs)
+    for t,raw in list(samples.items()):
+        f=json.loads(raw);feat=f['adaptive5']
+        f['vol5']=[feat['state'],'up' if feat['body']>0 else 'down' if feat['body']<0 else None]
+        samples[t]=json.dumps(f)
+    return asset,start,samples,winner,known
+
+
+def test_quality_requires_actual_book_confirmation_for_fallback():
+    # A calm reversal with declining normalized UP quote passes old protection
+    # but must not pass the new independent candidate.
+    _,s,samples,*_=consistent_row(c.QUALITY_START,feat=feature(state='calm',z15=.1,z5=.1,body=-1),shift=-.01)
+    assert c.entry(s,samples,9,kind='combined',fresh=True)[0] is not None
+    trade,reason=c.entry(s,samples,9,kind='quality',fresh=True)
+    assert trade is None and reason=='нет подтверждения стаканом'
+    _,s,samples,*_=consistent_row(c.QUALITY_START,feat=feature(state='calm',z15=.1,z5=.1,body=-1))
+    assert c.entry(s,samples,9,kind='quality',fresh=True)[0] is not None
+
+
+def test_quality_rejects_calm_reversal_against_directional_model():
+    _,s,samples,*_=consistent_row(c.QUALITY_START,feat=feature(state='calm',body=-1))
+    assert c.entry(s,samples,9,kind='combined',fresh=True)[0] is not None
+    assert c.entry(s,samples,9,kind='quality',fresh=True)[1]=='сигнал: разворот против направленного сигнала'
+
+
+def test_quality_report_independent_cutoff_and_outcome():
+    from tempfile import TemporaryDirectory
+    from pathlib import Path
+    with TemporaryDirectory() as d:
+        db=DB(Path(d)/'journal.db',300);db.pause(True)
+        for start in [c.QUALITY_START-300,c.QUALITY_START,c.QUALITY_START+300]:
+            _,base,samples,winner,known=consistent_row(start,feat=feature(state='calm',z15=.1,z5=.1,body=-1),shift=-.01)
+            slug=f'btc-updown-5m-{start}'
+            for elapsed,p in samples.items():
+                db.log_market(slug,'BTC',start+300,elapsed//5000,base+elapsed,.5,p)
+            db.finalize_market_log(slug,start+300,known,winner)
+        state=db.state()
+        assert 'Новые окна проверки качества ещё не начались' in c.report(db.path,c.QUALITY_START-1)
+        out=c.report(db.path,c.QUALITY_START+620)
+        assert 'Контроль качества: исходный общий: 2/2 побед' in out
+        assert 'Кандидат качества: подтверждённый: 0 закрытий' in out
+        assert 'нет подтверждения стаканом 2' in out
+        assert db.state()==state and not db.open_trades()

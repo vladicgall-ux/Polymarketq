@@ -62,7 +62,8 @@ def fresh_pair(start,samples):
 
 
 def entry(start, samples, stake, *, kind='bounce', depth=False, audit=None, retry_fresh=False,
-          signal=None, min_cost=None, protect_on_pair=False):
+          signal=None, min_cost=None, protect_on_pair=False, reference_only=False,
+          protect_growth=.01, strict_depth=False):
     """No outcome is used. Return only fully filled PAPER positions."""
     def fail(reason):
         if audit is not None: audit[reason] += 1
@@ -84,13 +85,15 @@ def entry(start, samples, stake, *, kind='bounce', depth=False, audit=None, retr
         for up,_,down,_ in (a,b):
             if not (0 < up < 1 and 0 < down < 1 and 1-1e-9 <= up+down <= 1.03+1e-9):
                 return fail('сумма UP+DOWN вне 100–103¢')
+        if reference_only and any(not (0<q<math.inf) for q in (a[1],a[3],b[1],b[3])):
+            return fail('некорректный объём опорной котировки')
         i=0 if side=='up' else 2
         if b[i] > a[i] + .020000001: return fail('рост ask больше 2¢')
-        for frame in (a,b):
+        for frame in ((b,) if reference_only else (a,b)):
             ask,qty=frame[i:i+2]
             price=ask+.02
             cost = price+fee_per_share(price,fee)
-            if not in_band(ask,cost,PAPER_BAND) or (min_cost is not None and cost < min_cost-1e-12):
+            if not in_band(ask,cost,PAPER_BAND) or (min_cost is not None and not reference_only and cost < min_cost-1e-12):
                 return fail('цена с расходами вне диапазона')
             if not depth and not (vol5.SIZE<=qty<math.inf):
                 return fail('лучший уровень меньше 9 контрактов')
@@ -102,29 +105,30 @@ def entry(start, samples, stake, *, kind='bounce', depth=False, audit=None, retr
                 vol = first.get('vol5')
                 rejection = ('нет данных для защиты' if not vol or vol[0] not in vol5.STATES
                              else 'высокая волатильность' if vol[0]=='high'
-                             else 'цена ухудшилась на ≥1¢' if b[i]-a[i]>=.01-1e-9 else None)
+                             else 'цена ухудшилась на ≥1¢' if protect_growth is not None and b[i]-a[i]>=protect_growth-1e-9 else None)
             else:
                 rejection = reverse5_sessions.protection(samples,side)
             if rejection: return fail(rejection)
         if depth:
             # Work with at most ten already recorded levels; do not make liquidity up.
             books=[]
-            for p in (first,second):
+            for p in ((second,) if reference_only else (first,second)):
                 book=p[side+'_asks'][:10]
-                if not book or any(not(0<px<1 and 0<q<math.inf) for px,q in book):
+                if (not book or any(not(0<px<1 and 0<q<math.inf) for px,q in book)
+                        or (strict_depth and any(x[0]>=y[0] for x,y in zip(book,book[1:])))):
                     return fail('некорректные уровни стакана')
                 books.append(book)
         else:
-            books=[[a[i:i+2]],[b[i:i+2]]]
+            books=[[b[i:i+2]]] if reference_only else [[a[i:i+2]],[b[i:i+2]]]
         fills=[simulate_buy(book,stake,0.,.02,fee,band=PAPER_BAND) for book in books]
-        if not all(fills) or not math.isfinite(fills[1]['shares']):
+        if not all(fills) or not math.isfinite(fills[-1]['shares']):
             return fail('не хватает глубины на полную ставку')
         if min_cost is not None and any(stake/f['shares'] < min_cost-1e-12 for f in fills):
             return fail('итоговая цена ниже 27¢')
-        if kind=='chart' and stake/fills[1]['shares'] < chart5.MIN_COST-1e-12:
+        if kind=='chart' and stake/fills[-1]['shares'] < chart5.MIN_COST-1e-12:
             return fail('итоговая цена ниже 27¢')
         if audit is not None: audit['исполнение прошло'] += 1
-        return (side,fills[1]['shares'],start+u,mode),None
+        return (side,fills[-1]['shares'],start+u,mode),None
     except (ValueError,KeyError,TypeError,IndexError,AttributeError,OverflowError,ZeroDivisionError):
         return fail('некорректный снимок')
 

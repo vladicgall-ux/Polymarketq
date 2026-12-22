@@ -63,16 +63,36 @@ def _public_opening(ev):
 
 
 def parse_event(ev: dict):
-    markets = (ev or {}).get("markets") or []
-    if not markets:
+    if not isinstance(ev,dict):
         return None
-    m = markets[0]
-    tokens = _jl(m.get("clobTokenIds"), [])
-    outcomes = _jl(m.get("outcomes"), ["Up", "Down"])
-    if len(tokens) < 2 or len(outcomes) < 2:
-        return None
+    markets = ev.get("markets") or []
     slug = ev.get("slug") or ""
-    return {"slug": slug, "title": ev.get("title") or m.get("question") or slug,
+    if not isinstance(markets,list) or not markets or not isinstance(slug,str):
+        return None
+    if len(markets)==1:
+        m=markets[0]
+    else:
+        matches=[m for m in markets if isinstance(m,dict) and m.get("slug")==slug and slug]
+        if len(matches)!=1:return None
+        m=matches[0]
+    if not isinstance(m,dict):return None
+    tokens = _jl(m.get("clobTokenIds"), [])
+    outcomes = _jl(m.get("outcomes"), [])
+    # Never assume missing labels or truncate an ambiguous market.
+    if (len(tokens)!=2 or len(outcomes)!=2 or
+            any(not isinstance(t,(str,int)) or isinstance(t,bool) or not str(t).strip() for t in tokens)
+            or len(set(map(str,tokens)))!=2
+            or any(not isinstance(o,str) for o in outcomes)
+            or {o.casefold() for o in outcomes}!={"up","down"}):
+        return None
+    if m.get("closed") is not None and type(m["closed"]) is not bool:
+        return None
+    resolution=m.get("resolutionStatus") or m.get("umaResolutionStatus")
+    tradable=(m.get("active") is True and m.get("closed") is False
+              and m.get("archived") is False and m.get("acceptingOrders") is True
+              and m.get("enableOrderBook") is True
+              and (resolution is None or str(resolution).casefold() in ("active","initialized")))
+    return {"tradable": tradable, "slug": slug, "title": ev.get("title") or m.get("question") or slug,
             "tokens": [str(t) for t in tokens[:2]], "outcomes": [str(o) for o in outcomes[:2]],
             "closed": bool(m.get("closed")), "prices": _jl(m.get("outcomePrices"), []),
             "resolution_status": m.get("resolutionStatus") or m.get("umaResolutionStatus"),
@@ -92,6 +112,8 @@ def winner(meta: dict):
     status = meta.get("resolution_status")
     if status is not None and str(status).lower() != "resolved":
         return None
+    if status is None and str(meta.get("resolution_source","")).endswith("-usd-twap-60s-streams"):
+        return None  # binary quote alone is not a confirmed official TWAP result
     try:
         labels = meta["outcomes"]
         prices = [float(x) for x in meta["prices"]]
@@ -120,6 +142,8 @@ def parse_asks(book: dict):
         if 0 < p < 1 and math.isfinite(s) and s > 0:
             out.append((p, s))
     out.sort()
+    if any(a[0]==b[0] for a,b in zip(out,out[1:])):
+        return []  # aggregated CLOB levels must be unique; no double-counted liquidity
     return out
 
 
@@ -197,7 +221,7 @@ class MarketData:
     async def event(self, slug: str):
         now = time.time()
         hit = self._cache.get(slug)
-        if hit and now - hit[0] < 120:
+        if hit and now - hit[0] < (2 if hit[1].get("tradable") is False and not hit[1].get("closed") else 120):
             self._subscribe(slug, hit[1])
             return hit[1]
         meta = await self._event(slug)

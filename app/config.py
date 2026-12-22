@@ -1,5 +1,6 @@
 """Базовая конфигурация из переменных окружения. Торговые параметры — в settings.py."""
 import os
+import math
 from pathlib import Path
 
 try:
@@ -46,8 +47,10 @@ def validate():
         raise RuntimeError("Заполните TELEGRAM_BOT_TOKEN")
     if MODE != "paper":
         raise RuntimeError("Эта версия поддерживает только TRADING_MODE=paper")
-    if START_BALANCE <= 0:
+    if not math.isfinite(START_BALANCE) or START_BALANCE <= 0:
         raise RuntimeError("PAPER_START_BALANCE должен быть > 0")
+    if ADMIN_ID < 0:
+        raise RuntimeError("TELEGRAM_ADMIN_ID должен быть положительным ID пользователя")
     if not ADMIN_ID and len(ADMIN_SETUP_CODE) < 12:
         raise RuntimeError(
             "Задайте TELEGRAM_ADMIN_ID (числовой ID) либо ADMIN_SETUP_CODE (минимум 12 символов) — "

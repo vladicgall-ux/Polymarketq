@@ -11,6 +11,7 @@ from pathlib import Path
 from . import adaptive5, bounce5, fill5audit, vol5
 
 START = int(datetime(2026,12,22,22,tzinfo=vol5.LOCAL).timestamp())
+QUALITY_START = int(datetime(2026,12,23,0,25,tzinfo=vol5.LOCAL).timestamp())
 END = bounce5.END
 MIN_COST = .27
 LOOKBACK = 96
@@ -92,7 +93,7 @@ def signals(first,z):
 def choice(first,z,kind):
     sig,reason=signals(first,z)
     if reason:return None,reason,False,False
-    if kind!='combined':
+    if kind not in ('combined','quality'):
         return sig.get(kind,(None,'нет сигнала',False,False))
     # In calm markets route only the quiet-market reversal. Otherwise prioritize
     # directional signals; use protected reversal only if no directional signal,
@@ -107,12 +108,28 @@ def choice(first,z,kind):
         return None,'конфликт направлений',False,False
     key=eligible[0]
     side,mode,confirm,protect=sig[key]
+    if kind=='quality':
+        feat=first['adaptive5']
+        vol=first.get('vol5')
+        expected='up' if feat['body']>0 else 'down' if feat['body']<0 else None
+        if not vol or list(vol)!=[feat['state'],expected]:
+            return None,'несогласованные признаки свечи',False,False
+        if abs(feat['body'])<.5:
+            return None,'слабая первая минута',False,False
+        # The quiet-market route and protected reversal are the same signal,
+        # not independent votes. Never reverse against a valid directional
+        # model in the calm regime. Require book confirmation for ALL entries.
+        if first['adaptive5']['state']=='calm' and any(
+                sig[k][0]!=side for k in ('v1','bounce') if k in sig):
+            return None,'разворот против направленного сигнала',False,False
+        confirm=True
+        protect=True
     return side, f'{"+".join(NAMES[k] for k in eligible)}: {mode}', confirm, protect
 
 
 def entry(start,samples,stake,*,kind='combined',z=1.,fresh=False,audit=None):
     return fill5audit.entry(start,samples,stake,depth=True,retry_fresh=fresh,
-                            min_cost=MIN_COST,protect_on_pair=True,
+                            min_cost=MIN_COST,protect_on_pair=True,strict_depth=kind=='quality',
                             signal=lambda f:choice(f,z,kind),audit=audit)
 
 
@@ -159,12 +176,29 @@ def report(path,now):
               adaptive_entry=lambda s,w,k:entry(s,w,k,kind=kind,z=z.get(s,1.) if adaptive else 1.,fresh=fresh),
               pair_selector=fill5audit.fresh_pair if fresh else None)
         lines.append(f'\n{tag}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
-        if r.skips:lines.append('  Пропуски: '+', '.join(f'{k} {v}' for k,v in r.skips.most_common(3)))
+        if r.skips:lines.append('  Пропуски: '+', '.join(f'{k} {v}' for k,v in r.skips.most_common()))
         if kind=='combined' and r.modes:lines.append('  Входы: '+', '.join(f'{k} {v}' for k,v in r.modes.most_common()))
         if kind=='combined':
             daily=defaultdict(list)
             for stamp,stake,pnl,mode in r.closed:
                 daily[datetime.fromtimestamp(stamp/1000,vol5.LOCAL).strftime('%d.%m')].append(pnl)
             if daily:lines.append('  Закрытия по дням: '+', '.join(f'{day} {len(v)} / ${sum(v):+.2f}' for day,v in sorted(daily.items())))
+    lines.append('\nПроверка качества · отдельное сравнение с 23.12 00:25 до 26.12 12:00. Те же окна, 3%, защита 6%, цена 27–70¢ после расходов. Кандидат: разворот только с подтверждением стаканом; в тихом рынке запрет против направленного v1/отскока. Старые варианты не изменены.')
+    if now<QUALITY_START:
+        lines.append('Новые окна проверки качества ещё не начались.')
+    else:
+        for label,kind in (('Контроль качества: исходный общий','combined'),
+                           ('Кандидат качества: подтверждённый','quality')):
+            trace={}
+            r=adaptive5.replay(rows,now,adaptive=True,dynamic=True,protected=True,
+                start_at=QUALITY_START,end_at=END,
+                adaptive_entry=lambda s,w,k:entry(s,w,k,kind=kind,z=z.get(s,1.),fresh=True),
+                pair_selector=fill5audit.fresh_pair,collect_events=True,audit=trace)
+            lines.append(f'{label}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
+            if r.skips:lines.append('  Пропуски: '+', '.join(f'{k} {v}' for k,v in r.skips.most_common()))
+            for e in r.events[-4:]:
+                tm=datetime.fromtimestamp(e.stamp/1000,vol5.LOCAL).strftime('%d.%m %H:%M:%S')
+                result=('вход' if e.kind=='open' else f'итог ${e.pnl:+.2f}')
+                lines.append(f'  {tm} · {e.side.upper()} · {result} · ставка ${e.stake:.2f} · цена {e.cost*100:.2f}¢ · свободно ${e.balance:.2f}')
     lines.append('Не складывать варианты. Только расчёт на журнале; реальных ордеров нет.')
     return '\n'.join(lines)

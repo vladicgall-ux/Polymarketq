@@ -44,6 +44,11 @@ class BinanceCandles:
             return
         if candle.get("i") != "1m" or not all(math.isfinite(p) and p > 0 for p in (opening, close)):
             return
+        rows = self.candles.setdefault(asset, {})
+        previous = rows.get(minute)
+        finalized = candle.get("x") is True
+        if previous and (previous[2] or (not finalized and ts < previous[0])):
+            return
         if asset == "BTC" and (not self._btc_ticks or ts > self._btc_ticks[-1][0]):
             tick = (ts, close)
             if self._btc_ticks and int(ts) == int(self._btc_ticks[-1][0]):
@@ -58,12 +63,9 @@ class BinanceCandles:
                 closed[minute] = (max(ts, time.time()), close)
                 for old in sorted(closed)[:-13]:
                     del closed[old]
-        rows = self.candles.setdefault(asset, {})
-        if minute not in rows or ts >= rows[minute][0]:
-            previous = rows.get(minute)
-            rows[minute] = (ts, {"t": minute, "o": opening, "c": close, "source": "Binance WS"}, candle.get("x") is True)
-            if self.on_update and (not previous or previous[1]["c"] != close):
-                self.on_update(asset)
+        rows[minute] = (ts, {"t": minute, "o": opening, "c": close, "source": "Binance WS"}, finalized)
+        if self.on_update and (not previous or previous[1]["c"] != close or finalized):
+            self.on_update(asset)
         cutoff = max(rows) - 120
         for old in [old for old in rows if old < cutoff]:
             del rows[old]
@@ -77,7 +79,7 @@ class BinanceCandles:
         for candle, following in zip(recent, recent[1:]):
             minute, close = candle["t"], candle["c"]
             # The next bar proves the previous one finished at the venue.
-            if (minute % 60 == 0 and minute+60 == following["t"] and minute+60 <= requested
+            if (minute % 60 == 0 and minute+60 == following["t"] and minute+60 <= received
                     and 0 < close < math.inf):
                 rows.setdefault(minute, (received, close))
         for old in sorted(rows)[:-13]:
@@ -186,6 +188,9 @@ class BinanceCandles:
         minute = int(now) // 60 * 60
         if not candles or not tick or candles[-1]["t"] != minute:
             return candles
+        live = self.candles.get(asset, {}).get(minute)
+        if live and live[2]:
+            return candles
         stamp, price = tick
         # A fresh trade from the previous minute must not alter this minute.
         if stamp < minute or not 0 <= now - stamp < 2:
@@ -292,19 +297,28 @@ class PriceFeed:
         last = None
         for host in BINANCE_HOSTS:
             try:
+                requested = time.time()
                 r = await self.client.get(f"{host}/api/v3/klines",
                                           params={"symbol": bsym, "interval": "1m", "limit": 61})
                 r.raise_for_status()
                 data = parse_binance(r.json())
                 if data:
-                    self._cache[asset] = (time.time(), data, True)
+                    received = time.time()
+                    current_minute = int(received) // 60 * 60
+                    original = data
+                    tail = data[-1]["t"]
+                    # A trailing bar fetched across its boundary may still be provisional.
+                    # Never carry it forward as history just because the reply arrived later.
+                    if tail < current_minute and tail + 60 > requested:
+                        data = data[:-1]
+                    if not data:
+                        continue
+                    self._cache[asset] = (received, data, True)
                     if self.stream:
-                        received = time.time()
                         if isinstance(self.stream, BinanceCandles):
-                            self.stream.seed_late_closes(asset, data, now, received)
-                        current_minute = int(received) // 60 * 60
+                            self.stream.seed_late_closes(asset, original, requested, received)
                         history = [candle for candle in data if candle["t"] < current_minute]
-                        streamed = self.stream.merge(asset, history, time.time())
+                        streamed = self.stream.merge(asset, history, received)
                         if streamed and len(streamed) >= 12:
                             self._cache[asset] = (time.time(), streamed[:-1], True)
                             return streamed

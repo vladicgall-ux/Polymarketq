@@ -208,3 +208,19 @@ def test_polybolt_rejection_reports_stage_without_echoing_secrets(monkeypatch,ca
             task.cancel()
             await asyncio.gather(task,return_exceptions=True)
     asyncio.run(go())
+
+
+def test_numbered_snapshot_cannot_downgrade_to_legacy(stream):
+    stream.apply(snapshot("A",41))
+    assert stream.apply(snapshot("A",None,ts=10100))=={"A"}
+    assert stream.asks("A") is None
+    stream.apply(snapshot("A",None,ts=10200))
+    assert stream.asks("A") is None
+    stream.apply(snapshot("A",42,ts=10300))
+    assert stream.asks("A") is not None and stream.sequence["A"]==("E",42)
+
+
+def test_same_sequence_changed_full_book_requires_resync(stream):
+    stream.apply(snapshot("A",41))
+    assert stream.apply(snapshot("A",41,ts=10200,price=".44"))=={"A"}
+    assert stream.asks("A") is None
