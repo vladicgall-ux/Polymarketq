@@ -61,7 +61,8 @@ def fresh_pair(start,samples):
     return None
 
 
-def entry(start, samples, stake, *, kind='bounce', depth=False, audit=None, retry_fresh=False):
+def entry(start, samples, stake, *, kind='bounce', depth=False, audit=None, retry_fresh=False,
+          signal=None, min_cost=None, protect_on_pair=False):
     """No outcome is used. Return only fully filled PAPER positions."""
     def fail(reason):
         if audit is not None: audit[reason] += 1
@@ -71,7 +72,7 @@ def entry(start, samples, stake, *, kind='bounce', depth=False, audit=None, retr
     t,u=pair
     try:
         first,second = json.loads(samples[t]),json.loads(samples[u])
-        side,mode,confirmation,protect = _side(first,kind)
+        side,mode,confirmation,protect = signal(first) if signal is not None else _side(first,kind)
         if side is None: return fail('сигнал: '+mode)
         if audit is not None: audit['сигнал прошёл'] += 1
         a,b = vol5._frame(first,start+t),vol5._frame(second,start+u,start+t+5000)
@@ -88,14 +89,22 @@ def entry(start, samples, stake, *, kind='bounce', depth=False, audit=None, retr
         for frame in (a,b):
             ask,qty=frame[i:i+2]
             price=ask+.02
-            if not in_band(ask,price+fee_per_share(price,fee),PAPER_BAND):
+            cost = price+fee_per_share(price,fee)
+            if not in_band(ask,cost,PAPER_BAND) or (min_cost is not None and cost < min_cost-1e-12):
                 return fail('цена с расходами вне диапазона')
             if not depth and not (vol5.SIZE<=qty<math.inf):
                 return fail('лучший уровень меньше 9 контрактов')
         if confirmation and b[i]/(b[0]+b[2]) < a[i]/(a[0]+a[2])-1e-9:
             return fail('нет подтверждения стаканом')
         if protect:
-            rejection = reverse5_sessions.protection(samples,side)
+            if protect_on_pair:
+                # The protection must use precisely the frames of this candidate.
+                vol = first.get('vol5')
+                rejection = ('нет данных для защиты' if not vol or vol[0] not in vol5.STATES
+                             else 'высокая волатильность' if vol[0]=='high'
+                             else 'цена ухудшилась на ≥1¢' if b[i]-a[i]>=.01-1e-9 else None)
+            else:
+                rejection = reverse5_sessions.protection(samples,side)
             if rejection: return fail(rejection)
         if depth:
             # Work with at most ten already recorded levels; do not make liquidity up.
@@ -110,6 +119,8 @@ def entry(start, samples, stake, *, kind='bounce', depth=False, audit=None, retr
         fills=[simulate_buy(book,stake,0.,.02,fee,band=PAPER_BAND) for book in books]
         if not all(fills) or not math.isfinite(fills[1]['shares']):
             return fail('не хватает глубины на полную ставку')
+        if min_cost is not None and any(stake/f['shares'] < min_cost-1e-12 for f in fills):
+            return fail('итоговая цена ниже 27¢')
         if kind=='chart' and stake/fills[1]['shares'] < chart5.MIN_COST-1e-12:
             return fail('итоговая цена ниже 27¢')
         if audit is not None: audit['исполнение прошло'] += 1
