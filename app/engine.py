@@ -5,6 +5,7 @@ import asyncio
 import html
 import sqlite3
 import logging
+import math
 import time
 
 from . import adaptive5, chart5, config, eth_bounce5, risk, vol5
@@ -150,6 +151,10 @@ class Engine:
                 return
             checked_at = time.time() if self._fast_mode else now
             if win:
+                known=math.ceil(checked_at)
+                self.db.finalize_market_log(t["slug"],t["end_ts"],known,win)
+                self.db.settle_comparison(t["slug"],win)
+                self.db.settle_probes(t["slug"],1 if win.lower()=="up" else 0)
                 await self._close(t, win, checked_at, cfg)
             elif checked_at > t["end_ts"] + VOID_AFTER:
                 if self.db.void_trade(t["id"], int(checked_at)):
@@ -296,6 +301,11 @@ class Engine:
                    "up_asks": up_asks, "down_asks": dn_asks, "acquisition_ms": round(data_age * 1000),
                    "book_seen_ms": {"up": book_seen(up_tok), "down": book_seen(dn_tok)},
                    "event_ms": None if received is None else round((time.monotonic() - received) * 1000)}
+        bid_reader=getattr(self.md,"book_bids_snapshot",None)
+        if bid_reader is not None:
+            up_bid,down_bid=bid_reader(up_tok),bid_reader(dn_tok)
+            if up_bid is not None or down_bid is not None:
+                details["bid_snapshot"]={"up":up_bid,"down":down_bid}
         observed = now + (time.monotonic() - started)
         # Commit eligible PAPER entries before the research-only writes.
         if not blocked:
@@ -446,7 +456,7 @@ class Engine:
             "slug": meta["slug"], "url": meta["url"], "asset": asset, "side": dec.side, "token": dec.token,
             "entry": sim["entry"], "shares": sim["shares"], "stake": stake, "fee": sim["fee"],
             "p_model": dec.p, "edge": real_edge, "regime": dec.regime, "open_price": open_price,
-            "opened_ts": int(now), "end_ts": epoch + config.WINDOW_SECONDS})
+            "opened_ts": int(now), "end_ts": epoch + config.WINDOW_SECONDS}, max_open=cfg["max_open_trades"])
         self.latency.observe(asset, "db", (time.monotonic() - signal_at) * 1000)
         if not tid:
             return
@@ -478,7 +488,7 @@ class Engine:
             pending.setdefault(slug, end)
         for slug, end in self.db.pending_comparison(int(now) - 5, VOID_AFTER):
             pending.setdefault(slug, end)
-        for slug, end in self.db.pending_market_logs(int(now) - 20, 86400):
+        for slug, end in self.db.pending_market_logs(int(now) - (5 if background else 20), 86400):
             pending.setdefault(slug, end)
         if now >= self._next_log_cleanup:
             self.db.prune_market_log(int(now) - RETENTION_SECONDS,
@@ -488,32 +498,49 @@ class Engine:
         if background:
             for trade in active_trades:
                 pending.pop(trade["slug"], None)
-        checked = 0
-        for slug, end in sorted(pending.items(), key=lambda kv: (kv[0] not in open_pending, -kv[1])):
-            if checked >= 8:
-                break
-            if self._next_check.get(slug, 0) > now:
-                continue
-            self._next_check[slug] = now + 10
-            checked += 1
+        due=[]
+        for slug,end in sorted(pending.items(),key=lambda kv:(kv[0] not in open_pending,-kv[1])):
+            if len(due)>=8:break
+            if self._next_check.get(slug,0)>now:continue
+            self._next_check[slug]=now+10
+            due.append((slug,end))
+
+        async def resolve_one(slug,end):
             try:
-                win = await self.md.resolve(slug)
-            except Exception as e:  # noqa: BLE001
-                log.warning("resolve %s: %s", slug, e)
-                continue
+                if background:
+                    async with asyncio.timeout(3):
+                        win=await self.md.resolve(slug)
+                else:
+                    win=await self.md.resolve(slug)
+            except Exception as e:
+                log.warning("resolve %s: %s",slug,e)
+                return
             if win:
-                self.db.finalize_market_log(slug, end, int(now), win)
-                self.db.settle_comparison(slug, win)
-                self.db.settle_probes(slug, 1 if win.lower() == "up" else 0)
+                # Use the instant the actual successful response arrives,
+                # rounded upward to avoid backdating a subsecond outcome.
+                known=math.ceil(max(now,time.time())) if background else int(now)
+                self.db.finalize_market_log(slug,end,known,win)
+                self.db.settle_comparison(slug,win)
+                self.db.settle_probes(slug,1 if win.lower()=="up" else 0)
                 if not background:
-                    for t in [t for t in active_trades if t["slug"] == slug]:
-                        await self._close(t, win, now, cfg)
-                self._next_check.pop(slug, None)
-            elif not background and now > end + VOID_AFTER:
-                for t in [t for t in self.db.open_trades() if t["slug"] == slug]:
-                    if self.db.void_trade(t["id"], int(now)):
-                        await self.notifier.notify(f"⚪ Сделка #{t['id']} аннулирована (рынок не разрешился за час), "
-                                                   f"ставка ${t['stake']:.2f} возвращена.")
+                    for t in [t for t in active_trades if t["slug"]==slug]:
+                        await self._close(t,win,now,cfg)
+                self._next_check.pop(slug,None)
+            elif not background and now>end+VOID_AFTER:
+                for t in [t for t in self.db.open_trades() if t["slug"]==slug]:
+                    if self.db.void_trade(t["id"],int(now)):
+                        await self.notifier.notify(f"⚪ Сделка #{t['id']} аннулирована (рынок не разрешился за час), виртуальная ставка ${t['stake']:.2f} возвращена.")
+        if background:
+            # At most two in flight, same maximum eight attempts per pass.
+            # One slow request no longer blocks the other current market.
+            sem=asyncio.Semaphore(2)
+            async def bounded(slug,end):
+                async with sem:
+                    await resolve_one(slug,end)
+            await asyncio.gather(*(bounded(slug,end) for slug,end in due))
+        else:
+            for slug,end in due:
+                await resolve_one(slug,end)
         if len(self._next_check) > 500:
             self._next_check = {k: v for k, v in self._next_check.items() if v > now}
 

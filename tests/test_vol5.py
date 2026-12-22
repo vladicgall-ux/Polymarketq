@@ -58,8 +58,7 @@ def test_both_books_fresh_at_confirmation(stamp):
                "book_seen_ms": {"up": 12000, "down": stamp}}
     if stamp is None:
         del payload["book_seen_ms"]["down"]
-        with pytest.raises(KeyError):
-            v._frame(payload, 12000)
+        assert v._frame(payload, 12000) is None
     else:
         assert not v._frame(payload, 12000)
     payload["book_seen_ms"]["down"] = 11000

@@ -17,7 +17,11 @@ class OrderBookStream:
         self.tokens = tuple(tokens)
         self.on_update = on_update
         self.books = {}
+        self.bids = {}
         self.updated_at = {}
+        self.bid_updated_at = {}
+        self.ask_source_ms = {}
+        self.bid_source_ms = {}
         self.last_used = time.monotonic()
         self.task = asyncio.create_task(self.run())
 
@@ -33,28 +37,51 @@ class OrderBookStream:
             raise ValueError("Invalid order book level")
         return price, size
 
+    @staticmethod
+    def source_ms(event):
+        try:
+            stamp=float(event.get("timestamp"))
+            return int(stamp) if math.isfinite(stamp) and 0<stamp<=time.time()*1000+1000 else None
+        except (ValueError,TypeError,OverflowError):
+            return None
+
     def apply(self, message):
         events = message if isinstance(message, list) else [message]
         changed = False
         for event in events:
             kind = event.get("event_type")
             token = event.get("asset_id")
+            source=self.source_ms(event)
             if kind == "book" and token in self.tokens:
+                if source is not None and any(source < (stamps.get(token) or 0) for stamps in (self.ask_source_ms,self.bid_source_ms)):
+                    continue
                 first_snapshot = not self.books
                 self.books[token] = {
                     price: size for price, size in map(self.level, event["asks"]) if size
                 }
                 self.updated_at[token] = time.monotonic()
+                self.ask_source_ms[token]=source
+                if "bids" in event:
+                    self.bids[token]={price:size for price,size in map(self.level,event["bids"]) if size}
+                    self.bid_updated_at[token]=self.updated_at[token]
+                    self.bid_source_ms[token]=source
+                else:
+                    self.bids.pop(token,None);self.bid_updated_at.pop(token,None);self.bid_source_ms.pop(token,None)
                 changed = True
                 if first_snapshot:
                     log.info("Polymarket WebSocket: first order book received")
             elif kind == "price_change":
                 for change in event["price_changes"]:
-                    book = self.books.get(change.get("asset_id"))
-                    if book is None or change.get("side") != "SELL":
-                        continue
+                    side=change.get("side")
+                    if side not in ("BUY","SELL"):continue
+                    books,times,stamps=(self.books,self.updated_at,self.ask_source_ms) if side=="SELL" else (self.bids,self.bid_updated_at,self.bid_source_ms)
+                    changed_token=change.get("asset_id")
+                    book=books.get(changed_token)
+                    if book is None:continue
+                    if source is not None and source < (stamps.get(changed_token) or 0):continue
                     price, size = self.level(change)
-                    self.updated_at[change["asset_id"]] = time.monotonic()
+                    times[changed_token] = time.monotonic()
+                    stamps[changed_token]=source
                     changed = changed or book.get(price, 0) != size
                     if size:
                         book[price] = size
@@ -95,7 +122,11 @@ class OrderBookStream:
                 log.warning("Polymarket WebSocket disconnected: %s", exc)
             finally:
                 self.books.clear()
+                self.bids.clear()
                 self.updated_at.clear()
+                self.bid_updated_at.clear()
+                self.ask_source_ms.clear()
+                self.bid_source_ms.clear()
             if time.monotonic() - self.last_used >= 120:
                 return
             await asyncio.sleep(delay)

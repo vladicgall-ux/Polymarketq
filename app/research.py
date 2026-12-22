@@ -12,7 +12,7 @@ SHADOW_STAKE = 10.0
 
 
 def pack_snapshot(*, open_price, spot, sigma, source, up_asks, down_asks, cfg,
-                  elapsed, acquisition_ms, event_ms, blocked, book_seen_ms=None, binance_flow=None, btc_impulse_bps=None, regime=None, vol5_signal=None, adaptive5_signal=None, chart5_signal=None):
+                  elapsed, acquisition_ms, event_ms, blocked, book_seen_ms=None, binance_flow=None, btc_impulse_bps=None, regime=None, vol5_signal=None, adaptive5_signal=None, chart5_signal=None, bid_snapshot=None):
     # Store only top ten levels per side; shadow fills still use the full book.
     payload = {
         "open_price": open_price, "spot": spot, "sigma_per_sec": sigma, "source": source,
@@ -21,6 +21,8 @@ def pack_snapshot(*, open_price, spot, sigma, source, up_asks, down_asks, cfg,
         "slippage": cfg["slippage"], "elapsed": elapsed, "acquisition_ms": acquisition_ms,
         "event_ms": event_ms, "spot_guard": blocked, "book_seen_ms": book_seen_ms,
     }
+    if bid_snapshot is not None:
+        payload["bid_snapshot"] = bid_snapshot
     if vol5_signal is not None:
         payload["vol5"] = vol5_signal
     if adaptive5_signal is not None:

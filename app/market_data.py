@@ -62,6 +62,7 @@ def parse_event(ev: dict):
     return {"slug": slug, "title": ev.get("title") or m.get("question") or slug,
             "tokens": [str(t) for t in tokens[:2]], "outcomes": [str(o) for o in outcomes[:2]],
             "closed": bool(m.get("closed")), "prices": _jl(m.get("outcomePrices"), []),
+            "resolution_status": m.get("resolutionStatus") or m.get("umaResolutionStatus"),
             "fee_schedule": market_fee(m),
             "resolution_source": m.get("resolutionSource") or ev.get("resolutionSource"),
             "chainlink": any("chainlink" in str(source).lower() for source in
@@ -72,15 +73,27 @@ def parse_event(ev: dict):
 
 def winner(meta: dict):
     """Название выигравшего исхода или None, если рынок ещё не разрешён."""
-    if not meta or not meta["closed"]:
+    if not meta or not meta.get("closed"):
+        return None
+    status = meta.get("resolution_status")
+    if status is not None and str(status).lower() != "resolved":
         return None
     try:
+        labels = meta["outcomes"]
         prices = [float(x) for x in meta["prices"]]
-    except (TypeError, ValueError):
+        if len(labels) != 2 or {x.lower() for x in labels} != {"up", "down"} or len(prices) != 2:
+            return None
+        # A closed (not necessarily resolved) market can still quote 99¢.
+        # Only an unambiguous binary terminal payout is safe to settle.
+        if not all(math.isfinite(x) and 0 <= x <= 1 for x in prices):
+            return None
+        if not (math.isclose(max(prices),1.,abs_tol=1e-9,rel_tol=0.) and
+                math.isclose(min(prices),0.,abs_tol=1e-9,rel_tol=0.)):
+            return None
+        return labels[prices.index(max(prices))]
+    except (TypeError, ValueError, KeyError, AttributeError):
         return None
-    if len(prices) < 2 or max(prices) < 0.99:
-        return None
-    return meta["outcomes"][prices.index(max(prices))]
+
 
 
 def parse_asks(book: dict):
@@ -90,7 +103,7 @@ def parse_asks(book: dict):
             p, s = float(lvl["price"]), float(lvl["size"])
         except (KeyError, TypeError, ValueError):
             continue
-        if 0 < p < 1 and s > 0:
+        if 0 < p < 1 and math.isfinite(s) and s > 0:
             out.append((p, s))
     out.sort()
     return out
@@ -105,6 +118,9 @@ class MarketData:
         self._streams = {}
         self._warm_streams = {}
         self._book_seen = {}
+        self._bid_snapshot = {}
+        self._rest_books = {}
+        self._rest_retry = {}
         self._retired_streams = set()
 
     async def close(self):
@@ -120,7 +136,9 @@ class MarketData:
         r = await self.client.get(f"{GAMMA}/events", params={"slug": slug})
         r.raise_for_status()
         data = r.json()
-        return parse_event(data[0]) if isinstance(data, list) and data else None
+        if not isinstance(data,list) or not data or data[0].get("slug") != slug:
+            return None
+        return parse_event(data[0])
 
     async def event(self, slug: str):
         now = time.time()
@@ -166,11 +184,12 @@ class MarketData:
     def _retire(self, stream):
         for token in stream.tokens:
             self._book_seen.pop(token, None)
+            self._bid_snapshot.pop(token, None)
+            self._rest_books.pop(token, None)
+            self._rest_retry.pop(token, None)
         self._retired_streams.add(stream.task)
         stream.task.add_done_callback(self._retired_streams.discard)
         stream.task.cancel()
-        for token in stream.tokens:
-            self._book_seen.pop(token, None)
 
     def _warm(self, slug, meta):
         from .order_book_stream import OrderBookStream
@@ -216,22 +235,89 @@ class MarketData:
                     return
             self._streams[asset] = OrderBookStream(tokens, notify)
 
+    @staticmethod
+    def _seen(received, raw):
+        """Do not manufacture freshness when exchange time is absent or invalid."""
+        try:
+            stamp = float(raw)
+            if not math.isfinite(stamp) or stamp <= 0 or stamp > received+1000:
+                return None
+            return int(min(received,stamp))
+        except (TypeError,ValueError,OverflowError):
+            return None
+
     async def book_asks(self, token: str):
+        now_mono = time.monotonic()
+        now_ms = time.time()*1000
+        legacy = None
+        # Research rejects quotes older than 2 seconds. Previously WS cache
+        # returned data for up to 12 seconds without trying the REST reserve.
         for stream in self._streams.values():
             asks = stream.asks(token)
-            if asks is not None:
-                self._book_seen[token] = int((time.time() - max(0, time.monotonic() - stream.updated_at[token])) * 1000)
-                return asks
-        r = await self.client.get(f"{CLOB}/book", params={"token_id": token})
+            if asks is None:
+                continue
+            age = max(0,now_mono-stream.updated_at[token])
+            if age > 2:
+                continue
+            source=getattr(stream,"ask_source_ms",{}).get(token)
+            stamp=self._seen(now_ms,source)
+            if stamp is None:
+                # Try REST before falling back to an unverified legacy
+                # quote for display. It will never pass the research gate.
+                legacy=asks
+                continue
+            if now_ms-stamp>2000:
+                continue
+            self._book_seen[token] = min(stamp,int(now_ms-age*1000))
+            bids = getattr(stream,"bids",{}).get(token)
+            bid_at = getattr(stream,"bid_updated_at",{}).get(token)
+            bid_source=self._seen(now_ms,getattr(stream,"bid_source_ms",{}).get(token))
+            if (bids is not None and bid_at is not None and 0 <= now_mono-bid_at <= 2
+                    and bid_source is not None and 0 <= now_ms-bid_source <= 2000):
+                self._bid_snapshot[token]=(min(bid_source,int(now_ms-(now_mono-bid_at)*1000)),sorted(bids.items(),reverse=True)[:10])
+            else:
+                self._bid_snapshot.pop(token,None)
+            return asks
+
+        # A short cache/backoff avoids a REST flood if the WS becomes quiet.
+        cached = self._rest_books.get(token)
+        if cached and cached[0] is not None and 0<=now_ms-cached[0]<=2000 and now_mono-cached[1]<=1:
+            self._book_seen[token]=cached[0]
+            self._bid_snapshot[token]=(cached[0],cached[3])
+            return cached[2]
+        if self._rest_retry.get(token,0)>now_mono:
+            self._book_seen.pop(token,None)
+            self._bid_snapshot.pop(token,None)
+            return legacy or []
+        self._rest_retry[token]=now_mono+1
+        async with asyncio.timeout(2):
+            r=await self.client.get(f"{CLOB}/book",params={"token_id":token})
         r.raise_for_status()
-        data = r.json()
-        received = time.time() * 1000
-        try:
-            server_ts = float(data.get("timestamp"))
-        except (TypeError, ValueError):
-            server_ts = received
-        self._book_seen[token] = int(min(received, server_ts) if math.isfinite(server_ts) and server_ts > 0 else received)
-        return parse_asks(data)
+        data=r.json()
+        received=time.time()*1000
+        if data.get("asset_id") is not None and str(data["asset_id"]) != token:
+            self._book_seen.pop(token,None);self._bid_snapshot.pop(token,None)
+            return []
+        seen=self._seen(received,data.get("timestamp"))
+        asks=parse_asks(data)
+        bids=sorted(parse_asks({"asks":data.get("bids") or []}),reverse=True)[:10]
+        # Unknown timestamps remain unknown; historical filters fail closed.
+        self._book_seen[token]=seen
+        self._bid_snapshot[token]=(seen,bids)
+        if seen is not None and received-seen>2000:
+            return []
+        self._rest_books[token]=(seen,time.monotonic(),asks,bids)
+        if len(self._rest_retry)>128:
+            cutoff=time.monotonic()-120
+            self._rest_retry={k:v for k,v in self._rest_retry.items() if v>cutoff}
+            self._rest_books={k:v for k,v in self._rest_books.items() if v[1]>cutoff}
+        return legacy if seen is None and not asks and legacy else asks
+
+    def book_bids_snapshot(self, token):
+        row=self._bid_snapshot.get(token)
+        if not row or row[0] is None or not 0<=time.time()*1000-row[0]<=2000:
+            return None
+        return row
 
     def cached_book_frame(self, asset):
         stream = self._streams.get(asset.lower())

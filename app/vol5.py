@@ -113,10 +113,14 @@ class Score:
 
 
 def _frame(payload, stamp, earliest=0):
-    seen = payload["book_seen_ms"]
-    if not all(earliest <= seen[s] <= stamp and stamp-seen[s] <= 2000 for s in SIDES):
+    try:
+        seen = payload["book_seen_ms"]
+        if not all(isinstance(seen[s],(int,float)) and math.isfinite(seen[s])
+                   and earliest <= seen[s] <= stamp and stamp-seen[s] <= 2000 for s in SIDES):
+            return None
+        return [*payload["up_asks"][0], *payload["down_asks"][0]]
+    except (TypeError,KeyError,IndexError,ValueError):
         return None
-    return [*payload["up_asks"][0], *payload["down_asks"][0]]
 
 
 def _windows(db, now, *, since=None, until=None, include_known=False):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import math
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -127,12 +128,20 @@ class DB:
                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
 
     # ---------- сделки ----------
-    def open_trade(self, t: dict):
+    def open_trade(self, t: dict, *, max_open=None):
         """Резервирует ставку из баланса. Одна сделка на рынок (unique slug)."""
         with self._tx() as c:
-            bal = c.execute("SELECT balance FROM state WHERE id=1").fetchone()[0]
-            if t["stake"] > bal + 1e-9:
+            state=c.execute("SELECT balance, paused FROM state WHERE id=1").fetchone()
+            bal=state["balance"]
+            if not (math.isfinite(t["stake"]) and 0<t["stake"]<=bal+1e-9
+                    and math.isfinite(t["shares"]) and t["shares"]>0
+                    and str(t["side"]).lower() in ("up","down")):
                 return None
+            if max_open is not None:
+                # The engine's risk decision is checked again inside the
+                # same write transaction as reserved cash and unique market.
+                if state["paused"] or c.execute("SELECT COUNT(*) FROM trades WHERE status='OPEN'").fetchone()[0]>=max_open:
+                    return None
             try:
                 cur = c.execute(
                     "INSERT INTO trades(slug,url,asset,side,token,entry,shares,stake,fee,p_model,edge,regime,"

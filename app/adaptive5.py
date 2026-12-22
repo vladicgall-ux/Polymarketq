@@ -198,7 +198,7 @@ class Result:
 
 def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
            start_at=START, end_at=END, adaptive_entry=entry,
-           market_asset="BTC", collect_events=False, audit=None):
+           market_asset="BTC", collect_events=False, audit=None, pair_selector=None):
     r = Result()
 
     def record(window, reason):
@@ -207,7 +207,7 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
     for asset,start,samples,winner,known in rows:
         if asset != market_asset or not start_at*1000 <= start < end_at*1000:
             continue
-        pair = vol5.select(sorted(samples))
+        pair = pair_selector(start,samples) if pair_selector is not None else vol5.select(sorted(samples))
         if not pair:
             r.skips['нет пары снимков'] += 1
             record(start, 'нет пары снимков')
