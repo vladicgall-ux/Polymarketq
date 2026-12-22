@@ -198,14 +198,19 @@ class Result:
 
 def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
            start_at=START, end_at=END, adaptive_entry=entry,
-           market_asset="BTC", collect_events=False):
+           market_asset="BTC", collect_events=False, audit=None):
     r = Result()
+
+    def record(window, reason):
+        if audit is not None:
+            audit[window] = reason
     for asset,start,samples,winner,known in rows:
         if asset != market_asset or not start_at*1000 <= start < end_at*1000:
             continue
         pair = vol5.select(sorted(samples))
         if not pair:
             r.skips['нет пары снимков'] += 1
+            record(start, 'нет пары снимков')
             r.recovery.reject()
             continue
         stamp = start+pair[1]
@@ -214,11 +219,13 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
         r.settle(stamp)
         if r.opened is not None:
             r.skips['предыдущая позиция не рассчитана'] += 1
+            record(start, 'предыдущая позиция не рассчитана')
             continue
         r.guard.observe(stamp,r.balance)
         stake = math.floor(r.balance*3+1e-9)/100 if dynamic else reverse5.STAKE
         if stake <= 0 or stake > r.balance:
             r.skips['не хватает баланса'] += 1
+            record(start, 'не хватает баланса')
             continue
         if adaptive:
             trade,reason = adaptive_entry(start,samples,stake)
@@ -228,15 +235,19 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
                 trade = (*trade,'разворот контроль')
         if trade is None:
             r.skips[reason] += 1
+            record(start, reason)
             r.recovery.reject()
             continue
         side,shares,_,mode = trade
         if protected and not r.guard.permits(stake,r.balance):
             r.skips['дневной лимит потери/отдачи пика'] += 1
+            record(start, 'дневной лимит потери/отдачи пика')
             continue
         if cooldown and not r.recovery.permits(stamp,side,mode):
             r.skips['пауза и проверка восстановления'] += 1
+            record(start, 'пауза и проверка восстановления')
             continue
+        record(start, None)
         r.balance -= stake
         r.opened = (side,shares,stake,winner,known,mode)
         if collect_events:

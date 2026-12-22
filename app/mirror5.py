@@ -6,13 +6,13 @@ from pathlib import Path
 import sqlite3
 
 from . import adaptive5, reverse5, vol5
-from .execution import PAPER_BAND, simulate_buy
+from .execution import PAPER_BAND, fee_per_share, in_band, simulate_buy
 
 START = int(datetime(2026, 12, 22, 8, tzinfo=vol5.LOCAL).timestamp())
 END = START + 7 * 86400
 
 
-def entry(start, samples, stake, *, mirror=False):
+def entry(start, samples, stake, *, mirror=False, details=None):
     if not mirror:
         trade, reason = reverse5.entry(start, samples, stake=stake)
         return ((*trade, 'контроль'), None) if trade else (None, reason)
@@ -35,6 +35,9 @@ def entry(start, samples, stake, *, mirror=False):
             return None, 'разворот не прошёл условия'
         side = 'down' if signal[0] == 'up' else 'up'
         i = 0 if side == 'up' else 2
+        if details is not None:
+            # Informational only: inspect the same two quotes used for the decision.
+            details[start] = (side, a[i], b[i], a[i+1], b[i+1], stake, fee)
         if b[i] > a[i] + .020000001:
             return None, 'ухудшилась цена противоположной стороны'
         fills = [simulate_buy([frame[i:i+2]], stake, 0., .02, fee, band=PAPER_BAND)
@@ -46,7 +49,61 @@ def entry(start, samples, stake, *, mirror=False):
         return None, 'некорректный снимок'
 
 
-def report(path, now):
+def _detail(reason, quote):
+    if quote is None:
+        return reason
+    side, ask0, ask1, size0, size1, stake, fee = quote
+    prices = f'{side.upper()} ask {100*ask0:.1f}→{100*ask1:.1f}¢'
+    if reason == 'ухудшилась цена противоположной стороны':
+        return f'{prices} (рост {100*(ask1-ask0):.1f}¢ > 2¢)'
+    if reason == 'цена или глубина противоположной стороны':
+        notes = []
+        for n, ask, size in [(1, ask0, size0), (2, ask1, size1)]:
+            price = ask + .02
+            if not 0 < price < 1 or size <= 0:
+                notes.append(f'снимок {n}: недопустимая котировка/объём')
+                continue
+            cost = price + fee_per_share(price, fee)
+            if not in_band(ask, cost, PAPER_BAND):
+                notes.append(f'снимок {n}: вне 20–70¢ (с расходами {100*cost:.1f}¢)')
+            elif size*cost < stake-1e-6:
+                notes.append(f'снимок {n}: доступно ${size*cost:.2f} из ${stake:.2f}')
+        if notes:
+            return f'{prices}; ' + '; '.join(notes)
+    return f'{prices}; {reason}'
+
+
+def _window_lines(rows, audits, results, quote_details):
+    events = [{e.start: e for e in r.events} for r in results]
+    lines = ['Окна · индивидуальные решения (Челябинск, К — контроль, З — зеркало):']
+    # Preserve chronological order and bound the Telegram report even at week end.
+    for _, start, *_ in rows[-8:]:
+        date = datetime.fromtimestamp(start/1000, vol5.LOCAL).strftime('%d.%m %H:%M')
+        lines.append(date)
+        for label, audit, by_start in zip(('К', 'З'), audits, events):
+            e = by_start.get(start)
+            if e is not None:
+                outcome = f' · ${e.pnl:+.2f}' if e.pnl is not None else ' · открыта'
+                lines.append(f'  {label}: {e.side.upper()} {e.cost*100:.1f}¢{outcome}')
+            elif start in audit:
+                reason = audit[start] or 'неизвестное состояние'
+                if label == 'З':
+                    reason = _detail(reason, quote_details.get(start))
+                lines.append(f'  {label}: пропуск — {reason}')
+            else:
+                lines.append(f'  {label}: ещё не оценено')
+    return lines
+
+def report(path, now, selected=""):
+    target = None
+    if selected:
+        try:
+            dt = datetime.strptime(selected, '%d.%m %H:%M').replace(
+                year=datetime.fromtimestamp(START, vol5.LOCAL).year, tzinfo=vol5.LOCAL)
+            dt = dt.replace(minute=dt.minute//5*5)
+            target = int(dt.timestamp()*1000)
+        except ValueError:
+            return 'Формат: /mirror5 22.12 09:26 (время Челябинска).'
     lines = [
         'BTC 5m · старый разворот: контроль и зеркало · PAPER',
         '22.12 08:00 – 29.12 08:00 Челябинск · $300 на вариант · 3% · одна позиция.',
@@ -62,13 +119,16 @@ def report(path, now):
                 if r[0] == 'BTC']
     lines += [f'Наблюдалось окон BTC: {len(rows)}.',
               'Окна принимаются.' if now < END else 'Новые входы завершены.']
-    opened_windows = []
+    opened_windows, audits, results, quotes = [], [], [], {}
     for label, fn in [
         ('Контроль', entry),
-        ('Зеркало', lambda s,w,k: entry(s,w,k,mirror=True)),
+        ('Зеркало', lambda s,w,k: entry(s,w,k,mirror=True,details=quotes)),
     ]:
+        audit = {}
         r = adaptive5.replay(rows, now, adaptive=True, dynamic=True, start_at=START,
-                             end_at=END, adaptive_entry=fn, collect_events=True)
+                             end_at=END, adaptive_entry=fn, collect_events=True, audit=audit)
+        audits.append(audit)
+        results.append(r)
         opened_windows.append({e.start for e in r.events if e.kind == 'open'})
         lines.append(f'{label}: {adaptive5.summary(r.closed)} · свободно ${r.balance:.2f} · '
                      f'открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
@@ -77,4 +137,11 @@ def report(path, now):
     c,m = opened_windows
     lines += [f'Окна с входом: оба {len(c&m)}, только контроль {len(c-m)}, только зеркало {len(m-c)}.',
               'Раздельный виртуальный пересчёт, основной счёт и остальные тесты не меняются.']
+    shown = rows if target is None else [row for row in rows if row[1] == target]
+    if shown:
+        lines += _window_lines(shown, audits, results, quotes)
+    elif target is not None:
+        lines.append('Запись выбранного окна отсутствует в журнале.')
+    if target is None:
+        lines.append('Для конкретной сделки: /mirror5 22.12 09:26 (Челябинск).')
     return '\n'.join(lines)

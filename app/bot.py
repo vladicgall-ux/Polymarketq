@@ -486,7 +486,8 @@ class TelegramUI:
 
         @d.message(Command("mirror5"))
         async def mirror5_report(m: Message):
-            output = await self._history_report(mirror5.report, self.db.path, int(time.time()))
+            selected = (getattr(m, 'text', None) or '').partition(' ')[2].strip()
+            output = await self._history_report(mirror5.report, self.db.path, int(time.time()), selected)
             await m.answer(html.escape(output))
 
         @d.message(Command("ethbounce5"))

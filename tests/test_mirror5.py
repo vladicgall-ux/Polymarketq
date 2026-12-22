@@ -77,3 +77,37 @@ def test_telegram_report_read_only(tmp_path, monkeypatch):
     assert 'Контроль: 0/1' in output and 'Зеркало: 1/1' in output
     assert 'оба 1' in output
     assert db.state()['balance'] == 300 and db.state()['paused'] and not db.open_trades()
+
+
+def test_mirror_audit_preserves_replay_and_reports_exact_window(tmp_path, monkeypatch):
+    t = m.START
+    rows = [window(t, winner='down', up=.69),
+            window(t+300, later=.61),
+            window(t+600, upsize=5),
+            window(t+900, winner='up'),
+            window(t+1200)]
+    now = t+1510
+    args = dict(adaptive=True, dynamic=True, start_at=t, end_at=m.END,
+                adaptive_entry=lambda s,w,k:m.entry(s,w,k,mirror=True),
+                collect_events=True)
+    records = {}
+    original = adaptive5.replay(rows, now, **args)
+    inspected = adaptive5.replay(rows, now, **args, audit=records)
+    assert original == inspected
+    assert records[t*1000] == 'цена или глубина противоположной стороны'
+    assert records[(t+300)*1000] == 'ухудшилась цена противоположной стороны'
+    assert records[(t+600)*1000] == 'цена или глубина противоположной стороны'
+    assert records[(t+900)*1000] is None
+    assert records[(t+1200)*1000] is None
+    db = DB(tmp_path/'scratch.db',300)
+    monkeypatch.setattr(m.vol5,'_windows',lambda *a,**k:rows)
+    full = m.report(db.path, now)
+    assert '08:00' in full and 'вне 20–70¢' in full
+    assert 'рост 3.0¢ > 2¢' in full
+    assert 'доступно $' in full
+    assert 'З: UP' in full and len(full) < 4000
+    selected = m.report(db.path, now, '22.12 08:06')
+    assert '22.12 08:05' in selected and 'рост 3.0¢ > 2¢' in selected
+    assert '22.12 08:10' not in selected
+    assert 'Запись выбранного окна отсутствует' in m.report(db.path, now, '22.12 09:00')
+    assert 'Формат:' in m.report(db.path, now, 'oops')
