@@ -74,3 +74,18 @@ def test_report_and_telegram_read_only(tmp_path,monkeypatch):
     asyncio.run(simulate())
     with sqlite3.connect(db.path) as c:assert list(c.iterdump())==before
     assert not db.open_trades() and db.state()['paused']
+
+def test_occupied_attribution_does_not_count_invalid_or_backdate():
+    s=d.START*1000
+    rows={s:('BTC',s,{'sentinel':'ok'},'up',s//1000+900),
+          s+300000:('BTC',s+300000,{'sentinel':'no'},'down',None)}
+    calls=[]
+    def fn(start,samples,stake):
+        calls.append((start,samples,stake))
+        if samples['sentinel']=='ok':return ('up',20,s,'test'),None
+        return None,'нет сигнала'
+    audit={s:'предыдущая позиция не рассчитана',s+300000:'предыдущая позиция не рассчитана',
+           s+600000:'дневной лимит потери/отдачи пика',s-300000:'предыдущая позиция не рассчитана'}
+    total,eligible,other=d.blocked_windows(rows,audit,fn)
+    assert (total,eligible)==(2,1) and other=={'нет сигнала':1}
+    assert calls==[(s,{'sentinel':'ok'},9.),(s+300000,{'sentinel':'no'},9.)]

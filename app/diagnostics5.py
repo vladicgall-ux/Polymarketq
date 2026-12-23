@@ -97,13 +97,37 @@ def describe_quotes(rows, asset, source):
     return lines
 
 
-def replay_variant(data, now, asset, *, fn, start, end, pair=None, protected=True):
+def replay_variant(data, now, asset, *, fn, start, end, pair=None, protected=True, audit=None):
     cohort={r[1]:r for r in data if r[0]==asset and start*1000<=r[1]<end*1000}
     result=adaptive5.replay(data,now,adaptive=True,dynamic=True,protected=protected,
-        start_at=start,end_at=end,adaptive_entry=fn,market_asset=asset,collect_events=True,pair_selector=pair)
+        start_at=start,end_at=end,adaptive_entry=fn,market_asset=asset,collect_events=True,pair_selector=pair,audit=audit)
     opening={e.start:e for e in result.events if e.kind=='open'}
     closed={e.start:e for e in result.events if e.kind=='close'}
     return cohort,opening,closed
+
+
+def blocked_windows(cohort, audit, fn):
+    """Explain a recorded first-stage rejection without releasing any balance.
+    The existing entry check is called for a hypothetical fixed $9 solely to
+    classify its pre-portfolio conditions, with no outcome input and no new P/L.
+    The result does not imply a fill or a valid portfolio action.
+    """
+    occupied = eligible = 0
+    other = Counter()
+    for start, reason in audit.items():
+        if reason != 'предыдущая позиция не рассчитана' or not START*1000 <= start < END*1000:
+            continue
+        occupied += 1
+        row = cohort.get(start)
+        if row is None:
+            other['нет журнала'] += 1
+            continue
+        trade, rejection = fn(start, row[2], 9.)
+        if trade is not None:
+            eligible += 1
+        else:
+            other[rejection or 'не прошли условия'] += 1
+    return occupied, eligible, other
 
 
 def recorded_ask(row, event):
@@ -133,22 +157,32 @@ def compare(raw, now, asset):
     # date, then compare event sets only on common observed windows.
     chart=[r for r in raw if r[0]==asset and chart5.START*1000<=r[1]<chart5.END*1000 and chart5.feature_for(r[2],r[1],now) is not None]
     bounce=[r for r in raw if r[0]==asset and bounce5.feature_for(r[2],r[1],now) is not None]
-    v={'График контроль':replay_variant(chart,now,asset,fn=chart5.control,start=chart5.START,end=chart5.END),
-       'График':replay_variant(chart,now,asset,fn=chart5.entry,start=chart5.START,end=chart5.END)}
+    v={}; blocked={}
+    def variant(name, data, **kw):
+        audit={}
+        v[name]=replay_variant(data,now,asset,audit=audit,**kw)
+        blocked[name]=blocked_windows(v[name][0],audit,kw['fn'])
+    variant('График контроль',chart,fn=chart5.control,start=chart5.START,end=chart5.END)
+    variant('График',chart,fn=chart5.entry,start=chart5.START,end=chart5.END)
     if asset=='BTC':
-        v.update({'Разворот':replay_variant(bounce,now,asset,fn=bounce5.protected_reverse,start=bounce5.ROUTE_START,end=bounce5.END),
-                  'Разворот свежая пара':replay_variant(bounce,now,asset,fn=lambda s,w,k:fill5audit.entry(s,w,k,kind='protected',depth=True,retry_fresh=True),start=fill5audit.START,end=fill5audit.END,pair=fill5audit.fresh_pair),
-                  'Отскок':replay_variant(bounce,now,asset,fn=bounce5.entry,start=bounce5.START,end=bounce5.END),
-                  'Режимы':replay_variant(bounce,now,asset,fn=bounce5.routed_entry,start=bounce5.ROUTE_START,end=bounce5.END),
-                  'v1 (/bounce5)':replay_variant(bounce,now,asset,fn=adaptive5.entry,start=bounce5.START,end=bounce5.END,protected=False)})
+        variant('Разворот',bounce,fn=bounce5.protected_reverse,start=bounce5.ROUTE_START,end=bounce5.END)
+        variant('Разворот свежая пара',bounce,fn=lambda s,w,k:fill5audit.entry(s,w,k,kind='protected',depth=True,retry_fresh=True),start=fill5audit.START,end=fill5audit.END,pair=fill5audit.fresh_pair)
+        variant('Отскок',bounce,fn=bounce5.entry,start=bounce5.START,end=bounce5.END)
+        variant('Режимы',bounce,fn=bounce5.routed_entry,start=bounce5.ROUTE_START,end=bounce5.END)
+        variant('v1 (/bounce5)',bounce,fn=adaptive5.entry,start=bounce5.START,end=bounce5.END,protected=False)
         pairs=[('График контроль','Разворот'),('График контроль','Разворот свежая пара'),('Разворот','Разворот свежая пара'),('Отскок','Разворот'),('Режимы','Разворот'),('v1 (/bounce5)','Отскок')]
     else:
-        v['Отскок']=replay_variant(bounce,now,asset,fn=bounce5.entry,start=eth_bounce5.START,end=eth_bounce5.END)
+        variant('Отскок',bounce,fn=bounce5.entry,start=eth_bounce5.START,end=eth_bounce5.END)
         pairs=[('График контроль','График'),('График контроль','Отскок')]
     lines=[f'{asset} · входы на общих окнах (с 22.12 18:00; исходные портфели):']
     for x,y in pairs:
         n,ma,mb,ua,ub,same,opp,exact,ca,pa,cb,pb=overlap(v[x],v[y])
         lines.append(f'  {x} / {y}: окон {n}; входов {ma}/{mb}, уникальных {ua}/{ub}; одинаковая сторона {same}, противоположная {opp}, совпало время+ask+полная цена за контракт {exact}. Закрыто {ca}/{cb}, P/L ${pa:+.2f}/${pb:+.2f}.')
+    lines.append(f'{asset} · занятые предыдущей позицией окна с 22.12 18:00 (заявок нет):')
+    lines.append('  Занято / из них прошли только проверку сигнала и цены при фиксированных $9. Без проверки баланса/дневного лимита; не считаем упущенные сделки или P/L.')
+    for name,(occupied,eligible,other) in blocked.items():
+        suffix=', '.join(f'{reason}: {n}' for reason,n in other.most_common())
+        lines.append(f'  {name}: {occupied}/{eligible}'+(f'; остальные: {suffix}' if suffix else '')+'.')
     return lines
 
 
