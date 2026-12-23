@@ -12,12 +12,13 @@ from collections import defaultdict, deque
 from aiogram import F, BaseMiddleware, Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup,
 )
 
-from . import impulse15, impulse15_audit, late15_capacity, maker15, vol5, cal5, reverse5, reverse5_sessions, adaptive5, bounce5, calm5, calm5_audit, eth_bounce5, mirror5, mirror5wide, chart5, fill5audit, combined5, fresh5
+from . import impulse15, impulse15_audit, late15_capacity, maker15, vol5, cal5, reverse5, reverse5_sessions, adaptive5, bounce5, calm5, calm5_audit, eth_bounce5, mirror5, mirror5wide, chart5, fill5audit, combined5, fresh5, reportall
 from . import adaptive_eth, btc_band, btc_filters, calibration, config, cross15, edge, eth15_chainlink, eth15_exit, eth15_exit_fixed, eth15_forward, eth_depth, eth_fast, eth_models, eth_pace, eth_prices, eth_thresholds, groq_review, latency, paper_candidate, paper_combo, paper_signal, pair15, unified15
 from .research import timing_report
 from .settings import SPECS, Settings, parse
@@ -59,6 +60,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("fill5audit", "BTC/ETH · исполнение и глубина PAPER"),
             ("combined5", "BTC · единый портфель PAPER"),
             ("quality5", "BTC/ETH · качество исполнения PAPER"),
+            ("reportall", "Все активные тесты BTC/ETH PAPER"),
             ("source5", "BTC/ETH · проверка источников данных PAPER"),
             ("mirror5wide", "BTC 5m · зеркало 27–70¢ · PAPER"),
             ("ethbounce5", "ETH 5m · отскок и сравнение с BTC · PAPER"),
@@ -160,6 +162,7 @@ class TelegramUI:
         self.pair15_ws = None
         self.health = None
         self._active_report = None
+        self._reportall_busy = False
         self._last_prune = 0.
         self.price_source = BINANCE_WARNING
         self.bot = Bot(config.TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML,
@@ -189,6 +192,37 @@ class TelegramUI:
 
         task.add_done_callback(release)
         return await asyncio.shield(task)
+
+    def _source5_text(self, now):
+        lines = ["BTC/ETH 5m · источники данных · PAPER",
+                 "Binance и официальный Chainlink TWAP — разные источники; правила не меняются."]
+        for title, feed in (("Chainlink spot", self.chainlink_feed), ("Chainlink TWAP 60s", self.twap_feed)):
+            if feed is None:
+                lines.append(title + ": не настроен")
+                continue
+            health = feed.health(now)
+            fresh = ", ".join(f"{a} {age:.2f}с" for a, age in sorted(health["fresh"].items())) or "нет"
+            lines.append(f"{title}: {health['state']} · свежие: {fresh} · обновлений с запуска {health['count']} · "
+                         f"переподключений {health['reconnects']}; последняя ошибка {health['last_error'] or 'нет'}")
+        if self.market_data is not None:
+            health = self.market_data.sequence_health()
+            lines.append(f"Стакан WS: отслеживаются {health['tracked']} исходов, ожидают снимка {health['pending']}; "
+                         f"разрывов {health.get('gap',0)}, восстановлено {health.get('recovered',0)}, "
+                         f"старых/повторных {health.get('duplicate',0)}.")
+            epoch=int(now)//300*300
+            for asset in ("BTC", "ETH"):
+                row=self.market_data.reference_opening(asset,epoch,now)
+                value=f"{row[0]:.6f} (известен через {row[1]-epoch:.1f}с)" if row else "нет подтверждённого значения"
+                lines.append(f"{asset} · официальный старт Gamma: {value}")
+        lines.append("Состояние источников не является результатом стратегии. Реальных ордеров нет.")
+        return "\n".join(lines)
+
+    async def _latency_text(self, now):
+        if self.latency is None:
+            return "Сбор задержек ещё не запущен."
+        rows = await asyncio.to_thread(self.db.signal_frame_rows, now - 7 * 86400)
+        assets = self.settings.get("assets").split(",")
+        return await asyncio.to_thread(latency.report, rows, self.latency.metrics_snapshot(), assets)
 
     # ---------- безопасность ----------
     def admin_id(self) -> int:
@@ -542,29 +576,40 @@ class TelegramUI:
 
         @d.message(Command("source5"))
         async def source5_report(m: Message):
-            now = time.time()
-            lines = ["BTC/ETH 5m · источники данных · PAPER",
-                     "Binance и официальный Chainlink TWAP — разные источники; правила не меняются."]
-            for title, feed in (("Chainlink spot", self.chainlink_feed), ("Chainlink TWAP 60s", self.twap_feed)):
-                if feed is None:
-                    lines.append(title + ": не настроен")
-                    continue
-                health = feed.health(now)
-                fresh = ", ".join(f"{a} {age:.2f}с" for a, age in sorted(health["fresh"].items())) or "нет"
-                lines.append(f"{title}: {health['state']} · свежие: {fresh} · обновлений с запуска {health['count']} · "
-                             f"переподключений {health['reconnects']}; последняя ошибка {health['last_error'] or 'нет'}")
-            if self.market_data is not None:
-                health = self.market_data.sequence_health()
-                lines.append(f"Стакан WS: отслеживаются {health['tracked']} исходов, ожидают снимка {health['pending']}; "
-                             f"разрывов {health.get('gap',0)}, восстановлено {health.get('recovered',0)}, "
-                             f"старых/повторных {health.get('duplicate',0)}.")
-                epoch=int(now)//300*300
-                for asset in ("BTC", "ETH"):
-                    row=self.market_data.reference_opening(asset,epoch,now)
-                    value=f"{row[0]:.6f} (известен через {row[1]-epoch:.1f}с)" if row else "нет подтверждённого значения"
-                    lines.append(f"{asset} · официальный старт Gamma: {value}")
-            lines.append("Состояние источников не является результатом стратегии. Реальных ордеров нет.")
-            await m.answer(html.escape("\n".join(lines)))
+            await m.answer(html.escape(self._source5_text(time.time())))
+
+        @d.message(Command("reportall"))
+        async def reportall_report(m: Message):
+            if self._reportall_busy:
+                return await m.answer("Сводный отчёт уже рассчитывается или отправляется.")
+            self._reportall_busy = True
+            try:
+                now = int(time.time())
+                sections = await self._history_report(reportall.collect, self.db.path, now)
+                if isinstance(sections, str):  # another report is still running
+                    return await m.answer(html.escape(sections))
+                try:
+                    sections.append(("source5", "Текущее состояние после расчёта.\n" + self._source5_text(time.time())))
+                except Exception:
+                    log.exception("PAPER report section failed: source5")
+                    sections.append(("source5", "Раздел недоступен: ошибка расчёта."))
+                try:
+                    sections.append(("latency", "Текущее состояние после расчёта.\n" + await self._latency_text(int(time.time()))))
+                except Exception:
+                    log.exception("PAPER report section failed: latency")
+                    sections.append(("latency", "Раздел недоступен: ошибка расчёта."))
+                for part in reportall.messages(sections, now):
+                    try:
+                        await m.answer(part)
+                    except TelegramRetryAfter as exc:
+                        # Telegram explicitly rejected this individual part. Never
+                        # resend accepted parts or automatically retry other errors.
+                        if not 0 <= exc.retry_after <= 60:
+                            raise
+                        await asyncio.sleep(exc.retry_after + 0.1)
+                        await m.answer(part)
+            finally:
+                self._reportall_busy = False
 
         @d.message(Command("mirror5wide"))
         async def mirror5wide_report(m: Message):
@@ -768,13 +813,7 @@ class TelegramUI:
 
         @d.message(Command("latency"))
         async def latency_report(m: Message):
-            if self.latency is None:
-                await m.answer("Сбор задержек ещё не запущен.")
-                return
-            rows = await asyncio.to_thread(self.db.signal_frame_rows, int(time.time()) - 7 * 86400)
-            assets = self.settings.get("assets").split(",")
-            output = await asyncio.to_thread(latency.report, rows, self.latency.metrics_snapshot(), assets)
-            await m.answer(html.escape(output))
+            await m.answer(html.escape(await self._latency_text(int(time.time()))))
 
         @d.message(Command("settings"))
         @d.message(F.text == MENU_LABELS["settings"])

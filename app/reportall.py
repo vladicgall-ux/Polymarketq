@@ -1,0 +1,82 @@
+"""One read-only report for the active five-minute PAPER trials.
+
+Each section delegates to the original report with one shared cutoff. No replay
+parameters or balances are changed; independent portfolio results remain separate.
+"""
+from __future__ import annotations
+
+import html
+import logging
+from datetime import datetime
+
+from . import adaptive5, bounce5, chart5, combined5, eth_bounce5, fill5audit, fresh5, mirror5, mirror5wide, vol5
+
+log = logging.getLogger(__name__)
+
+# Keep the original report functions as the source of truth. This list contains
+# the active forward tests; expired sessions/Calm/48-hour tests stay separate.
+REPORTS = (
+    ("quality5", fresh5),
+    ("combined5", combined5),
+    ("bounce5", bounce5),
+    ("ethbounce5", eth_bounce5),
+    ("chart5", chart5),
+    ("fill5audit", fill5audit),
+    ("mirror5", mirror5),
+    ("mirror5wide", mirror5wide),
+    ("adaptive5", adaptive5),
+)
+
+
+def collect(path, now):
+    """Sequential reads in the existing bounded report worker, never parallel replays."""
+    sections = []
+    for name, module in REPORTS:
+        try:
+            body = module.report(path, now)
+            if not isinstance(body, str) or not body.strip():
+                raise ValueError("empty report")
+        except Exception:
+            log.exception("PAPER report section failed: %s", name)
+            body = "Раздел недоступен: ошибка расчёта. Результаты не подставлены."
+        sections.append((name, body))
+    return sections
+
+
+def _units(text: str) -> int:
+    # Conservative limit even after HTML escaping and for astral Unicode.
+    return len(html.escape(text).encode('utf-16-le')) // 2
+
+
+def split(text: str, limit: int = 3200) -> list[str]:
+    """Preserve every line, including an unexpectedly long individual line."""
+    if limit < 6:
+        raise ValueError('limit too small')
+    parts, current = [], ''
+    for line in text.splitlines(keepends=True):
+        if current and _units(current + line) > limit:
+            parts.append(current)
+            current = ''
+        if _units(line) <= limit:
+            current += line
+            continue
+        for char in line:
+            if _units(current + char) > limit:
+                parts.append(current)
+                current = ''
+            current += char
+    if current:
+        parts.append(current)
+    return parts
+
+
+def messages(sections, now):
+    """Number all parts, preserving complete individual reports in chat/archive."""
+    stamp = datetime.fromtimestamp(now, vol5.LOCAL).strftime('%d.%m %H:%M:%S')
+    parts = []
+    for name, body in sections:
+        section = split(body)
+        parts.extend(f'/{name} · {i}/{len(section)}\n{part}' for i, part in enumerate(section, 1))
+    return [html.escape(f'Gallyam AI PolyMarket · PAPER\n/reportall · {stamp} Челябинск · {index}/{len(parts)}\n'
+                        'Отдельные портфели, не складывать. Реальных ордеров нет.\n\n' + part.rstrip())
+            for index, part in enumerate(parts, 1)]
