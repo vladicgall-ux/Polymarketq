@@ -27,7 +27,7 @@ def test_collect_is_existing_reports_with_same_cutoff_and_no_state_change(tmp_pa
     with sqlite3.connect(db.path) as conn:
         before = list(conn.iterdump())
     result = reportall.collect(db.path, now)
-    assert len(result) == 9
+    assert len(result) == 10
     for (name, body), (expected, module) in zip(result, reportall.REPORTS):
         assert name == expected and body == module.report(db.path, now)
         assert 'Раздел недоступен: ошибка расчёта.' not in body
@@ -56,7 +56,7 @@ def test_error_section_does_not_hide_other_reports(monkeypatch, tmp_path):
     result = dict(reportall.collect(db.path, fresh5.START+60))
     assert 'Раздел недоступен' in result[name]
     assert 'private exception' not in result[name]
-    assert len(result) == 9 and 'реальные ордера' in result['chart5'].lower()
+    assert len(result) == 10 and 'реальные ордера' in result['chart5'].lower()
 
 
 def test_telegram_handler_one_command_all_sections_and_no_balance_change(tmp_path, monkeypatch):
