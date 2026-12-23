@@ -18,7 +18,7 @@ from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup,
 )
 
-from . import impulse15, impulse15_audit, late15_capacity, maker15, vol5, cal5, reverse5, reverse5_sessions, adaptive5, bounce5, calm5, calm5_audit, eth_bounce5, mirror5, mirror5wide, chart5, fill5audit, combined5, fresh5, reportall, diagnostics5
+from . import impulse15, impulse15_audit, late15_capacity, maker15, vol5, cal5, reverse5, reverse5_sessions, adaptive5, bounce5, calm5, calm5_audit, eth_bounce5, mirror5, mirror5wide, chart5, fill5audit, combined5, fresh5, reportall, diagnostics5, triple5
 from . import adaptive_eth, btc_band, btc_filters, calibration, config, cross15, edge, eth15_chainlink, eth15_exit, eth15_exit_fixed, eth15_forward, eth_depth, eth_fast, eth_models, eth_pace, eth_prices, eth_thresholds, groq_review, latency, paper_candidate, paper_combo, paper_signal, pair15, unified15
 from .research import timing_report
 from .settings import SPECS, Settings, parse
@@ -61,6 +61,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("combined5", "BTC · единый портфель PAPER"),
             ("quality5", "BTC/ETH · качество исполнения PAPER"),
             ("reportall", "Все активные тесты BTC/ETH PAPER"),
+            ("triple5", "BTC · три контроля · общий PAPER"),
             ("diagnostics5", "BTC/ETH · качество данных PAPER"),
             ("source5", "BTC/ETH · проверка источников данных PAPER"),
             ("mirror5wide", "BTC 5m · зеркало 27–70¢ · PAPER"),
@@ -582,6 +583,12 @@ class TelegramUI:
         @d.message(Command("diagnostics5"))
         async def diagnostics5_report(m: Message):
             output = await self._history_report(diagnostics5.report, self.db.path, int(time.time()))
+            for part in reportall.split(output):
+                await m.answer(html.escape(part.rstrip()))
+
+        @d.message(Command("triple5"))
+        async def triple5_report(m: Message):
+            output = await self._history_report(triple5.report, self.db.path, int(time.time()))
             for part in reportall.split(output):
                 await m.answer(html.escape(part.rstrip()))
 

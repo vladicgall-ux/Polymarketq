@@ -6,7 +6,7 @@ from pathlib import Path
 from .chainlink_feed import ChainlinkFeed
 from .health import Health, worker_finished
 
-from . import alt15, config, eth_bounce5, reverse5_alerts
+from . import alt15, config, eth_bounce5, reverse5_alerts, triple5
 from .bot import BINANCE_WARNING, TelegramUI
 from .adaptive_eth import AdaptiveEth
 from .db import DB
@@ -109,6 +109,8 @@ async def main():
         tasks.append(asyncio.create_task(reverse5_alerts.run(db.path, ui)))
     if os.getenv("PAPER_BOUNCE5_ALERTS", "1").strip() == "1":
         tasks.append(asyncio.create_task(eth_bounce5.run_alerts(db.path, ui)))
+    if os.getenv("PAPER_TRIPLE5_ALERTS", "1").strip() == "1":
+        tasks.append(asyncio.create_task(triple5.run_alerts(db.path, ui)))
     tasks.extend(asyncio.create_task(wallet.run()) for wallet in (ui.eth_wallet, ui.eth_wallet4, ui.eth_wallet2))
     if "ETH" in settings.get("assets").split(","):
         tasks.extend(asyncio.create_task(coro) for coro in (eth_flow.run(), ui.feed_health.run()))
