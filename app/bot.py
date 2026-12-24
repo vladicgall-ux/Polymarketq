@@ -15,7 +15,7 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
-    BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup,
+    BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup, ReplyParameters,
 )
 
 from . import impulse15, impulse15_audit, late15_capacity, maker15, vol5, cal5, reverse5, reverse5_sessions, adaptive5, bounce5, calm5, calm5_audit, eth_bounce5, mirror5, mirror5wide, chart5, fill5audit, combined5, fresh5, reportall, diagnostics5, triple5
@@ -134,6 +134,16 @@ class Guard(BaseMiddleware):
             return None
         uid = event.from_user.id
         admin = self.ui.admin_id()
+        # Telegram bot-to-bot is permitted only for this dedicated, read-only route.
+        # Do not let a bot pass through the normal owner command dispatcher.
+        if event.from_user.is_bot:
+            if (admin and config.MODE == "paper" and
+                    config.PAPER_REPORT_BRIDGE_ID == config.GALLYAM_CONNECT_BOT_ID == uid and
+                    uid != admin and event.chat.id == uid and event.text == "/reportall" and
+                    not event.forward_origin and not event.via_bot and
+                    self.ui.bridge_report_rate_ok()):
+                return await self.ui.report_all(event, bridge=True)
+            return None
         if admin:
             if uid != admin:
                 return None
@@ -165,6 +175,7 @@ class TelegramUI:
         self.health = None
         self._active_report = None
         self._reportall_busy = False
+        self._last_bridge_request = None
         self._last_prune = 0.
         self.price_source = BINANCE_WARNING
         self.bot = Bot(config.TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML,
@@ -270,6 +281,47 @@ class TelegramUI:
         except Exception:  # noqa: BLE001
             log.exception("Не удалось отправить уведомление")
             return False
+
+    def bridge_report_rate_ok(self):
+        now = time.monotonic()
+        if self._last_bridge_request is not None and now - self._last_bridge_request < 300:
+            return False
+        self._last_bridge_request = now
+        return True
+
+    async def report_all(self, m: Message, *, bridge=False):
+        # Only the direct peer needs exact reply correlation; human output is unchanged.
+        reply = {"reply_parameters": ReplyParameters(message_id=m.message_id)} if bridge else {}
+        if self._reportall_busy:
+            return await m.answer("Сводный отчёт уже рассчитывается или отправляется.", **reply)
+        self._reportall_busy = True
+        try:
+            now = int(time.time())
+            sections = await self._history_report(reportall.collect, self.db.path, now)
+            if isinstance(sections, str):  # another report is still running
+                return await m.answer(html.escape(sections), **reply)
+            try:
+                sections.append(("source5", "Текущее состояние после расчёта.\n" + self._source5_text(time.time())))
+            except Exception:
+                log.exception("PAPER report section failed: source5")
+                sections.append(("source5", "Раздел недоступен: ошибка расчёта."))
+            try:
+                sections.append(("latency", "Текущее состояние после расчёта.\n" + await self._latency_text(int(time.time()))))
+            except Exception:
+                log.exception("PAPER report section failed: latency")
+                sections.append(("latency", "Раздел недоступен: ошибка расчёта."))
+            for part in reportall.messages(sections, now):
+                try:
+                    await m.answer(part, **reply)
+                except TelegramRetryAfter as exc:
+                    # Telegram explicitly rejected this individual part. Never
+                    # resend accepted parts or automatically retry other errors.
+                    if not 0 <= exc.retry_after <= 60:
+                        raise
+                    await asyncio.sleep(exc.retry_after + 0.1)
+                    await m.answer(part, **reply)
+        finally:
+            self._reportall_busy = False
 
     # ---------- команды ----------
     def register(self):
@@ -594,36 +646,7 @@ class TelegramUI:
 
         @d.message(Command("reportall"))
         async def reportall_report(m: Message):
-            if self._reportall_busy:
-                return await m.answer("Сводный отчёт уже рассчитывается или отправляется.")
-            self._reportall_busy = True
-            try:
-                now = int(time.time())
-                sections = await self._history_report(reportall.collect, self.db.path, now)
-                if isinstance(sections, str):  # another report is still running
-                    return await m.answer(html.escape(sections))
-                try:
-                    sections.append(("source5", "Текущее состояние после расчёта.\n" + self._source5_text(time.time())))
-                except Exception:
-                    log.exception("PAPER report section failed: source5")
-                    sections.append(("source5", "Раздел недоступен: ошибка расчёта."))
-                try:
-                    sections.append(("latency", "Текущее состояние после расчёта.\n" + await self._latency_text(int(time.time()))))
-                except Exception:
-                    log.exception("PAPER report section failed: latency")
-                    sections.append(("latency", "Раздел недоступен: ошибка расчёта."))
-                for part in reportall.messages(sections, now):
-                    try:
-                        await m.answer(part)
-                    except TelegramRetryAfter as exc:
-                        # Telegram explicitly rejected this individual part. Never
-                        # resend accepted parts or automatically retry other errors.
-                        if not 0 <= exc.retry_after <= 60:
-                            raise
-                        await asyncio.sleep(exc.retry_after + 0.1)
-                        await m.answer(part)
-            finally:
-                self._reportall_busy = False
+            return await self.report_all(m)
 
         @d.message(Command("mirror5wide"))
         async def mirror5wide_report(m: Message):

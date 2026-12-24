@@ -27,6 +27,9 @@ def _float(name, default):
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ADMIN_ID = _int("TELEGRAM_ADMIN_ID", 0)
 ADMIN_SETUP_CODE = os.getenv("ADMIN_SETUP_CODE", "").strip()
+# Explicitly configured, single-purpose private bot peer. Never an administrator.
+PAPER_REPORT_BRIDGE_ID = _int("PAPER_REPORT_BRIDGE_ID", 0)
+GALLYAM_CONNECT_BOT_ID = 9031730371
 MODE = os.getenv("TRADING_MODE", "paper").strip().lower()
 START_BALANCE = _float("PAPER_START_BALANCE", 300.0)
 POLL_SECONDS = max(2, _int("POLL_SECONDS", 2))
@@ -49,6 +52,8 @@ def validate():
         raise RuntimeError("Эта версия поддерживает только TRADING_MODE=paper")
     if not math.isfinite(START_BALANCE) or START_BALANCE <= 0:
         raise RuntimeError("PAPER_START_BALANCE должен быть > 0")
+    if PAPER_REPORT_BRIDGE_ID not in (0, GALLYAM_CONNECT_BOT_ID) or (PAPER_REPORT_BRIDGE_ID and PAPER_REPORT_BRIDGE_ID == ADMIN_ID):
+        raise RuntimeError("Invalid reports-only bridge peer")
     if ADMIN_ID < 0:
         raise RuntimeError("TELEGRAM_ADMIN_ID должен быть положительным ID пользователя")
     if not ADMIN_ID and len(ADMIN_SETUP_CODE) < 12:
