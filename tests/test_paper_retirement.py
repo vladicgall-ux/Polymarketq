@@ -39,8 +39,9 @@ def test_report_retirement_and_no_database_mutation(tmp_path,monkeypatch):
     monkeypatch.setattr(vol5,'_windows',lambda *a,**k:rows)
     out=cp.report(db.path,cut+700)
     assert 'Контроль 27–70¢ / +2¢: 1/2 побед' in out
-    for slip in (2,6,8):
-        assert f'10–70¢ / +{slip}¢ [архив · входы остановлены' in out
+    assert '10–70¢ / +2¢ [архив · входы остановлены' in out
+    for slip in (6,8):
+        assert f'10–70¢ / +{slip}¢ [пауза до' in out
     assert out.count('1/1 побед')==3
     assert db.state()['paused'] and db.state()['balance']==300 and not db.open_trades()
 
@@ -50,3 +51,23 @@ def test_triple_retirement_excludes_future_window(monkeypatch):
     monkeypatch.setattr(triple5,'candidates',lambda *args: (_ for _ in ()).throw(AssertionError('postcutoff window considered')))
     r,src=triple5.replay([sample(cut,.3,.3)],cut+700,end_at=cut)
     assert not r.opened and not r.closed and not src
+
+def test_just_two_price_stress_variants_resume_without_backfill(tmp_path,monkeypatch):
+    cut,resume=retirement.CUTOFF,retirement.RESUME
+    assert cut < resume < cp.END and resume%300==0
+    db=DB(tmp_path/'p.db',300);db.pause(True)
+    rows=[sample(cut-300,.30,.30,win='up'),
+          sample(cut,.30,.30,win='down'),
+          sample(resume-300,.30,.30,win='down'),
+          sample(resume,.30,.30,win='down')]
+    monkeypatch.setattr(vol5,'_windows',lambda *a,**k:rows)
+    for name in retirement.RESUMED_PRICE:
+        assert retirement.chart_price_rows(name, rows)==[rows[0],rows[-1]]
+        assert retirement.chart_price_end(name, cp.END, resume-1)==cut
+        assert retirement.chart_price_end(name, cp.END, resume)==cp.END
+    out=cp.report(db.path,resume+700)
+    assert '10–70¢ / +2¢ [архив · входы остановлены' in out
+    assert out.count('возобновлён 25.12 19:15')==2
+    assert out.count('После возобновления: 1 входов')==2
+    assert all('1/2 побед' in line for line in out.splitlines() if 'возобновлён 25.12 19:15' in line)
+    assert db.state()['paused'] and db.state()['balance']==300 and not db.open_trades()

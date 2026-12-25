@@ -9,6 +9,10 @@ from collections import Counter
 
 CUTOFF = int(datetime(2026, 12, 25, 17, 35, tzinfo=timezone(timedelta(hours=5))).timestamp())
 STAMP = '25.12 17:35 Челябинск'
+# Owner explicitly resumed just the two stress variants; do not backfill paused windows.
+RESUME = int(datetime(2026, 12, 25, 19, 15, tzinfo=timezone(timedelta(hours=5))).timestamp())
+RESUME_STAMP = '25.12 19:15 Челябинск'
+RESUMED_PRICE = frozenset(('10–70¢ / +6¢', '10–70¢ / +8¢'))
 # Stable report variant names, scoped by report AND asset where necessary.
 RETIRED = {
     'adaptive5': frozenset(('Контроль разворот $9','Контроль разворот 3%','Контроль 3% на общих окнах v1')),
@@ -39,6 +43,26 @@ def end_at(group, variant, normal_end):
 
 def label(group, variant, now):
     return f'{variant} [архив · входы остановлены {STAMP}]' if retired(group, variant) and now >= CUTOFF else variant
+
+
+def chart_price_end(name, normal_end, now):
+    if name in RESUMED_PRICE and now >= RESUME:
+        return normal_end
+    return end_at('chart5price', name, normal_end)
+
+
+def chart_price_rows(name, rows):
+    if name not in RESUMED_PRICE:
+        return rows
+    return [row for row in rows if not CUTOFF*1000 <= row[1] < RESUME*1000]
+
+
+def chart_price_label(name, now):
+    if name in RESUMED_PRICE and now >= CUTOFF:
+        if now < RESUME:
+            return f'{name} [пауза до {RESUME_STAMP}]'
+        return f'{name} [возобновлён {RESUME_STAMP}; пауза 17:35–19:15 исключена]'
+    return label('chart5price', name, now)
 
 
 def recent(audit, now):

@@ -88,10 +88,12 @@ def report(path,now):
     lines.append(f'Новых BTC окон {len(rows)}, общих пригодных {len(common)}.')
     for name,raw_min,final_min,slip in VARIANTS:
         audit={}
-        r=adaptive5.replay(common,now,adaptive=True,dynamic=True,protected=True,start_at=START,end_at=retirement.end_at('chart5price',name,END),
+        r=adaptive5.replay(retirement.chart_price_rows(name,common),now,adaptive=True,dynamic=True,protected=True,start_at=START,end_at=retirement.chart_price_end(name,END,now),
             adaptive_entry=lambda s,w,k:entry(s,w,k,raw_min=raw_min,final_min=final_min,slip=slip),
             market_asset='BTC',collect_events=True,audit=audit)
-        lines.append(f'{retirement.label("chart5price",name,now)}: {adaptive5.summary(r.closed)} · входов {sum(v is None for v in audit.values())} · открыто {int(r.opened is not None)} · свободно ${r.balance:.2f} · просадка ${r.dd:.2f}')
+        lines.append(f'{retirement.chart_price_label(name,now)}: {adaptive5.summary(r.closed)} · входов {sum(v is None for v in audit.values())} · открыто {int(r.opened is not None)} · свободно ${r.balance:.2f} · просадка ${r.dd:.2f}')
+        if name in retirement.RESUMED_PRICE and now>=retirement.RESUME:
+            lines.append(f'  После возобновления: {sum(v is None for k,v in audit.items() if k>=retirement.RESUME*1000)} входов; предыдущие сделки сохранены.')
         if r.skips: lines.append('  Отказы: '+', '.join(f'{k}: {v}' for k,v in r.skips.most_common(5)))
         for e in r.events[-2:]:
             tm=datetime.fromtimestamp(e.stamp/1000,vol5.LOCAL).strftime('%d.%m %H:%M:%S')
