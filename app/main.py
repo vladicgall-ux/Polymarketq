@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from .chainlink_feed import ChainlinkFeed
+from .kraken_shadow import KrakenShadow
 from .health import Health, worker_finished
 
 from . import alt15, config, eth_bounce5, reverse5_alerts, triple5
@@ -38,6 +39,23 @@ def announce_price_source(ui, chainlink):
         ui.price_source = "Источник цены: Chainlink настроен; наличие свежих данных проверяется отдельно. При отсутствии используется Binance PAPER."
 
 
+def optional_chainlink(enabled, *, twap_15_enabled, reference_5_enabled, late_enabled):
+    """Subscription opt-out leaves official Gamma outcome lookup unchanged."""
+    if not enabled:
+        # Do not even read optional private subscription credentials.
+        return {}, "", None, None
+    credentials = {
+        "apiKey": os.getenv("POLYBOLT_CLOB_API_KEY", "").strip(),
+        "secret": os.getenv("POLYBOLT_CLOB_API_SECRET", "").strip(),
+        "passphrase": os.getenv("POLYBOLT_CLOB_API_PASSPHRASE", "").strip(),
+    }
+    chainlink_key = os.getenv("POLYBOLT_CHAINLINK_API_KEY", "").strip()
+    chainlink = ChainlinkFeed(credentials, chainlink_key) if chainlink_key and all(credentials.values()) else None
+    twap = (ChainlinkFeed(credentials, chainlink_key, twap=True, include_btc=late_enabled or reference_5_enabled)
+            if chainlink and (twap_15_enabled or reference_5_enabled) else None)
+    return credentials, chainlink_key, chainlink, twap
+
+
 async def main():
     config.validate()
     logging.basicConfig(level=config.LOG_LEVEL, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -55,19 +73,21 @@ async def main():
     ui.eth_wallet = EthWallet(db)
     ui.eth_wallet4 = EthWallet(db, parallel=True)
     ui.eth_wallet2 = EthWallet(db, band=True)
-    credentials = {
-        "apiKey": os.getenv("POLYBOLT_CLOB_API_KEY", "").strip(),
-        "secret": os.getenv("POLYBOLT_CLOB_API_SECRET", "").strip(),
-        "passphrase": os.getenv("POLYBOLT_CLOB_API_PASSPHRASE", "").strip(),
-    }
-    chainlink_key = os.getenv("POLYBOLT_CHAINLINK_API_KEY", "").strip()
-    chainlink = ChainlinkFeed(credentials, chainlink_key) if chainlink_key and all(credentials.values()) else None
     late_enabled = os.getenv("PAPER_LATE15", "1").strip() != "0"
     twap_15_enabled = os.getenv("PAPER_15M_TWAP", "1").strip() != "0"
     reference_5_enabled = os.getenv("PAPER_5M_REFERENCE", "1").strip() != "0"
-    twap = (ChainlinkFeed(credentials, chainlink_key, twap=True, include_btc=late_enabled or reference_5_enabled)
-            if chainlink and (twap_15_enabled or reference_5_enabled) else None)
+    chainlink_enabled = os.getenv("PAPER_CHAINLINK_ENABLED", "1").strip() == "1"
+    credentials, chainlink_key, chainlink, twap = optional_chainlink(
+        chainlink_enabled, twap_15_enabled=twap_15_enabled,
+        reference_5_enabled=reference_5_enabled, late_enabled=late_enabled)
+    ui.chainlink_explicitly_disabled = not chainlink_enabled
+    if not chainlink_enabled:
+        logging.info("Optional Chainlink subscriptions disabled: PAPER_CHAINLINK_ENABLED=0; official outcome rules unchanged")
     spot_stream = BinanceCandles()
+    # Independent public read-only diagnostics: never feed order or settlement logic.
+    ui.binance_spot_stream = spot_stream
+    ui.kraken_shadow = (KrakenShadow() if config.MODE == "paper" and
+                        os.getenv("PAPER_KRAKEN_SHADOW", "0").strip() == "1" else None)
     ui.research15 = Research15(db.path, spot_stream.last_trade.get,
                                chainlink_tick=chainlink.research_snapshot if chainlink else None,
                                twap_tick=twap.research_snapshot if twap and twap_15_enabled else None,
@@ -93,10 +113,11 @@ async def main():
         logging.warning("Groq PAPER: GROQ_API_KEY не задан, наблюдение выключено")
     engine = Engine(db, settings, md, PriceFeed(md.client, stream=spot_stream),
                     AdaptiveStrategy(), ui, rt, chainlink, groq=groq, eth_fast=eth_fast, eth_flow=eth_flow, twap5=twap if reference_5_enabled else None)
+    engine.kraken_shadow = ui.kraken_shadow
     announce_price_source(ui, engine.chainlink)
     ui.groq = groq
     md.on_update = engine.book_updated
-    spot_stream.on_update = engine.market_updated
+    spot_stream.on_update = lambda asset: engine.market_updated(asset, "kline")
     spot_stream.on_trade_update = engine.fast_spot_updated
     ui.latency = engine.latency
     ui.chainlink_feed = chainlink
@@ -130,8 +151,10 @@ async def main():
         if "ETH" in settings.get("assets").split(",") and os.getenv("GROQ_LAB", "1").strip() != "0":
             ui.lab = StrategyLab(db, groq_key, ui.notify)
             tasks.append(asyncio.create_task(ui.lab.run()))
+    if ui.kraken_shadow is not None:
+        tasks.append(asyncio.create_task(ui.kraken_shadow.run()))
     if chainlink:
-        chainlink.on_update = engine.market_updated
+        chainlink.on_update = lambda asset: engine.market_updated(asset, "chainlink")
         tasks.append(asyncio.create_task(chainlink.run()))
     ui.health = Health()
     tasks.append(asyncio.create_task(ui.health.run()))

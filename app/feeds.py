@@ -294,6 +294,11 @@ class PriceFeed:
         cached = self._cache.get(asset)
         return bool(cached and cached[2])
 
+    @staticmethod
+    def has_current_spot(candles, observed):
+        """Past completed history remains useful, but is not a current spot."""
+        return bool(candles and candles[-1]["t"] == int(observed)//60*60)
+
     async def klines(self, asset: str):
         candles = await self._klines(asset)
         # The Binance trade is USDT-based: do not mix it into Coinbase USD candles.

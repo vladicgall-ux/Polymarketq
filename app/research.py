@@ -12,7 +12,7 @@ SHADOW_STAKE = 10.0
 
 
 def pack_snapshot(*, open_price, spot, sigma, source, up_asks, down_asks, cfg,
-                  elapsed, acquisition_ms, event_ms, blocked, book_seen_ms=None, binance_flow=None, btc_impulse_bps=None, regime=None, vol5_signal=None, adaptive5_signal=None, chart5_signal=None, bid_snapshot=None, reference5=None):
+                  elapsed, acquisition_ms, event_ms, blocked, book_seen_ms=None, binance_flow=None, btc_impulse_bps=None, regime=None, vol5_signal=None, adaptive5_signal=None, chart5_signal=None, bid_snapshot=None, reference5=None, kraken_shadow=None):
     # Store only top ten levels per side; shadow fills still use the full book.
     payload = {
         "open_price": open_price, "spot": spot, "sigma_per_sec": sigma, "source": source,
@@ -25,6 +25,8 @@ def pack_snapshot(*, open_price, spot, sigma, source, up_asks, down_asks, cfg,
         payload["bid_snapshot"] = bid_snapshot
     if reference5 is not None:
         payload["reference5"] = reference5
+    if kraken_shadow is not None:
+        payload["kraken_shadow"] = kraken_shadow
     if vol5_signal is not None:
         payload["vol5"] = vol5_signal
     if adaptive5_signal is not None:
@@ -57,13 +59,16 @@ class TimingExperiment:
             self.samples.clear()
             self.fresh5_samples.clear()
 
-    def observe(self, snap, cfg, asks, epoch, observed, fingerprint, blocked, details):
+    def observe(self, snap, cfg, asks, epoch, observed, fingerprint, blocked, details, *, execution_ready=True):
+        elapsed = observed - epoch
+        if not 0 <= elapsed < WINDOW_SECONDS:
+            return  # Defensive: never label a crossed-boundary frame as this window.
         self.advance(epoch)
         end = epoch + WINDOW_SECONDS
-        bucket = int(snap.elapsed // SAMPLE_SECONDS)
+        bucket = int(elapsed // SAMPLE_SECONDS)
         sample = (snap.slug, bucket)
         if sample not in self.samples:
-            payload = pack_snapshot(cfg=cfg, elapsed=snap.elapsed, blocked=blocked, regime=snap.regime, **details)
+            payload = pack_snapshot(cfg=cfg, elapsed=elapsed, blocked=blocked, regime=snap.regime, **details)
             self.db.log_market(snap.slug, snap.asset, end, bucket, int(observed * 1000), snap.p_up, payload)
             self.samples.add(sample)
 
@@ -88,7 +93,7 @@ class TimingExperiment:
             if key in self.recorded:
                 continue
             previous = self.pending.pop(key, None)
-            if blocked:
+            if blocked or not execution_ready:
                 continue
             dec = self.strategy.evaluate(snap, {**cfg, "min_elapsed": seconds})
             if dec.action != "BUY":
@@ -100,7 +105,7 @@ class TimingExperiment:
             if not self.confirmed(previous, snap.slug, dec.token, observed, fingerprint):
                 self.pending[key] = (snap.slug, dec.token, observed, fingerprint)
                 continue
-            self.db.log_timing(snap.slug, variant, snap.asset, end, snap.elapsed, seconds, dec.side, fill,
+            self.db.log_timing(snap.slug, variant, snap.asset, end, elapsed, seconds, dec.side, fill,
                                SHADOW_STAKE)
             self.recorded.add(key)
 

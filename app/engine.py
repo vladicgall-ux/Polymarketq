@@ -7,6 +7,7 @@ import sqlite3
 import logging
 import math
 import time
+from dataclasses import dataclass
 
 from . import adaptive5, chart5, config, eth_bounce5, risk, vol5, fresh5
 from .calibration import comparison_report
@@ -22,6 +23,17 @@ log = logging.getLogger("engine")
 PROBE_BUCKETS = (60, 150, 210)
 EVENT_INTERVAL = 0.10
 VOID_AFTER = 3600  # если рынок не разрешился за час — ставка возвращается
+
+
+@dataclass(slots=True)
+class PendingUpdate:
+    # Preserve the pre-existing scheduling timestamp separately from diagnostic
+    # first/latest arrival. Coalesced agg ticks must not change poll suppression.
+    stamp: float
+    first_at: float
+    first_source: str
+    latest_at: float
+    latest_source: str
 
 
 def _local(ts: float) -> str:
@@ -61,24 +73,37 @@ class Engine:
         self._last_alert = 0.0
         self._next_log_cleanup = 0.0
         self._timing = TimingExperiment(db, strategy, self.confirmed)
+        self.kraken_shadow = None
 
-    def market_updated(self, asset):
+    def market_updated(self, asset, source="other"):
         if self._active_assets is not None and asset not in self._active_assets:
             return
-        self._pending_updates[asset] = time.monotonic()
+        stamp = time.monotonic()
+        pending = self._pending_updates.get(asset)
+        if pending is None:
+            self._pending_updates[asset] = PendingUpdate(stamp, stamp, source, stamp, source)
+        else:
+            pending.stamp = pending.latest_at = stamp
+            pending.latest_source = source
         self._updates.set()
 
     def fast_spot_updated(self, asset):
         # Do not let the additional fast-trigger path turn missing order books
         # or Gamma metadata into network retries. Existing polling remains.
-        if (self._active_assets is not None and asset not in self._active_assets
-                or asset in self._pending_updates):
+        if self._active_assets is not None and asset not in self._active_assets:
+            return
+        pending = self._pending_updates.get(asset)
+        if pending is not None:
+            # Already queued: observe the coalesced arrival, do not alter
+            # the original scheduling timestamp or redo market readiness.
+            pending.latest_at = time.monotonic()
+            pending.latest_source = "agg"
             return
         if self.md.fast_path_ready(asset):
-            self.market_updated(asset)
+            self.market_updated(asset, "agg")
 
     def book_updated(self, asset):
-        self.market_updated(asset)
+        self.market_updated(asset, "book")
         stamp = time.monotonic()
         if self.latency.needs_frame(asset, stamp):
             mapping = self.md.cached_book_frame(asset)
@@ -93,11 +118,15 @@ class Engine:
             full_cycle = started >= next_full_cycle
             updates, self._pending_updates = self._pending_updates, {}
             self._updates.clear()
-            self._last_market_event.update(updates)
+            self._last_market_event.update({asset: event.stamp for asset, event in updates.items()})
             if full_cycle:
                 next_full_cycle = started + config.POLL_SECONDS
             try:
-                await self.step(time.time(), updates=updates, full_cycle=full_cycle)
+                # Paired wall/monotonic anchor immediately before entering step.
+                # Settings reads and dispatch delays must not backdate decisions.
+                cycle_wall, cycle_mono = time.time(), time.monotonic()
+                await self.step(cycle_wall, updates=updates, full_cycle=full_cycle,
+                                cycle_started=cycle_mono)
             except asyncio.CancelledError:
                 raise
             except sqlite3.Error as e:
@@ -194,7 +223,7 @@ class Engine:
             except TimeoutError:
                 pass
 
-    async def step(self, now: float, *, updates=None, full_cycle=True):
+    async def step(self, now: float, *, updates=None, full_cycle=True, cycle_started=None):
         cfg = self.settings.all()
         self.rt.last_cycle = now
         if full_cycle and not self._fast_mode:
@@ -214,14 +243,27 @@ class Engine:
             self._comparison_entered.clear()
         self.rt.blocked = ""
         async def analyze(asset):
-            received = (updates or {}).get(asset)
-            if self._fast_mode and received is None and time.monotonic() - self._last_market_event.get(asset, -100) < 2:
+            event = (updates or {}).get(asset)
+            # Float is accepted for offline deterministic Engine.step callers.
+            received = event.stamp if isinstance(event, PendingUpdate) else event
+            dispatch = time.monotonic()
+            if isinstance(event, PendingUpdate):
+                self.latency.observe(asset, "queue_first", (dispatch-event.first_at)*1000)
+                self.latency.observe(asset, "queue_first_"+event.first_source, (dispatch-event.first_at)*1000)
+                self.latency.observe(asset, "queue_latest", (dispatch-event.latest_at)*1000)
+            if self._fast_mode and received is None and dispatch - self._last_market_event.get(asset, -100) < 2:
                 return
+            actual_now = now if cycle_started is None else now+max(0., dispatch-cycle_started)
+            if cycle_started is not None:
+                self.latency.observe(asset, "cycle_dispatch", max(0.,dispatch-cycle_started)*1000)
+                if window_epoch(actual_now) != epoch:
+                    self.rt.skip[asset] = "окно сменилось до начала обработки"
+                    return
             previous = self._entry_candidates.pop(asset, None)
             comparison_previous = self._comparison_candidates.pop(asset, None)
             try:
                 async with asyncio.timeout(max(5, config.POLL_SECONDS)):
-                    await self.process_asset(asset, epoch, now, cfg, previous, comparison_previous, received)
+                    await self.process_asset(asset, epoch, actual_now, cfg, previous, comparison_previous, received)
             except TimeoutError:
                 errors.append(f"{asset}: превышено время ожидания данных")
                 self.rt.skip[asset] = "данные пришли поздно для входа"
@@ -272,11 +314,20 @@ class Engine:
         if left <= 1:
             return
         up_tok, dn_tok = meta["tokens"][ui], meta["tokens"][di]
-        kl, up_asks, dn_asks = await asyncio.gather(
+        book_seen = getattr(self.md, "book_seen_ms", lambda _token: None)
+        bid_reader = getattr(self.md, "book_bids_snapshot", None)
+        async def capture_book(metric, token):
+            asks = await self.latency.measure(asset, metric, self.md.book_asks, token)
+            # No await between returning levels and capturing their metadata.
+            # A different source/task can refresh the token while gather waits.
+            return asks, book_seen(token), bid_reader(token) if bid_reader is not None else None
+        kl, up_frame, dn_frame = await asyncio.gather(
             self.latency.measure_spot(asset, self.feed.klines),
-            self.latency.measure(asset, "book_up", self.md.book_asks, up_tok),
-            self.latency.measure(asset, "book_down", self.md.book_asks, dn_tok),
+            capture_book("book_up", up_tok),
+            capture_book("book_down", dn_tok),
         )
+        up_asks, up_seen, up_bid = up_frame
+        dn_asks, dn_seen, down_bid = dn_frame
         data_age = time.monotonic() - started
         self.latency.observe(asset, "data", data_age * 1000)
         elapsed += data_age
@@ -293,6 +344,10 @@ class Engine:
             oracle_started = time.monotonic()
             oracle = self.chainlink.prices(asset, epoch, now + data_age)
             self.latency.observe(asset, "oracle_cache", (time.monotonic() - oracle_started) * 1000)
+        current_spot = getattr(self.feed, "has_current_spot", None)
+        if not oracle and current_spot and not current_spot(kl, now+data_age):
+            self.rt.skip[asset] = "нет текущей минутной свечи Binance/спот"
+            return
         op, price = oracle or (window_open(kl, epoch), kl[-1]["c"])
         sigma = sigma_per_sec(kl)
         if op is None or op <= 0 or price <= 0 or not sigma:
@@ -312,18 +367,22 @@ class Engine:
                         meta["outcomes"][di], dn_tok, dn_ask)
         fingerprint = (op, price, tuple(up_asks), tuple(dn_asks)) if self._fast_mode else None
         blocked = not oracle and abs(move) * 100 < cfg["spot_deadband_bps"]
-        book_seen = getattr(self.md, "book_seen_ms", lambda _token: None)
         details = {"open_price": op, "spot": price, "sigma": sigma,
                    "source": "Chainlink" if oracle else kl[-1].get("source", "spot REST"),
                    "up_asks": up_asks, "down_asks": dn_asks, "acquisition_ms": round(data_age * 1000),
-                   "book_seen_ms": {"up": book_seen(up_tok), "down": book_seen(dn_tok)},
+                   "book_seen_ms": {"up": up_seen, "down": dn_seen},
                    "event_ms": None if received is None else round((time.monotonic() - received) * 1000)}
-        bid_reader=getattr(self.md,"book_bids_snapshot",None)
-        if bid_reader is not None:
-            up_bid,down_bid=bid_reader(up_tok),bid_reader(dn_tok)
-            if up_bid is not None or down_bid is not None:
-                details["bid_snapshot"]={"up":up_bid,"down":down_bid}
+        if up_bid is not None or down_bid is not None:
+            details["bid_snapshot"]={"up":up_bid,"down":down_bid}
         observed = now + (time.monotonic() - started)
+        if window_epoch(observed) != epoch:
+            self.rt.skip[asset] = "окно сменилось до наблюдения"
+            return
+        if not oracle and current_spot and not current_spot(kl, observed):
+            self.rt.skip[asset] = "нет текущей минутной свечи Binance/спот"
+            return
+        pair_reader = getattr(self.md,"book_pair_fresh",None)
+        book_pair_ok = pair_reader((up_seen,dn_seen),observed) if pair_reader else True
         if (asset in ("BTC", "ETH") and 70 <= observed-epoch < 95
                 and meta.get("resolution_source") == f"https://data.chain.link/streams/{asset.lower()}-usd-twap-60s-streams"):
             reader = getattr(self.md, "reference_opening", None)
@@ -334,9 +393,19 @@ class Engine:
             details["reference5"] = {"gamma_opening": gamma,
                                      "twap_opening": twap.get("opening"),
                                      "twap_decision": twap.get("decision")}
+        # Optional input snapshot at the causal observation time. No await,
+        # no strategy gate, no extra DB write/table and no official outcome use.
+        if self.kraken_shadow is not None and asset == "BTC" and 75 <= observed-epoch < 92:
+            try:
+                v = self.kraken_shadow.snapshot(observed)
+                details["kraken_shadow"] = {key: v.get(key) for key in (
+                    "source", "status", "observed_at", "source_timestamp", "received_at",
+                    "coverage_seconds", "latest_spot_usd", "proxy_twap60_usd", "proxy_only")}
+            except Exception:
+                log.exception("Kraken PAPER shadow snapshot unavailable")
         # Commit eligible PAPER entries before the research-only writes.
-        if not blocked:
-            await self.try_paper_entry(meta, snap, op, epoch, now, cfg, previous_candidate,
+        if not blocked and book_pair_ok:
+            await self.try_paper_entry(meta, snap, op, epoch, observed, cfg, previous_candidate,
                                        fingerprint, up_asks, dn_asks, received)
 
         if (asset in ("BTC", "ETH") and 75 <= observed-epoch < 80
@@ -361,14 +430,15 @@ class Engine:
             if b <= elapsed < b + 40:
                 key = (slug, b)
                 if key not in self._saved_probes:
-                    self.db.record_probe({"slug": slug, "asset": asset, "bucket": b, "ts": int(now),
+                    self.db.record_probe({"slug": slug, "asset": asset, "bucket": b, "ts": int(observed),
                                           "end_ts": epoch + config.WINDOW_SECONDS, "p_up": p_up,
                                           "up_ask": up_ask, "down_ask": dn_ask})
                     self._saved_probes.add(key)
                 break
 
         self._timing.observe(snap, cfg, {up_tok: up_asks, dn_tok: dn_asks}, epoch, observed,
-                             (op, price, tuple(up_asks), tuple(dn_asks)), blocked, details)
+                             (op, price, tuple(up_asks), tuple(dn_asks)), blocked, details,
+                             execution_ready=book_pair_ok)
         if self.eth_fast is not None and asset == "ETH":
             try:
                 self.eth_fast.observe(snap, cfg, epoch + config.WINDOW_SECONDS, observed, blocked, details)
@@ -377,13 +447,16 @@ class Engine:
         if blocked:
             self.rt.skip[asset] = "спот слишком близок к открытию окна"
             return
+        if not book_pair_ok:
+            self.rt.skip[asset] = "стаканы: отсутствуют или устарели к моменту оценки"
+            return
         groq_context = None
         if self.groq is not None:
             groq_context = {
                 "price_source": "CHAINLINK" if oracle else "SPOT",
                 "distance_from_open_bps": round(move * 100, 4),
             }
-        self.compare_entry(snap, cfg, up_asks, dn_asks, epoch, now, comparison_previous,
+        self.compare_entry(snap, cfg, up_asks, dn_asks, epoch, observed, comparison_previous,
                            fingerprint, groq_context=groq_context)
 
     async def try_paper_entry(self, meta, snap, op, epoch, now, cfg, previous_candidate,

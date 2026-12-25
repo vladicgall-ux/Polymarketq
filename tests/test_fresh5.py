@@ -144,3 +144,23 @@ def test_schema_upgrade_preserves_existing_state_and_journal(tmp_path):
         assert c.execute('SELECT * FROM state').fetchall()==state
         assert c.execute('SELECT count(*) FROM market_log_fresh5').fetchone()==(0,)
     assert migrated.state()['paused'] and migrated.get_setting('stake_percent')=='3'
+
+
+def test_sparse_journal_bucket_uses_observed_clock_not_earlier_model_elapsed(tmp_path):
+    import sqlite3
+    db=DB(tmp_path/'clock-journal.db',300)
+    class NoTrade:
+        def evaluate(self,*a,**kw): return SimpleNamespace(action='PASS')
+    obs=TimingExperiment(db,NoTrade(),lambda *a,**kw:False)
+    epoch=fresh5.START;slug=f'btc-updown-5m-{epoch}'
+    snap=SimpleNamespace(slug=slug,asset='BTC',elapsed=74.9,p_up=.5,regime='normal')
+    details=dict(open_price=100,spot=101,sigma=.01,source='Binance',up_asks=[[.42,100]],down_asks=[[.6,100]],
+        acquisition_ms=2,event_ms=None,vol5_signal=['normal','down'],adaptive5_signal=feature(),
+        book_seen_ms={k:(epoch+75.2)*1000 for k in vol5.SIDES})
+    cfg=dict(fee_pct=1,slippage=.02,fee_schedule=[.05,1],early_entry_seconds=60,min_elapsed=75)
+    obs.observe(snap,cfg,{},epoch,epoch+75.2,None,True,details)
+    obs.observe(snap,cfg,{},epoch,epoch+300.01,None,True,details)
+    with sqlite3.connect(db.path) as conn:
+        rows=conn.execute('SELECT bucket,observed_ms,snapshot FROM market_log').fetchall()
+    assert len(rows)==1 and rows[0][0]==15
+    assert abs(json.loads(rows[0][2])['elapsed']-75.2)<1e-5

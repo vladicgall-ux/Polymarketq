@@ -471,5 +471,12 @@ class MarketData:
     def book_seen_ms(self, token: str):
         return self._book_seen.get(token)
 
+    @staticmethod
+    def book_pair_fresh(stamps, observed):
+        # Stamps must belong to the exact returned frames, not a mutable later
+        # quote. Use the existing research boundary at causal evaluation time.
+        return len(stamps)==2 and all(isinstance(s,(int,float)) and not isinstance(s,bool) and math.isfinite(s)
+                   and 0 <= observed*1000-s <= 2000 for s in stamps)
+
     async def resolve(self, slug: str):
         return winner(await self._event(slug))

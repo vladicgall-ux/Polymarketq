@@ -282,3 +282,40 @@ def test_gamma_unsupported_or_malformed_version_fails_closed(version,position_id
     raw={"markets":[{"version":version, "clobTokenIds":'["oldA","oldB"]',
                     "positionIds":position_ids,"outcomes":'["Up","Down"]'}]}
     assert market_data.parse_event(raw) is None
+
+
+def test_explicit_chainlink_optout_never_reads_keys_or_creates_streams(tmp_path,monkeypatch):
+    from app import main
+    from app.market_data import winner
+    monkeypatch.setattr(config,"TOKEN","123456:fake-token")
+    monkeypatch.setattr(config,"ADMIN_ID",1)
+    monkeypatch.setattr(config,"DB_PATH",str(tmp_path/"test.sqlite3"))
+    monkeypatch.setenv("PAPER_CHAINLINK_ENABLED","0")
+    monkeypatch.setenv("PAPER_15M_COLLECT","1")
+    monkeypatch.setenv("PAPER_15M_TWAP","1")
+    monkeypatch.setenv("PAPER_5M_REFERENCE","1")
+    monkeypatch.setenv("PAPER_ALT15","1")
+    old_getenv=main.os.getenv
+    def safe_getenv(name,*args):
+        if name.startswith("POLYBOLT_"):
+            raise AssertionError("disabled feed must not read keys")
+        return old_getenv(name,*args)
+    monkeypatch.setattr(main.os,"getenv",safe_getenv)
+    def no_feed(*args,**kwargs):
+        raise AssertionError("disabled feed must not create subscription")
+    monkeypatch.setattr(main,"ChainlinkFeed",no_feed)
+    monkeypatch.setattr(main.alt15,"AltFeed",no_feed)
+    async def verify(ui):
+        assert ui.chainlink_explicitly_disabled
+        assert ui.chainlink_feed is None and ui.twap_feed is None
+        assert ui.research15.chainlink_tick is None and ui.research15.twap_tick is None
+        assert ui.research15.spot_tick is not None
+        assert ui.alt15.feed is None
+        assert ui._source5_text(1800).count("отключён (PAPER_CHAINLINK_ENABLED=0)") == 2
+        # The same official settlement gate still rejects closed/price-only TWAP.
+        meta={"closed":True,"outcomes":["Up","Down"],"prices":["1","0"],
+              "resolution_source":"https://data.chain.link/streams/btc-usd-twap-60s-streams"}
+        assert winner(meta) is None
+        assert winner(meta|{"resolution_status":"resolved"})=="Up"
+    monkeypatch.setattr(TelegramUI,"run",verify)
+    asyncio.run(main.main())

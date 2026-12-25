@@ -685,7 +685,7 @@ def test_aggtrade_wakeup_does_not_wait_for_full_poll(tmp_path, monkeypatch):
     updated = asyncio.Event()
     calls = []
 
-    async def record_cycle(now, *, updates, full_cycle):
+    async def record_cycle(now, *, updates, full_cycle, cycle_started=None):
         calls.append((now, updates, full_cycle))
         if full_cycle:
             completed_first.set()
@@ -750,7 +750,7 @@ def test_aggtrade_burst_coalesces_at_existing_scheduler_floor_and_full_poll(tmp_
     eng._active_assets=frozenset({"BTC"})
     initialized=asyncio.Event()
     calls=[]
-    async def record(now, *, updates, full_cycle):
+    async def record(now, *, updates, full_cycle, cycle_started=None):
         calls.append((time.monotonic(),frozenset(updates),full_cycle))
         initialized.set()
 
@@ -821,3 +821,214 @@ def test_fast_spot_wake_skips_cold_and_already_coalesced_market(tmp_path):
     assert checks==["BTC","BTC"] and set(eng._pending_updates)=={"BTC"}
     eng.fast_spot_updated("BTC")
     assert checks==["BTC","BTC"]
+
+
+def test_cycle_anchor_accounts_for_dispatch_delay_and_skips_crossed_window(tmp_path):
+    import time
+    db=DB(tmp_path/"anchor.db",300); db.pause(True)
+    settings=Settings(db); settings.set("assets","BTC")
+    eng=Engine(db,settings,FakeMD(),FakeFeed(),AdaptiveStrategy(),Notes(),Runtime())
+    eng._fast_mode=True
+    calls=[]
+    async def record(asset,epoch,actual_now,cfg,previous,comparison_previous,received):
+        calls.append((asset,epoch,actual_now))
+    async def go():
+        eng.process_asset=record
+        await eng.step(EPOCH+74.1,cycle_started=time.monotonic()-1.6)
+        assert len(calls)==1 and calls[0][1]==EPOCH and calls[0][2]>=EPOCH+75.7
+        assert eng.latency.metrics_snapshot()["BTC"]["cycle_dispatch"][-1]>=1600
+        await eng.step(EPOCH+299.8,cycle_started=time.monotonic()-.4)
+        assert len(calls)==1
+        assert "окно сменилось" in eng.rt.skip["BTC"]
+    asyncio.run(go())
+
+
+def test_scheduler_delay_does_not_backdate_sample_or_paper_entry(tmp_path):
+    import sqlite3
+    import time
+    class MovingFeed(FakeFeed):
+        price=100.4
+        async def klines(self,asset):
+            rows=await super().klines(asset)
+            rows[-1]["c"]=self.price
+            return rows
+    db=DB(tmp_path/"sampleclock.db",300)
+    cfg=Settings(db);cfg.set("assets","BTC")
+    feed=MovingFeed()
+    eng=Engine(db,cfg,FakeMD(),feed,AdaptiveStrategy(),Notes(),Runtime())
+    eng._fast_mode=True
+    async def go():
+        await eng.step(EPOCH+149.7,cycle_started=time.monotonic()-1.4)
+        assert not db.open_trades()
+        with sqlite3.connect(db.path) as conn:
+            bucket,stamp=conn.execute("SELECT bucket,observed_ms FROM market_log").fetchone()
+        assert bucket==30 and stamp>=(EPOCH+151.1)*1000
+        feed.price=100.41
+        await eng.step(EPOCH+155.1,cycle_started=time.monotonic()-1.4)
+        entry=db.open_trades()[0]
+        assert entry["opened_ts"]>=EPOCH+156
+    asyncio.run(go())
+
+
+def test_observation_crossing_boundary_never_writes_old_window(tmp_path,monkeypatch):
+    from app import engine as module
+    import time
+    class LateFeed(FakeFeed):
+        async def klines(self,asset):
+            rows=await super().klines(asset)
+            rows.extend([{"t":EPOCH+180,"o":100,"c":100.1},{"t":EPOCH+240,"o":100.1,"c":100.4}])
+            return rows
+    db=DB(tmp_path/"crossclock.db",300);db.pause(True)
+    cfg=Settings(db);cfg.set("assets","BTC")
+    eng=Engine(db,cfg,FakeMD(),LateFeed(),AdaptiveStrategy(),Notes(),Runtime())
+    eng._fast_mode=True
+    old_classify=module.classify
+    def slow(*args,**kwargs):
+        # The cycle begins before close; CPU delay crosses the boundary.
+        time.sleep(1.25)
+        return old_classify(*args,**kwargs)
+    monkeypatch.setattr(module,"classify",slow)
+    asyncio.run(eng.step(EPOCH+298.9))
+    assert "окно сменилось" in eng.rt.skip["BTC"]
+    import sqlite3
+    with sqlite3.connect(db.path) as conn:
+        assert conn.execute("SELECT count(*) FROM market_log").fetchone()[0]==0
+    assert not db.open_trades()
+
+
+def test_source_separated_coalescing_preserves_existing_scheduler_timestamp(tmp_path,monkeypatch):
+    import time
+    from app.engine import PendingUpdate
+    db=DB(tmp_path/"trigger.db",300);db.pause(True)
+    cfg=Settings(db);cfg.set("assets","BTC")
+    eng=Engine(db,cfg,FakeMD(),FakeFeed(),AdaptiveStrategy(),Notes(),Runtime())
+    eng._active_assets=frozenset({"BTC"})
+    eng.md.fast_path_ready=lambda _asset: True
+    origin=time.monotonic()
+    eng.fast_spot_updated("BTC")
+    event=eng._pending_updates["BTC"]
+    assert isinstance(event,PendingUpdate)
+    stamp=event.stamp
+    assert event.first_source=="agg"
+    eng.fast_spot_updated("BTC")
+    assert event.stamp==stamp and event.latest_at>=stamp
+    eng.market_updated("BTC","book")
+    assert event.first_at==stamp and event.first_source=="agg" and event.latest_source=="book"
+    assert event.stamp==event.latest_at and event.stamp>=origin
+    updates,eng._pending_updates=eng._pending_updates,{}
+    asyncio.run(eng.step(EPOCH+150,updates=updates))
+    metrics=eng.latency.metrics_snapshot()["BTC"]
+    assert "queue_first_agg" in metrics and metrics["queue_first"][0]>=metrics["queue_latest"][0]
+    assert "queue_first_book" not in metrics
+
+
+def _completed_only_spot(monkeypatch, observation=EPOCH+150.):
+    """Real PriceFeed: a successful WS merge caches only completed history;
+    a disconnect within the REST TTL then returns that history without live tail."""
+    from app import feeds
+    monkeypatch.setattr(feeds.time,"time",lambda:observation)
+    stream=feeds.BinanceCandles()
+    minute=int(observation)//60*60
+    history=[{"t":t,"o":100., "c":100.+(.02 if i%2 else -.02)}
+             for i,t in enumerate(range(minute-840,minute,60))]
+    stream.ingest({"data":{"s":"BTCUSDT","E":int(observation*1000),"k":{
+        "i":"1m","t":minute*1000,"o":"100","c":"100.4","x":False}}})
+    feed=feeds.PriceFeed(None,stream=stream)
+    feed._cache["BTC"]=(observation,history+[{"t":minute,"o":100.,"c":100.4}],True)
+    assert asyncio.run(feed.klines("BTC"))[-1]["t"]==minute
+    stream._clear_candles()
+    assert asyncio.run(feed.klines("BTC"))[-1]["t"]==minute-60
+    return feed
+
+
+def test_completed_only_ws_fallback_cannot_be_used_as_current_spot(tmp_path,monkeypatch):
+    from sqlite3 import connect
+    feed=_completed_only_spot(monkeypatch)
+    db=DB(tmp_path/"stale-spot.db",300);db.pause(True)
+    cfg=Settings(db);cfg.set("assets","BTC")
+    eng=Engine(db,cfg,FakeMD(),feed,AdaptiveStrategy(),Notes(),Runtime())
+    asyncio.run(eng.step(EPOCH+150.))
+    with connect(db.path) as conn:
+        assert conn.execute("select count(*) from market_log").fetchone()[0]==0
+    assert "нет текущей минутной свечи" in eng.rt.skip["BTC"]
+
+
+def test_completed_only_history_can_still_support_confirmed_official_oracle(tmp_path,monkeypatch):
+    from sqlite3 import connect
+    feed=_completed_only_spot(monkeypatch)
+    class Oracle:
+        def prices(self,asset,epoch,now): return 100.,100.4
+    class ChainlinkMarket(FakeMD):
+        async def event(self,slug):return {**await super().event(slug),"chainlink":True}
+    db=DB(tmp_path/"oracle-spot.db",300);db.pause(True)
+    cfg=Settings(db);cfg.set("assets","BTC")
+    eng=Engine(db,cfg,ChainlinkMarket(),feed,AdaptiveStrategy(),Notes(),Runtime(),chainlink=Oracle())
+    asyncio.run(eng.step(EPOCH+150.))
+    with connect(db.path) as conn:
+        raw=conn.execute("select snapshot from market_log").fetchone()[0]
+    import json
+    assert json.loads(raw)["source"]=="Chainlink"
+
+
+def test_current_minute_rollover_after_data_acquisition_rejects_old_spot(tmp_path,monkeypatch):
+    from app import engine as module, feeds
+    from sqlite3 import connect
+    import time
+    observation=EPOCH+179.8
+    monkeypatch.setattr(feeds.time,"time",lambda:observation)
+    stream=feeds.BinanceCandles()
+    minute=EPOCH+120
+    history=[{"t":t,"o":100., "c":100.+(.02 if i%2 else -.02)}
+             for i,t in enumerate(range(minute-840,minute,60))]
+    stream.ingest({"data":{"s":"BTCUSDT","E":int(observation*1000),"k":{
+        "i":"1m","t":minute*1000,"o":"100","c":"100.4","x":False}}})
+    feed=feeds.PriceFeed(None,stream=stream)
+    feed._cache["BTC"]=(observation,history+[{"t":minute,"o":100.,"c":100.4}],True)
+    old=module.classify
+    def slow(*args,**kwargs):
+        time.sleep(.25)
+        return old(*args,**kwargs)
+    monkeypatch.setattr(module,"classify",slow)
+    db=DB(tmp_path/"minute-roll.db",300);db.pause(True)
+    cfg=Settings(db);cfg.set("assets","BTC")
+    eng=Engine(db,cfg,FakeMD(),feed,AdaptiveStrategy(),Notes(),Runtime())
+    asyncio.run(eng.step(observation))
+    with connect(db.path) as conn:
+        assert conn.execute("select count(*) from market_log").fetchone()[0]==0
+    assert "нет текущей минутной свечи" in eng.rt.skip["BTC"]
+
+
+def test_stale_first_book_after_slow_second_is_not_paper_entry(tmp_path):
+    import time
+    import json
+    from sqlite3 import connect
+    from unittest.mock import AsyncMock, Mock
+    from app.market_data import MarketData
+    class MixedBook(FakeMD):
+        seen={}
+        async def book_asks(self,token):
+            if token=="D":
+                await asyncio.sleep(2.1)
+                # Independent refresh while gather waited: this stamp belongs
+                # to a different Up book, not the levels returned earlier.
+                self.seen["U"]=int((EPOCH+152.1)*1000)
+            self.seen[token]=int((EPOCH+150+(2.1 if token=="D" else 0))*1000)
+            return await super().book_asks(token)
+        def book_seen_ms(self,token):return self.seen[token]
+        # Actual production freshness reader: FakeMD still permits offline
+        # transport simulation, not simulated source timestamp bypass.
+        def book_pair_fresh(self,stamps,observed):return MarketData.book_pair_fresh(stamps,observed)
+    db=DB(tmp_path/"pair-age.db",300)
+    cfg=Settings(db);cfg.set("assets","BTC")
+    eng=Engine(db,cfg,MixedBook(),FakeFeed(),AdaptiveStrategy(),Notes(),Runtime())
+    eng.try_paper_entry=AsyncMock()
+    eng.compare_entry=Mock()
+    asyncio.run(eng.step(EPOCH+150.))
+    eng.try_paper_entry.assert_not_awaited()
+    eng.compare_entry.assert_not_called()
+    with connect(db.path) as conn:
+        raw,observed=conn.execute("select snapshot, observed_ms from market_log").fetchone()
+        assert observed-json.loads(raw)["book_seen_ms"]["up"]>=2000
+        assert observed-MixedBook.seen["U"]<1000
+        assert conn.execute("select count(*) from timing_entries").fetchone()[0]==0
+    assert "стаканы" in eng.rt.skip["BTC"]

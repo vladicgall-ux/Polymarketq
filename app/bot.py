@@ -161,6 +161,8 @@ class TelegramUI:
         self.chainlink_feed = None
         self.twap_feed = None
         self.market_data = None
+        self.kraken_shadow = None
+        self.binance_spot_stream = None
         self.groq = None
         self.lab = None
         self.learner = None
@@ -211,12 +213,44 @@ class TelegramUI:
                  "Binance и официальный Chainlink TWAP — разные источники; правила не меняются."]
         for title, feed in (("Chainlink spot", self.chainlink_feed), ("Chainlink TWAP 60s", self.twap_feed)):
             if feed is None:
-                lines.append(title + ": не настроен")
+                if getattr(self,"chainlink_explicitly_disabled",False):
+                    lines.append(title + ": отключён (PAPER_CHAINLINK_ENABLED=0); данные не собираются")
+                else:
+                    lines.append(title + ": не настроен")
                 continue
             health = feed.health(now)
             fresh = ", ".join(f"{a} {age:.2f}с" for a, age in sorted(health["fresh"].items())) or "нет"
             lines.append(f"{title}: {health['state']} · свежие: {fresh} · обновлений с запуска {health['count']} · "
                          f"переподключений {health['reconnects']}; последняя ошибка {health['last_error'] or 'нет'}")
+        shadow = getattr(self, "kraken_shadow", None)
+        if shadow is None:
+            lines.append("Kraken BTC/USD · независимое наблюдение: выключено")
+        else:
+            obs = shadow.snapshot(now)
+            spot = obs.get("latest_spot_usd")
+            proxy = obs.get("proxy_twap60_usd")
+            age = obs.get("source_age_s")
+            transport = obs.get("transport_age_s")
+            counts = obs.get("counts", {})
+            # Report-only values, separate quote currencies and proxy limitations.
+            lines.append(f"Kraken BTC/USD · {obs['status']} · свежая цена "
+                         f"{spot:.2f} USD" if spot is not None else
+                         f"Kraken BTC/USD · {obs['status']} · свежей цены нет")
+            lines.append("  возраст источника " + (f"{age*1000:.0f}мс" if age is not None else "нет") +
+                         "; получение − timestamp " + (f"{transport*1000:.0f}мс" if transport is not None else "нет") +
+                         f"; принято {counts.get('ticks_accepted',0)}; соединений {counts.get('connection_attempts',0)}")
+            lines.append(f"  Proxy 60с: {obs['coverage_seconds']}/60 секунд с наблюдениями; " +
+                         (f"{proxy:.2f} USD" if proxy is not None else "недостаточно данных") +
+                         "; это не официальный Chainlink TWAP и не вход.")
+            source = getattr(self, "binance_spot_stream", None)
+            tick = source.last_trade.get("BTC") if source is not None else None
+            kraken_stamp = obs.get("source_timestamp")
+            if (tick and spot is not None and kraken_stamp is not None and
+                    0 <= now-tick[0] < 2 and abs(kraken_stamp-tick[0]) <= 1 and tick[1] > 0):
+                lines.append(f"  Binance BTC/USDT {tick[1]:.2f}; разница USD/USDT "
+                             f"{10000*(spot/tick[1]-1):+.2f} б.п.; только сопоставление близких меток.")
+            else:
+                lines.append("  Binance/Kraken: нет двух свежих сопоставимых цен.")
         if self.market_data is not None:
             health = self.market_data.sequence_health()
             lines.append(f"Стакан WS: с seq {health['tracked']} исходов, без seq {health.get('unsequenced',0)}, "
@@ -299,7 +333,9 @@ class TelegramUI:
         self._reportall_busy = True
         try:
             now = int(time.time())
+            report_started = time.monotonic()
             sections = await self._history_report(reportall.collect, self.db.path, now)
+            report_seconds = time.monotonic() - report_started
             if isinstance(sections, str):  # another report is still running
                 return await m.answer(html.escape(sections), **reply)
             try:
@@ -308,7 +344,8 @@ class TelegramUI:
                 log.exception("PAPER report section failed: source5")
                 sections.append(("source5", "Раздел недоступен: ошибка расчёта."))
             try:
-                sections.append(("latency", "Текущее состояние после расчёта.\n" + await self._latency_text(int(time.time()))))
+                sections.append(("latency", f"Текущее состояние после расчёта. Сводный расчёт: {report_seconds:.2f}с "
+                                 "(не задержка сделки).\n" + await self._latency_text(int(time.time()))))
             except Exception:
                 log.exception("PAPER report section failed: latency")
                 sections.append(("latency", "Раздел недоступен: ошибка расчёта."))

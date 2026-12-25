@@ -28,7 +28,7 @@ async def run():
     done=asyncio.Event()
     result=[]
     event_at=None
-    async def record(now, *, updates, full_cycle):
+    async def record(now, *, updates, full_cycle, cycle_started=None):
         if event_at is None:
             initialized.set()
         else:

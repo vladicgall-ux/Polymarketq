@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import datetime
 import json
+import math
 from itertools import groupby
 from pathlib import Path
 import sqlite3
@@ -40,6 +41,31 @@ def rows(path,now):
         result.append((asset,start,{x[3]-start:x[4] for x in group},winner,known if winner else None))
     return result
 
+def shadow_coverage(data):
+    """One fixed prospective reference and confirmation per market; no P/L or outcome prediction."""
+    seen=spots=proxies=valid_pairs=same_direction=0
+    def number(x):
+        return (type(x) in (int,float) and math.isfinite(x) and x>0)
+    for r,p in data:
+        if p is None:continue
+        a,b=(json.loads(r[2][t]) for t in p)
+        x,y=a.get("kraken_shadow"),b.get("kraken_shadow")
+        if not isinstance(x,dict):continue
+        seen+=1
+        spot=x.get("latest_spot_usd")
+        proxy=x.get("proxy_twap60_usd")
+        spots+=int(number(spot))
+        proxies+=int(x.get("coverage_seconds")==60 and number(proxy))
+        if not isinstance(y,dict):continue
+        k1,k2=spot,y.get("latest_spot_usd")
+        b1,b2=a.get("spot"),b.get("spot")
+        if not all(isinstance(z.get("source"),str) and z["source"].startswith("Binance") for z in (a,b)):continue
+        if not all(number(v) for v in (k1,k2,b1,b2)):continue
+        valid_pairs+=1
+        same_direction+=int((k2>k1)-(k2<k1)==(b2>b1)-(b2<b1))
+    return seen,spots,proxies,valid_pairs,same_direction
+
+
 def entry(start,samples,stake,*,execution=False,growth=False):
     from . import combined5
     return fill5audit.entry(start,samples,stake,depth=True,retry_fresh=True,
@@ -72,6 +98,19 @@ def report(path,now):
         paired=[(r,pair(r[1],r[2])) for r in subset]
         signal_count=sum(p is not None and combined5.choice(json.loads(r[2][p[0]]),1.,'quality')[0] is not None for r,p in paired)
         lines.append(f'{asset}: {len(observed)} окон общего журнала, {len(subset)} с новыми свежими кадрами, пригодных пар {sum(p is not None for _,p in paired)}, сигналов после маршрута {signal_count}.')
+        pairs=[p for _,p in paired if p is not None]
+        if pairs:
+            lines.append(f'  Время записанных пар · медиана первого кадра {statistics.median(p[0] for p in pairs)/1000:.2f}с, '
+                         f'второго {statistics.median(p[1] for p in pairs)/1000:.2f}с, '
+                         f'между кадрами {statistics.median(p[1]-p[0] for p in pairs)/1000:.2f}с. '
+                         'Это заданное наблюдение/подтверждение, не скорость ордера.')
+        if asset=='BTC':
+            seen,spots,proxies,valid_pairs,same_direction=shadow_coverage(paired)
+            if seen:
+                lines.append(f'  Kraken shadow (первые фиксированные кадры, уникальные окна): {seen}; '
+                             f'свежая цена {spots}, Proxy60 {proxies}; сравнимые пары {valid_pairs}, '
+                             f'совпадение направления изменения спота {same_direction}/{valid_pairs}. '
+                             'Только наблюдение, не сигнал или результат стратегии.')
         delay=[r[4]-r[1]/1000-300 for r in observed if r[4] is not None and r[4]>=r[1]/1000+300]
         if delay:lines.append(f'  Официальный итог записан {len(delay)}/{len(observed)}; медиана после конца окна {statistics.median(delay):.0f}с (время получения, не задержка заявки).')
         lines.append('  Воронка отдельных сигналов (фиксированные $9, без портфеля): сигнал / исполнимо по двум кадрам → по второму.')
@@ -94,6 +133,8 @@ def report(path,now):
             r=replay(subset,now,asset,execution=execute,wait=wait,growth=growth,
                      end_at=retirement.end_at('quality5:'+asset,name,END))
             lines.append(f'{retirement.label("quality5:"+asset,name,now)}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
+            timings=[(e.entered-e.start)/1000 for e in r.events if e.kind=='open']
+            if timings:lines.append(f'  Виртуальный вход по записанному кадру: медиана {statistics.median(timings):.2f}с от начала окна (N={len(timings)}).')
             if r.skips:lines.append('  Отказы: '+', '.join(f'{k} {v}' for k,v in r.skips.most_common()))
             for e in r.events[-2:]:
                 tm=datetime.fromtimestamp(e.stamp/1000,vol5.LOCAL).strftime('%d.%m %H:%M:%S')

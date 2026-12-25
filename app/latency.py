@@ -122,7 +122,15 @@ def replay_fill(data, delay):
 
 def report(rows, metrics, assets):
     out = ["Задержка PAPER · медиана / p95"]
-    labels = {"queue": "очередь события", "data": "данные",
+    labels = {"queue": "очередь события (прежняя смешанная метрика)",
+              "queue_first": "первое событие → обработка",
+              "queue_first_agg": "первый aggTrade → обработка",
+              "queue_first_book": "первый стакан → обработка",
+              "queue_first_kline": "первый kline → обработка",
+              "queue_first_chainlink": "первый Chainlink → обработка",
+              "queue_first_other": "первое прочее событие → обработка",
+              "queue_latest": "последнее наблюдаемое событие → обработка",
+              "cycle_dispatch": "старт цикла → обработка актива", "data": "данные",
               "market_meta": "рынок/метаданные (Gamma или кэш)", "spot_candles": "свечи/спот",
               "spot_candles_agg": "свечи/спот · aggTrade",
               "spot_candles_kline": "свечи/спот · kline (включая REST)",
@@ -136,6 +144,9 @@ def report(rows, metrics, assets):
             items = metrics.get(asset, {}).get(key)
             if items:
                 out.append(f"  {title}: {distribution(items)}")
+    if any("queue_first" in metrics.get(asset, {}) for asset in assets):
+        out.append("Первое/последнее событие — разные границы объединённых сигналов; "
+                   "не время исполнения. Последнее включает принятые coalesced aggTrade.")
     if any("spot_candles" in metrics.get(asset, {}) for asset in assets):
         out.append("Свечи и два стакана запрашиваются параллельно; их времена не суммируются.")
     out.append("\nБыстрые снимки вокруг подтверждённых виртуальных входов · 7 дней")
