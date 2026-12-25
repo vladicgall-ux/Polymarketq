@@ -97,6 +97,7 @@ async def main():
     ui.groq = groq
     md.on_update = engine.book_updated
     spot_stream.on_update = engine.market_updated
+    spot_stream.on_trade_update = engine.fast_spot_updated
     ui.latency = engine.latency
     ui.chainlink_feed = chainlink
     ui.twap_feed = twap

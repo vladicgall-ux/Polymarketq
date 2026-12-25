@@ -212,7 +212,8 @@ def test_aggtrade_replaces_only_current_binance_close_and_falls_back(monkeypatch
         return httpx.Response(200, json=rows)
 
     def event(symbol, stamp, price):
-        return {"data": {"e": "aggTrade", "s": symbol, "T": stamp, "p": str(price)}}
+        return {"data": {"e": "aggTrade", "s": symbol, "T": stamp, "p": str(price),
+                         "a": stamp, "q":"1", "m":False}}
 
     async def go():
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
@@ -267,7 +268,7 @@ def test_aggtrade_stream_subscribes_all_assets_and_clears_on_disconnect(monkeypa
                 raise OSError("network")
             self.sent = True
             return json.dumps({"data": {"e": "aggTrade", "s": "BTCUSDT", "p": "102",
-                                        "T": int(feeds.time.time() * 1000)}})
+                                        "T": int(feeds.time.time() * 1000), "a":1, "q":"1", "m":False}})
 
     def connect_(url, **kwargs):
         urls.append(url)
@@ -300,3 +301,143 @@ def test_aggtrade_stream_subscribes_all_assets_and_clears_on_disconnect(monkeypa
             await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(go())
+
+
+def test_fresh_changed_aggregate_trade_wakes_engine_but_stale_duplicates_do_not(monkeypatch):
+    from app import feeds
+    clock = [901.5]
+    monkeypatch.setattr(feeds.time, "time", lambda: clock[0])
+    events = []
+    stream = BinanceCandles()
+    stream.ingest({"data":{"s":"BTCUSDT","E":901000,"k":{
+        "i":"1m","t":900000,"o":"100","c":"100","x":False}}})
+    history=[{"t":t,"o":100,"c":100} for t in range(240,900,60)]
+    assert len(stream.merge("BTC",history,clock[0]))>=12
+    stream.on_trade_update = events.append
+
+    def push(stamp, price):
+        stream.ingest_trade({"data":{"e":"aggTrade", "s":"BTCUSDT",
+                                   "T":int(stamp*1000), "p":str(price),
+                                   "a":int(stamp*1000), "q":"1", "m":False}})
+
+    push(899.9, 100)  # Previous minute, even though received less than two seconds later.
+    push(900.9, 101)
+    push(901.0, 101)  # Same price.
+    push(900.8, 102)  # Out of order.
+    push(901.4, 103)
+    assert events == ["BTC", "BTC"]
+    clock[0] = 905
+    push(902.0, 104)  # More than 2 seconds old.
+    push(906.2, 105)  # Far-future event rejected by ingestion.
+    assert events == ["BTC", "BTC"]
+    assert stream.last_trade["BTC"] == (901.4, 103)
+
+
+def test_aggtrade_rejects_bad_ids_fields_time_atomically_for_all_symbols(monkeypatch):
+    from app import feeds
+    clock=[901.5]
+    monkeypatch.setattr(feeds.time,"time",lambda:clock[0])
+    events=[]
+    stream=BinanceCandles()
+    for symbol,asset in feeds.BINANCE_ASSETS.items():
+        stream.ingest({"data":{"s":symbol,"E":901000,"k":{
+            "i":"1m","t":900000,"o":"100","c":"100","x":False}}})
+        history=[{"t":t,"o":100,"c":100} for t in range(240,900,60)]
+        assert len(stream.merge(asset,history,clock[0]))>=12
+    stream.on_trade_update=events.append
+    for symbol,asset in feeds.BINANCE_ASSETS.items():
+        valid={"e":"aggTrade","s":symbol,"T":901000,"p":"101","q":"1","a":10,"m":False}
+        stream.ingest_trade({"data":valid})
+        before=tuple(stream._flow.get(asset,()))
+        old_count=len(events)
+        assert stream.last_trade[asset]==(901.,101.) and stream._agg_id[asset]==10
+        # Same ID, newer timestamp and different price; older ID; newer ID with older time.
+        for patch in ({"p":"999","T":901100},{"a":9,"p":"999"},{"a":11,"T":900999,"p":"999"},
+                      {"a":11,"q":"0"},{"a":11,"q":"NaN"},{"a":11,"q":True},
+                      {"a":11,"m":"false"},{"a":11,"p":False},{"a":True},
+                      {"a":11.5},{"a":11,"T":True},{"a":11,"T":899000},
+                      {"a":11,"T":901600},{"a":11,"p":"Infinity"}):
+            stream.ingest_trade({"data":valid|patch})
+        # Required fields absent, not partial valid spot ticks.
+        for field in ("a","q","m","T","p"):
+            stream.ingest_trade({"data":{k:v for k,v in (valid|{"a":11,"p":"999"}).items() if k!=field}})
+        assert stream.last_trade[asset]==(901.,101.) and stream._agg_id[asset]==10
+        assert tuple(stream._flow.get(asset,()))==before and len(events)==old_count
+        # Consecutive IDs with the same timestamp are real distinct aggregates.
+        stream.ingest_trade({"data":valid|{"a":11,"p":"102"}})
+        assert stream.last_trade[asset]==(901.,102.) and stream._agg_id[asset]==11
+        assert events[-1]==asset and len(events)==old_count+1
+        if asset in ("BTC","ETH"):
+            assert stream._flow[asset][-1][2:]==(2.,2.)
+        else:
+            assert asset not in stream._flow
+    assert set(stream.last_trade)==set(feeds.BINANCE_ASSETS.values())
+    stream._clear_trades()
+    assert not stream._agg_id and not stream.last_trade
+
+
+def test_aggtrade_hot_wake_requires_ready_current_history(monkeypatch):
+    from app import feeds
+    clock=[901.5]
+    monkeypatch.setattr(feeds.time,"time",lambda:clock[0])
+    events=[]
+    stream=BinanceCandles()
+    def push(i):
+        stream.ingest_trade({"data":{"e":"aggTrade","s":"BTCUSDT","T":int(clock[0]*1000),
+            "p":str(100+i),"q":"1","a":i,"m":False}})
+    stream.on_trade_update=events.append
+    push(1)  # No kline yet. Still available for independent 15m research.
+    assert stream.last_trade["BTC"]==(901.5,101.) and events==[]
+    stream.on_update=None
+    stream.ingest({"data":{"s":"BTCUSDT","E":901000,"k":{
+        "i":"1m","t":900000,"o":"100","c":"100","x":False}}})
+    stream.on_trade_update=events.append
+    push(2)  # Current kline without sufficient contiguous history.
+    assert events==[]
+    history=[{"t":t,"o":100,"c":100} for t in range(240,900,60)]
+    assert len(stream.merge("BTC",history,clock[0]))>=12
+    push(3)
+    assert events==["BTC"]
+    clock[0]=906.2  # Stale kline, although aggTrade itself is fresh.
+    push(4)
+    assert events==["BTC"] and stream.last_trade["BTC"]==(906.2,104.)
+    stream._clear_candles()
+    push(5)
+    assert events==["BTC"] and not stream._ready_minute
+
+
+def test_fast_market_path_ready_only_for_hot_matching_ws_quotes(monkeypatch):
+    from app import market_data
+    from types import SimpleNamespace
+    now=1800000090.
+    monkeypatch.setattr(market_data.time,"time",lambda:now)
+    monkeypatch.setattr(market_data.time,"monotonic",lambda:100.)
+    slug=market_data.slug_for("BTC",market_data.window_epoch(now))
+    meta={"closed":False,"tradable":True,"tokens":["A","B"]}
+    stream=SimpleNamespace(tokens=("A","B"),task=SimpleNamespace(done=lambda:False),
+        updated_at={"A":99.9,"B":99.9},ask_source_ms={"A":now*1000-100,"B":now*1000-100},
+        books={"A":{},"B":{}})
+    md=SimpleNamespace(_cache={slug:(now-10,meta)},_streams={"btc":stream},
+                       _rest_books={},_seen=market_data.MarketData._seen)
+    ready=lambda:market_data.MarketData.fast_path_ready(md,"BTC")
+    assert ready()
+    stream.updated_at["B"]=98.
+    assert not ready()
+    md._rest_books["B"]=(now*1000-100,99.9,[],[])
+    assert ready()  # Fresh cached REST, no fetch needed.
+    md._rest_books["B"]=(now*1000-100,99.,[],[])
+    assert not ready()
+    md._rest_books.clear()
+    stream.updated_at["B"]=99.9
+    stream.ask_source_ms["B"]=None
+    assert not ready()
+    stream.ask_source_ms["B"]=now*1000-100
+    stream.tokens=("C","D")
+    assert not ready()
+    stream.tokens=("A","B")
+    md._cache[slug]=(now-120,meta)
+    assert not ready()
+    md._cache[slug]=(now-10,meta|{"tradable":False})
+    assert not ready()
+    md._cache.clear()
+    assert not ready()

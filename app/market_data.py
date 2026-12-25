@@ -341,6 +341,33 @@ class MarketData:
         except (TypeError,ValueError,OverflowError):
             return None
 
+    def fast_path_ready(self, asset):
+        """Cache-only advisory: extra spot events do not wake a cold market path."""
+        now, mono = time.time(), time.monotonic()
+        hit = self._cache.get(slug_for(asset, window_epoch(now)))
+        # Brief reserve for the existing 100ms event floor. A stall could still
+        # expire data before dispatch; the normal freshness gates still apply.
+        if not hit or not 0 <= now-hit[0] < 119.8:
+            return False
+        meta = hit[1]
+        if meta.get("closed") or not meta.get("tradable"):
+            return False
+        stream = self._streams.get(asset.lower())
+        if not stream or stream.task.done() or stream.tokens != tuple(meta["tokens"]):
+            return False
+        for token in stream.tokens:
+            stamp = self._seen(now*1000, stream.ask_source_ms.get(token))
+            age = mono-stream.updated_at.get(token, -math.inf)
+            if (token in stream.books and stamp is not None
+                    and 0 <= now*1000-stamp <= 1800 and 0 <= age <= 1.8):
+                continue
+            cached = self._rest_books.get(token)
+            if (cached and cached[0] is not None and 0 <= now*1000-cached[0] <= 1800
+                    and 0 <= mono-cached[1] <= .8):
+                continue
+            return False
+        return True
+
     async def book_asks(self, token: str):
         now_mono = time.monotonic()
         now_ms = time.time()*1000

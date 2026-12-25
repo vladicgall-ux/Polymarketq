@@ -56,9 +56,11 @@ def test_wallet_price_limits_and_fee_tail(tmp_path, monkeypatch):
 
 
 def test_bounded_flow_and_twap(monkeypatch):
-    monkeypatch.setattr(r.time,"time",lambda:START+100)
+    clock = [START]
+    monkeypatch.setattr(r.time,"time",lambda:clock[0])
     stream = BinanceCandles()
     for i in range(101):
+        clock[0] = START+i
         trade = {"data":{"e":"aggTrade","s":"BTCUSDT","T":(START+i)*1000,
                          "p":str(100+i),"q":"2","a":i,"m":False}}
         stream.ingest_trade(trade)

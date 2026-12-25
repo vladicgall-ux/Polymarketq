@@ -671,3 +671,153 @@ def test_status_clears_previous_skip_when_market_is_now_paused(tmp_path):
     assert "BTC" in runtime.snap
     assert "BTC" not in runtime.skip
     assert not db.open_trades()
+
+
+def test_aggtrade_wakeup_does_not_wait_for_full_poll(tmp_path, monkeypatch):
+    """Quiet CLOB: actual aggTrade callback wakes the normal coalesced engine."""
+    import time
+    from app.feeds import BinanceCandles
+
+    monkeypatch.setattr(config, "POLL_SECONDS", 2)
+    db = DB(tmp_path / "wake.db", 1000)
+    eng = Engine(db, Settings(db), FakeMD(), FakeFeed(), AdaptiveStrategy(), Notes(), Runtime())
+    completed_first = asyncio.Event()
+    updated = asyncio.Event()
+    calls = []
+
+    async def record_cycle(now, *, updates, full_cycle):
+        calls.append((now, updates, full_cycle))
+        if full_cycle:
+            completed_first.set()
+        if "BTC" in updates:
+            updated.set()
+
+    async def go():
+        eng.step = record_cycle
+        eng.md.fast_path_ready=lambda asset:True
+        stream = BinanceCandles()
+        task = asyncio.create_task(eng.run())
+        try:
+            await asyncio.wait_for(completed_first.wait(), 1)
+            await asyncio.sleep(.15)  # Beyond the normal 100ms cycle floor.
+            now = time.time()
+            minute=int(now)//60*60
+            stream.ingest({"data":{"s":"BTCUSDT","E":int(now*1000),"k":{
+                "i":"1m","t":minute*1000,"o":"100","c":"100","x":False}}})
+            history=[{"t":t,"o":100,"c":100} for t in range(minute-660,minute,60)]
+            assert len(stream.merge("BTC",history,now))>=12
+            stream.on_trade_update=eng.fast_spot_updated
+            stream.ingest_trade({"data":{"e":"aggTrade","s":"BTCUSDT",
+                                        "T":int(now*1000),"p":"123","a":1,"q":"1","m":False}})
+            await asyncio.wait_for(updated.wait(), .5)
+            assert calls[-1][2] is False   # Not the two-second full poll.
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(go())
+
+
+def test_updates_ignore_inactive_assets_and_refresh_on_settings_change(tmp_path):
+    db=DB(tmp_path/"active.db",1000)
+    db.pause(True)
+    settings=Settings(db)
+    settings.set("assets","BTC")
+    eng=Engine(db,settings,FakeMD(),FakeFeed(),AdaptiveStrategy(),Notes(),Runtime())
+    async def go():
+        await eng.step(EPOCH+150)
+        eng.market_updated("SOL")
+        assert "SOL" not in eng._pending_updates
+        eng.market_updated("BTC")
+        assert "BTC" in eng._pending_updates
+        eng._pending_updates.clear()
+        settings.set("assets","SOL")
+        await eng.step(EPOCH+155)
+        eng.market_updated("BTC")
+        eng.market_updated("SOL")
+        assert set(eng._pending_updates)=={"SOL"}
+    asyncio.run(go())
+
+
+def test_aggtrade_burst_coalesces_at_existing_scheduler_floor_and_full_poll(tmp_path,monkeypatch):
+    import time
+    from app.feeds import BinanceCandles
+    from app.engine import EVENT_INTERVAL
+
+    monkeypatch.setattr(config,"POLL_SECONDS",2)
+    db=DB(tmp_path/"burst.db",1000)
+    eng=Engine(db,Settings(db),FakeMD(),FakeFeed(),AdaptiveStrategy(),Notes(),Runtime())
+    eng._active_assets=frozenset({"BTC"})
+    initialized=asyncio.Event()
+    calls=[]
+    async def record(now, *, updates, full_cycle):
+        calls.append((time.monotonic(),frozenset(updates),full_cycle))
+        initialized.set()
+
+    async def go():
+        eng.step=record
+        eng.md.fast_path_ready=lambda asset:True
+        stream=BinanceCandles()
+        task=asyncio.create_task(eng.run())
+        try:
+            await asyncio.wait_for(initialized.wait(),1)
+            start=time.monotonic()
+            count=0
+            ready_minute=None
+            while time.monotonic()-start<2.2:
+                now=time.time();minute=int(now)//60*60
+                if ready_minute!=minute:
+                    stream.on_update=None
+                    for symbol,asset in (("BTCUSDT","BTC"),("SOLUSDT","SOL")):
+                        stream.ingest({"data":{"s":symbol,"E":int(now*1000),"k":{
+                            "i":"1m","t":minute*1000,"o":"100","c":"100","x":False}}})
+                        history=[{"t":t,"o":100,"c":100} for t in range(minute-660,minute,60)]
+                        assert len(stream.merge(asset,history,now))>=12
+                    stream.on_trade_update=eng.fast_spot_updated
+                    ready_minute=minute
+                for _ in range(100):
+                    count+=1
+                    for symbol in ("BTCUSDT","SOLUSDT"):
+                        stream.ingest_trade({"data":{"e":"aggTrade","s":symbol,
+                            "T":int(now*1000),"p":str(100+count%2),"q":"1","a":count,"m":False}})
+                await asyncio.sleep(.005)
+            assert count>=1000
+            assert len(calls)>=15 and len(calls)<=25
+            assert all(b[0]-a[0]>=EVENT_INTERVAL-.01 for a,b in zip(calls,calls[1:]))
+            assert all(not (assets-{"BTC"}) for _,assets,_ in calls)
+            assert sum(full for _,_,full in calls)>=2  # Full poll cannot be starved by burst.
+            assert len(eng._pending_updates)<=1
+        finally:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+    asyncio.run(go())
+
+
+def test_hot_wakeup_does_not_weaken_existing_fingerprint_confirmation():
+    fingerprint=(100.,101.,((.4,10.),),((.6,10.),))
+    previous=("slug","UP",100.,fingerprint)
+    assert not Engine.confirmed(previous,"slug","UP",100.1,fingerprint)
+    assert not Engine.confirmed(previous,"other","UP",100.1,fingerprint)
+    changed=(100.,101.01,*fingerprint[2:])
+    # Existing policy already permits a changed spot alone, provided side,
+    # window, time and other checks still pass; the wakeup only changes cadence.
+    assert Engine.confirmed(previous,"slug","UP",100.1,changed)
+    assert not Engine.confirmed(previous,"slug","UP",100.,changed)
+
+
+def test_fast_spot_wake_skips_cold_and_already_coalesced_market(tmp_path):
+    db=DB(tmp_path/"hot.db",1000)
+    eng=Engine(db,Settings(db),FakeMD(),FakeFeed(),AdaptiveStrategy(),Notes(),Runtime())
+    eng._active_assets=frozenset({"BTC"})
+    checks=[]
+    def ready(asset):
+        checks.append(asset)
+        return len(checks)>1
+    eng.md.fast_path_ready=ready
+    eng.fast_spot_updated("SOL")
+    eng.fast_spot_updated("BTC")
+    assert checks==["BTC"] and not eng._pending_updates
+    eng.fast_spot_updated("BTC")
+    assert checks==["BTC","BTC"] and set(eng._pending_updates)=={"BTC"}
+    eng.fast_spot_updated("BTC")
+    assert checks==["BTC","BTC"]

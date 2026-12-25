@@ -45,6 +45,7 @@ class Engine:
         self._fast_next_check = {}
         self._report_retry_delay = 2
         self._pending_updates = {}
+        self._active_assets = None  # initialized/refreshed on each scheduler step
         self._last_market_event = {}
         self._fast_mode = False
         self._next_check: dict = {}
@@ -62,8 +63,19 @@ class Engine:
         self._timing = TimingExperiment(db, strategy, self.confirmed)
 
     def market_updated(self, asset):
+        if self._active_assets is not None and asset not in self._active_assets:
+            return
         self._pending_updates[asset] = time.monotonic()
         self._updates.set()
+
+    def fast_spot_updated(self, asset):
+        # Do not let the additional fast-trigger path turn missing order books
+        # or Gamma metadata into network retries. Existing polling remains.
+        if (self._active_assets is not None and asset not in self._active_assets
+                or asset in self._pending_updates):
+            return
+        if self.md.fast_path_ready(asset):
+            self.market_updated(asset)
 
     def book_updated(self, asset):
         self.market_updated(asset)
@@ -190,6 +202,7 @@ class Engine:
             await self.flush_trade_reports(now)
             await self.daily_summary(now)
         assets = cfg["assets"].split(",")
+        self._active_assets = frozenset(assets)
         if not full_cycle:
             assets = [asset for asset in assets if asset in updates]
         epoch, errors = window_epoch(now), []

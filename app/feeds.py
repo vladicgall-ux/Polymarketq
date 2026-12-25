@@ -28,10 +28,14 @@ class BinanceCandles:
         # Last trade, signed base volume and total per second, independent of tick rate.
         self._flow = {symbol: deque(maxlen=16) for symbol in ("BTC", "ETH")}
         self._agg_id = {}
+        # A current-minute merge confirms the engine has usable Binance history.
+        # Fast ticks should not wake repeated REST requests when that path is cold.
+        self._ready_minute = {}
         # Separate, bounded history from the existing Binance kline stream for Late15.
         self._late_closes = {asset: {} for asset in ("BTC", "ETH")}
         self._btc_ticks = deque(maxlen=32)
         self.on_update = on_update
+        self.on_trade_update = None
 
     def ingest(self, message):
         event = message.get("data", {})
@@ -124,6 +128,7 @@ class BinanceCandles:
         rows = self.candles.get(asset, {})
         live = rows.get(minute)
         if not live or not -1 <= now - live[0] <= 5:
+            self._ready_minute.pop(asset, None)
             return None
         merged = {candle["t"]: candle for candle in history if candle["t"] <= minute}
         for start, (_, candle, closed) in rows.items():
@@ -131,40 +136,57 @@ class BinanceCandles:
                 merged[start] = candle
         ordered = [merged[t] for t in sorted(merged)[-61:]]
         if any(b["t"] - a["t"] != 60 for a, b in zip(ordered, ordered[1:])):
+            self._ready_minute.pop(asset, None)
             return None
+        if len(ordered) >= 12:
+            self._ready_minute[asset] = minute
+        else:
+            self._ready_minute.pop(asset, None)
         return ordered
 
     def ingest_trade(self, message):
-        event = message.get("data", {})
+        event = message.get("data") if isinstance(message, dict) else None
+        if not isinstance(event, dict):
+            return
         try:
-            if event["e"] != "aggTrade":
+            if (event["e"] != "aggTrade" or type(event["T"]) is not int
+                    or type(event["a"]) is not int or type(event["m"]) is not bool
+                    or isinstance(event["p"], bool) or isinstance(event["q"], bool)):
                 return
             asset = BINANCE_ASSETS[event["s"]]
-            stamp = int(event["T"]) / 1000
-            price = float(event["p"])
+            stamp = event["T"] / 1000
+            index = event["a"]
+            price, qty = float(event["p"]), float(event["q"])
         except (KeyError, TypeError, ValueError, OverflowError):
             return
-        if not math.isfinite(price) or price <= 0 or stamp <= 0 or stamp > time.time() + 1:
-            return
+        now = time.time()
         previous = self.last_trade.get(asset)
-        if previous is None or stamp >= previous[0]:
-            self.last_trade[asset] = (stamp, price)
-        rows = self._flow.get(asset)
-        if rows is None or type(event.get("m")) is not bool or (previous and stamp < previous[0]):
-            return
-        try:
-            qty, index = float(event["q"]), int(event["a"])
-        except (KeyError, ValueError, TypeError, OverflowError):
-            return
-        if not math.isfinite(qty) or qty <= 0 or index <= self._agg_id.get(asset, -1):
+        # Validate before touching either the latest spot or flow. IDs are per
+        # symbol, including SOL/DOGE/XRP (which do not collect flow here).
+        if (not math.isfinite(price) or price <= 0 or not math.isfinite(qty) or qty <= 0
+                or index < 0 or stamp <= 0 or not 0 <= now-stamp <= 2
+                or index <= self._agg_id.get(asset, -1) or (previous and stamp < previous[0])):
             return
         self._agg_id[asset] = index
-        signed = -qty if event["m"] else qty
-        if rows and int(rows[-1][0]) == int(stamp):
-            _, _, delta, volume = rows.pop()
-            signed += delta
-            qty += volume
-        rows.append((stamp, price, signed, qty))
+        self.last_trade[asset] = (stamp, price)
+        rows = self._flow.get(asset)
+        if rows is not None:
+            signed = -qty if event["m"] else qty
+            if rows and int(rows[-1][0]) == int(stamp):
+                _, _, delta, volume = rows.pop()
+                signed += delta
+                qty += volume
+            rows.append((stamp, price, signed, qty))
+        # A fresh changed aggTrade price can wake reevaluation, never bypass
+        # confirmation. Previous-minute ticks remain available for other research
+        # but cannot override the current candle. Engine coalesces at most 10Hz.
+        minute = int(now) // 60 * 60
+        live = self.candles.get(asset, {}).get(minute)
+        if (self.on_trade_update and (previous is None or price != previous[1])
+                and int(stamp) >= minute and now-stamp < 2
+                and self._ready_minute.get(asset) == minute
+                and live and not live[2] and -1 <= now-live[0] <= 4.8):
+            self.on_trade_update(asset)
 
     def pressure(self, asset, now):
         """Ten seconds of observed returns and taker imbalance, or no confirmation."""
@@ -200,6 +222,7 @@ class BinanceCandles:
 
     def _clear_candles(self):
         self.candles.clear()
+        self._ready_minute.clear()
         self._btc_ticks.clear()
 
     async def _run_stream(self, suffix, ingest, reset):
