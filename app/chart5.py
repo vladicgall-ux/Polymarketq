@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlite3
 
 from . import adaptive5, vol5
+from .execution import PAPER_BAND, fee_per_share, in_band
 
 START = int(datetime(2026, 12, 22, 15, tzinfo=vol5.LOCAL).timestamp())
 END = START + 7 * 86400
@@ -92,7 +93,45 @@ def fill(start,samples,stake,classifier):
     return trade,reason
 
 
-def control_audit_lines(raw, common, audit, now):
+def price_depth_detail(start, samples):
+    """Explain an existing price/depth rejection; never select a new quote.
+
+    This mirrors the gate applied by vol5.entries to the original side and
+    two selected frames. It is called only after control actually rejects on
+    that gate. No outcomes, portfolio changes or relaxed eligibility.
+    """
+    try:
+        t,u=vol5.select(sorted(samples))
+        first,second=json.loads(samples[t]),json.loads(samples[u])
+        f=first['chart5']
+        i=2 if f['body1']>0 else 0
+        a=vol5._frame(first,start+t)
+        b=vol5._frame(second,start+u,start+t+5000)
+        fee=first['fee_schedule']
+        rate,exponent=fee
+        if not (a and b and fee==second.get('fee_schedule') and 0<=rate<=1 and 0<exponent<math.inf):
+            return 'некорректная комиссия/кадр'
+        for no,frame in enumerate((a,b),1):
+            up,_,down,_=frame
+            if not (0<up<1 and 0<down<1 and 1-1e-9<=up+down<=1.03+1e-9):
+                return f'кадр {no}: сумма UP+DOWN вне 100–103¢'
+        if b[i] > a[i]+.020000001:
+            return 'рост ask больше 2¢'
+        for no,frame in enumerate((a,b),1):
+            ask,size=frame[i:i+2]
+            price=ask+.02
+            cost=price+fee_per_share(price,fee)
+            if not vol5.SIZE<=size<math.inf:
+                return f'кадр {no}: лучший уровень менее 9 или некорректный объём'
+            if not in_band(ask,cost,PAPER_BAND):
+                reason='ask ниже 20¢' if ask<PAPER_BAND[0]-1e-12 else 'цена с расходами выше 70¢' if cost>PAPER_BAND[1]+1e-12 else 'некорректная цена с расходами'
+                return f'кадр {no}: {reason}'
+    except (ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError,ZeroDivisionError):
+        return 'некорректные данные'
+    return 'не классифицировано — проверка кода'
+
+
+def control_audit_lines(raw, common, audit, now, details=None):
     """Describe first recorded replay verdicts without simulating extra entries."""
     reasons = Counter(reason for reason in audit.values() if reason is not None)
     missing = len(raw) - len(common)
@@ -103,10 +142,15 @@ def control_audit_lines(raw, common, audit, now):
     recent = [(stamp, reason) for stamp,reason in audit.items()
               if (now-7200)*1000 <= stamp <= now*1000]
     recent_excluded = sum((now-7200)*1000 <= row[1] <= now*1000 for row in raw) - sum((now-7200)*1000 <= row[1] <= now*1000 for row in common)
-    return [f'    Аудит контроля BTC (первая причина на окно): входов {opened}, пропусков {sum(reasons.values())}, исключено без пары/признаков {missing}, ещё не проверено {pending}.',
+    lines = [f'    Аудит контроля BTC (первая причина на окно): входов {opened}, пропусков {sum(reasons.values())}, исключено без пары/признаков {missing}, ещё не проверено {pending}.',
             '    Причины за весь тест: '+counts(reasons),
             f'    Последние 2ч (по началу окна): проверено {len(recent)}, входов {sum(r is None for _,r in recent)}, исключено без пары/признаков {recent_excluded}; '+counts(Counter(r for _,r in recent if r is not None)),
             '    Последние 5 решений: '+('; '.join(f'{datetime.fromtimestamp(t/1000,vol5.LOCAL):%d.%m %H:%M} {r or "вход"}' for t,r in sorted(audit.items())[-5:]) or 'нет')]
+    if details is not None:
+        recent_details=Counter(reason for stamp,reason in details.items() if (now-7200)*1000<=stamp<=now*1000)
+        lines.append('    Расшифровка цена/глубина за 2ч (подмножество отказов): '+counts(recent_details))
+        lines.append('    Расшифровка цена/глубина за весь тест: '+counts(Counter(details.values())))
+    return lines
 
 
 def report(path,now):
@@ -124,10 +168,18 @@ def report(path,now):
         lines.append(f'{asset}: {len(raw)} окон, общих с признаками {len(common)}.')
         for label, fn in [('Контроль',control),('График 5m',entry)]:
             audit = {} if asset=='BTC' and label=='Контроль' else None
+            details={} if audit is not None else None
+            evaluate=fn
+            if details is not None:
+                def evaluate(start,samples,stake):
+                    result=control(start,samples,stake)
+                    if result[1]=='условия цены/глубины':
+                        details[start]=price_depth_detail(start,samples)
+                    return result
             r=adaptive5.replay(common,now,adaptive=True,dynamic=True,protected=True,start_at=START,end_at=END,
-                                adaptive_entry=fn,market_asset=asset,collect_events=True,audit=audit)
+                                adaptive_entry=evaluate,market_asset=asset,collect_events=True,audit=audit)
             lines.append(f'  {label}: {adaptive5.summary(r.closed)} · свободно ${r.balance:.2f} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
             if r.modes: lines.append('    Режимы: '+', '.join(f'{k}: {v}' for k,v in r.modes.items()))
-            if audit is not None: lines.extend(control_audit_lines(raw,common,audit,now))
+            if audit is not None: lines.extend(control_audit_lines(raw,common,audit,now,details))
             if label=='График 5m' and r.skips: lines.append('    Пропуски: '+', '.join(f'{k}: {v}' for k,v in r.skips.most_common(4)))
     return '\n'.join(lines+['Окна принимаются.' if now<END else 'Новые окна завершены.','Только журнал; реальные ордера отсутствуют.'])

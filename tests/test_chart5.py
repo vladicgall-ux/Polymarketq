@@ -107,3 +107,42 @@ def test_control_audit_exact_first_cause_without_changing_results(tmp_path, monk
     assert out.count('Аудит контроля BTC')==1
     assert adaptive5.summary(before.closed) in out
     assert db.state()['balance']==300 and db.state()['paused']
+
+
+def test_control_price_depth_subreasons_and_report(tmp_path, monkeypatch):
+    from app import adaptive5
+    t=chart5.START
+    def sample(start, pair, fee=(.05,1)):
+        base=start*1000
+        data={}
+        for tm,(up,us,down,ds) in zip((75000,81000),pair):
+            data[tm]=json.dumps(dict(chart5=chart_feature(body1=-1),
+              up_asks=[[up,us]],down_asks=[[down,ds]],fee_schedule=fee,
+              book_seen_ms={'up':base+tm,'down':base+tm}))
+        return 'BTC',base,data,'up',start+310
+    good=(.42,80,.60,80)
+    tests=[
+      ((.42,80,.64,80),good,'кадр 1: сумма UP+DOWN вне 100–103¢'),
+      (good,(.45,80,.57,80),'рост ask больше 2¢'),
+      ((.19,80,.83,80),(.20,80,.82,80),'кадр 1: ask ниже 20¢'),
+      ((.42,8,.60,80),good,'кадр 1: лучший уровень менее 9 или некорректный объём'),
+      ((.66,80,.36,80),(.68,80,.34,80),'кадр 2: цена с расходами выше 70¢'),
+      (good,(.42,7,.60,80),'кадр 2: лучший уровень менее 9 или некорректный объём'),
+    ]
+    rows=[]
+    for i,(first,second,expected) in enumerate(tests):
+        r=sample(t+i*300,(first,second)); rows.append(r)
+        assert chart5.control(r[1],r[2],9)==(None,'условия цены/глубины')
+        assert chart5.price_depth_detail(r[1],r[2])==expected
+    rows.append(sample(t+len(rows)*300,(good,good)))
+    now=t+len(rows)*300+311
+    kw=dict(adaptive=True,dynamic=True,protected=True,start_at=t,end_at=chart5.END,adaptive_entry=chart5.control,market_asset='BTC',collect_events=True)
+    original=adaptive5.replay(rows,now,**kw)
+    db=DB(tmp_path/'details.db',300); db.pause(True)
+    monkeypatch.setattr(vol5,'_windows',lambda *a,**k:rows)
+    out=chart5.report(db.path,now)
+    assert 'Расшифровка цена/глубина за 2ч' in out
+    for _,_,reason in tests: assert reason+': 1' in out
+    assert adaptive5.summary(original.closed) in out
+    assert 'не классифицировано' not in out
+    assert db.state()['balance']==300 and db.state()['paused']
