@@ -73,3 +73,37 @@ def test_archived_experiments_keep_past_and_reject_new_entries():
     events,*_=reverse5_sessions.replay(data,t+700,dynamic=True)
     assert [e.kind for e in events]==['open','close']
     assert events[0].start==(t-300)*1000
+
+
+def test_control_audit_exact_first_cause_without_changing_results(tmp_path, monkeypatch):
+    from app import adaptive5
+    t=chart5.START
+    def make(start, winner='down', **kw):
+        a,ts,s,w,k=row(start,winner,**kw)
+        for frame,value in s.items():
+            snap=json.loads(value); snap['chart5']=chart_feature(); s[frame]=json.dumps(snap)
+        return a,ts,s,w,k
+    rows=[make(t+i*300, winner='up') for i in range(4)]
+    rows += [make(t+1200,stale=True),make(t+1500,price=.95),row(t+1800)]
+    now=t+2111
+    common=[r for r in rows if chart5.feature_for(r[2],r[1],now) is not None]
+    kw=dict(adaptive=True,dynamic=True,protected=True,start_at=t,end_at=chart5.END,adaptive_entry=chart5.control,market_asset='BTC',collect_events=True)
+    before=adaptive5.replay(common,now,**kw)
+    audit={}
+    after=adaptive5.replay(common,now,audit=audit,**kw)
+    assert before==after
+    assert len(audit)==len(common)
+    assert sum(after.skips.values())+sum(x is None for x in audit.values())==len(common)
+    assert after.skips['дневной лимит потери/отдачи пика']>0
+    assert after.skips['стаканы или комиссия']>0
+    db=DB(tmp_path/'audit.db',300); db.pause(True)
+    monkeypatch.setattr(vol5,'_windows',lambda *a,**k:rows)
+    out=chart5.report(db.path,now)
+    assert 'Аудит контроля BTC (первая причина на окно)' in out
+    assert 'исключено без пары/признаков 1' in out
+    assert 'Последние 2ч' in out and 'Последние 5 решений' in out
+    assert 'дневной лимит потери/отдачи пика:' in out
+    assert 'стаканы или комиссия:' in out
+    assert out.count('Аудит контроля BTC')==1
+    assert adaptive5.summary(before.closed) in out
+    assert db.state()['balance']==300 and db.state()['paused']

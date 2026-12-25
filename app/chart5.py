@@ -1,6 +1,7 @@
 """Frozen, independent BTC/ETH PAPER study of completed five-minute candle bodies.
 Uses contiguous existing Binance 1m bars; no extra feed requests or live orders.
 """
+from collections import Counter
 from contextlib import closing
 from datetime import datetime
 import json
@@ -91,6 +92,23 @@ def fill(start,samples,stake,classifier):
     return trade,reason
 
 
+def control_audit_lines(raw, common, audit, now):
+    """Describe first recorded replay verdicts without simulating extra entries."""
+    reasons = Counter(reason for reason in audit.values() if reason is not None)
+    missing = len(raw) - len(common)
+    pending = len(common) - len(audit)
+    opened = sum(reason is None for reason in audit.values())
+    def counts(values):
+        return ', '.join(f'{reason}: {n}' for reason,n in values.most_common()) or 'нет'
+    recent = [(stamp, reason) for stamp,reason in audit.items()
+              if (now-7200)*1000 <= stamp <= now*1000]
+    recent_excluded = sum((now-7200)*1000 <= row[1] <= now*1000 for row in raw) - sum((now-7200)*1000 <= row[1] <= now*1000 for row in common)
+    return [f'    Аудит контроля BTC (первая причина на окно): входов {opened}, пропусков {sum(reasons.values())}, исключено без пары/признаков {missing}, ещё не проверено {pending}.',
+            '    Причины за весь тест: '+counts(reasons),
+            f'    Последние 2ч (по началу окна): проверено {len(recent)}, входов {sum(r is None for _,r in recent)}, исключено без пары/признаков {recent_excluded}; '+counts(Counter(r for _,r in recent if r is not None)),
+            '    Последние 5 решений: '+('; '.join(f'{datetime.fromtimestamp(t/1000,vol5.LOCAL):%d.%m %H:%M} {r or "вход"}' for t,r in sorted(audit.items())[-5:]) or 'нет')]
+
+
 def report(path,now):
     lines=['BTC и ETH · тела закрытых свечей 5m · PAPER',
            '22.12 15:00 – 29.12 15:00 Челябинск. $300 на вариант и актив, 3%, одна позиция.',
@@ -105,9 +123,11 @@ def report(path,now):
         common=[r for r in raw if feature_for(r[2],r[1],now) is not None]
         lines.append(f'{asset}: {len(raw)} окон, общих с признаками {len(common)}.')
         for label, fn in [('Контроль',control),('График 5m',entry)]:
+            audit = {} if asset=='BTC' and label=='Контроль' else None
             r=adaptive5.replay(common,now,adaptive=True,dynamic=True,protected=True,start_at=START,end_at=END,
-                                adaptive_entry=fn,market_asset=asset,collect_events=True)
+                                adaptive_entry=fn,market_asset=asset,collect_events=True,audit=audit)
             lines.append(f'  {label}: {adaptive5.summary(r.closed)} · свободно ${r.balance:.2f} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
             if r.modes: lines.append('    Режимы: '+', '.join(f'{k}: {v}' for k,v in r.modes.items()))
+            if audit is not None: lines.extend(control_audit_lines(raw,common,audit,now))
             if label=='График 5m' and r.skips: lines.append('    Пропуски: '+', '.join(f'{k}: {v}' for k,v in r.skips.most_common(4)))
     return '\n'.join(lines+['Окна принимаются.' if now<END else 'Новые окна завершены.','Только журнал; реальные ордера отсутствуют.'])
