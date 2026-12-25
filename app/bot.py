@@ -219,9 +219,11 @@ class TelegramUI:
                          f"переподключений {health['reconnects']}; последняя ошибка {health['last_error'] or 'нет'}")
         if self.market_data is not None:
             health = self.market_data.sequence_health()
-            lines.append(f"Стакан WS: отслеживаются {health['tracked']} исходов, ожидают снимка {health['pending']}; "
-                         f"разрывов {health.get('gap',0)}, восстановлено {health.get('recovered',0)}, "
-                         f"старых/повторных {health.get('duplicate',0)}.")
+            lines.append(f"Стакан WS: с seq {health['tracked']} исходов, без seq {health.get('unsequenced',0)}, "
+                         f"ожидают снимка {health.get('awaiting',health['pending'])} "
+                         f"(восстановление {health['pending']}); обнаружено разрывов {health.get('gap',0)}, "
+                         f"восстановлено {health.get('recovered',0)}, старых/повторных {health.get('duplicate',0)}. "
+                         "До первого seq разрывы не обнаруживаются.")
             epoch=int(now)//300*300
             for asset in ("BTC", "ETH"):
                 row=self.market_data.reference_opening(asset,epoch,now)

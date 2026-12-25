@@ -23,7 +23,6 @@ class OrderBookStream:
         self.ask_source_ms = {}
         self.bid_source_ms = {}
         self.sequence = {}  # per outcome, shared by bid and ask deltas
-        self._numbered_tokens = set()  # do not silently downgrade an already sequenced token
         self.resync = {}  # outcome -> monotonic time when invalidated
         self.sequence_counts = {"gap": 0, "duplicate": 0, "recovered": 0}
         self.last_used = time.monotonic()
@@ -84,7 +83,10 @@ class OrderBookStream:
                     if self._invalidate(token): requests.add(token)
                     continue
                 previous = self.sequence.get(token)
-                if position is None and token in self._numbered_tokens:
+                # No silent downgrade of an established book. A subscription/recovery
+                # snapshot may omit epoch/seq during rollout; _invalidate/reconnect
+                # clears the old position, and the next numbered change establishes it.
+                if position is None and previous is not None:
                     if self._invalidate(token):requests.add(token)
                     changed=True
                     continue
@@ -117,7 +119,6 @@ class OrderBookStream:
                     self.sequence.pop(token, None)
                 else:
                     self.sequence[token] = position
-                    self._numbered_tokens.add(token)
                 if self.resync.pop(token, None) is not None:
                     self.sequence_counts["recovered"] += 1
                     requests.discard(token)
@@ -165,7 +166,6 @@ class OrderBookStream:
                     price, size = self.level(change)
                     if position is not None:
                         self.sequence[token] = position
-                        self._numbered_tokens.add(token)
                     times[token] = time.monotonic()
                     stamps[token] = source
                     changed = changed or book.get(price, 0) != size

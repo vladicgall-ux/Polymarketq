@@ -214,13 +214,71 @@ def test_numbered_snapshot_cannot_downgrade_to_legacy(stream):
     stream.apply(snapshot("A",41))
     assert stream.apply(snapshot("A",None,ts=10100))=={"A"}
     assert stream.asks("A") is None
-    stream.apply(snapshot("A",None,ts=10200))
-    assert stream.asks("A") is None
-    stream.apply(snapshot("A",42,ts=10300))
+    # First unsolicited downgrade invalidated; the recovery snapshot may
+    # omit seq during the documented rollout.
+    assert stream.apply(snapshot("A",None,ts=10200))==set()
+    assert stream.asks("A") is not None and "A" not in stream.sequence
+    stream.apply(delta("A",42,ts=10300))
     assert stream.asks("A") is not None and stream.sequence["A"]==("E",42)
+    assert stream.apply(delta("A",None,ts=10400))=={"A"}
+    assert stream.asks("A") is None
 
 
 def test_same_sequence_changed_full_book_requires_resync(stream):
     stream.apply(snapshot("A",41))
     assert stream.apply(snapshot("A",41,ts=10200,price=".44"))=={"A"}
     assert stream.asks("A") is None
+
+def test_rollout_recovery_snapshot_can_be_unnumbered(stream):
+    stream.apply([snapshot("A",41),snapshot("B",41)])
+    assert stream.apply(delta("A",43))=={"A"}
+    assert stream.asks("A") is None
+    stream.apply(delta("A",44))
+    assert stream.asks("A") is None
+    stream.apply(snapshot("A",None,ts=10004,price=".43") | {"hash":""})
+    assert stream.asks("A")[0][0]==.43 and "A" not in stream.sequence
+    assert stream.sequence["B"]==("E",41)
+    stream.apply(delta("A",None,ts=10005,price=".43",size="0"))
+    assert stream.asks("A")[0][0]==.45
+    stream.apply(delta("A",50,ts=10006,price=".44",size="7"))
+    assert stream.sequence["A"]==("E",50)
+    assert stream.asks("A")[0][0]==.44
+    assert stream.sequence_counts=={"gap":1,"duplicate":0,"recovered":1}
+    assert stream.apply(delta("A",52,ts=10007))=={"A"}
+
+
+def test_sequence_report_distinguishes_unsequenced_and_pending(stream):
+    from collections import Counter
+    md=SimpleNamespace(_streams={"btc":stream},_warm_streams={},_sequence_totals=Counter())
+    stream.apply(snapshot("A"))
+    h=market_data.MarketData.sequence_health(md)
+    assert (h["tracked"],h["unsequenced"],h["awaiting"],h["pending"])==(0,1,1,0)
+    stream.apply(delta("A",41))
+    h=market_data.MarketData.sequence_health(md)
+    assert (h["tracked"],h["unsequenced"],h["awaiting"])==(1,0,1)
+    stream.apply(delta("A",43))
+    h=market_data.MarketData.sequence_health(md)
+    assert (h["tracked"],h["unsequenced"],h["awaiting"],h["pending"],h["gap"])==(0,0,2,1,1)
+
+
+@pytest.mark.parametrize("old_ids", [None,'["oldA","oldB"]'])
+def test_gamma_v2_uses_versioned_position_ids(old_ids):
+    raw={"markets":[{"version":"v2", "clobTokenIds":old_ids, "positionIds":["newDown","newUp"],
+                     "outcomes":'["Down","Up"]', "outcomePrices":'["0.3","0.7"]'}]}
+    meta=market_data.parse_event(raw)
+    assert list(zip(meta["outcomes"],meta["tokens"]))==[("Down","newDown"),("Up","newUp")]
+
+
+def test_gamma_v1_uses_ctf_ids_even_when_both_exist():
+    raw={"markets":[{"version":"v1", "clobTokenIds":'["oldA","oldB"]',
+                    "positionIds":["newA","newB"], "outcomes":'["Up","Down"]'}]}
+    assert market_data.parse_event(raw)["tokens"]==["oldA","oldB"]
+
+
+@pytest.mark.parametrize("version,position_ids", [("v3",["a","b"]), ("v2",None),
+    ("v2",'["a","b"]'),("v2",["a","a"]),("v2",["a"]),("v2",["a",True]),
+    (None,["a","b"])])
+def test_gamma_unsupported_or_malformed_version_fails_closed(version,position_ids):
+    raw={"markets":[{"version":version, "clobTokenIds":'["oldA","oldB"]',
+                    "positionIds":position_ids,"outcomes":'["Up","Down"]'}]}
+    assert market_data.parse_event(raw) is None

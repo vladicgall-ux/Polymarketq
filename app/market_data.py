@@ -76,7 +76,17 @@ def parse_event(ev: dict):
         if len(matches)!=1:return None
         m=matches[0]
     if not isinstance(m,dict):return None
-    tokens = _jl(m.get("clobTokenIds"), [])
+    # Gamma protocol V2 uses position IDs; a migrated market can contain both.
+    # Preserve old responses that predate the version field only if clearly legacy.
+    version = m.get("version")
+    if version == "v2":
+        tokens = m.get("positionIds")
+        if not isinstance(tokens, list):
+            return None
+    elif version == "v1" or ("version" not in m and not m.get("positionIds")):
+        tokens = _jl(m.get("clobTokenIds"), [])
+    else:
+        return None
     outcomes = _jl(m.get("outcomes"), [])
     # Never assume missing labels or truncate an ambiguous market.
     if (len(tokens)!=2 or len(outcomes)!=2 or
@@ -418,11 +428,18 @@ class MarketData:
         counts = self._sequence_totals.copy()
         active = 0
         pending = 0
+        unsequenced = 0
+        awaiting = 0
         for stream in (*self._streams.values(), *self._warm_streams.values()):
             counts.update(getattr(stream, "sequence_counts", {}))
-            active += len(getattr(stream, "sequence", {}))
+            books = set(getattr(stream, "books", {}))
+            sequence = set(getattr(stream, "sequence", {}))
+            active += len(sequence)
             pending += len(getattr(stream, "resync", {}))
-        return {"tracked": active, "pending": pending, **counts}
+            unsequenced += len(books - sequence)
+            awaiting += len(set(getattr(stream, "tokens", ())) - books)
+        return {"tracked": active, "pending": pending, "unsequenced": unsequenced,
+                "awaiting": awaiting, **counts}
 
     def book_seen_ms(self, token: str):
         return self._book_seen.get(token)
