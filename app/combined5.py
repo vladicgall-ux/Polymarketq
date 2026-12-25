@@ -9,6 +9,7 @@ import math
 import sqlite3
 from pathlib import Path
 from . import adaptive5, bounce5, fill5audit, vol5
+from . import paper_retirement as retirement
 
 START = int(datetime(2026,12,22,22,tzinfo=vol5.LOCAL).timestamp())
 QUALITY_START = int(datetime(2026,12,23,0,25,tzinfo=vol5.LOCAL).timestamp())
@@ -172,10 +173,10 @@ def report(path,now):
                                   ('Общий: относительный порог','combined',True,False),
                                   ('Общий: относительный + свежая пара','combined',True,True)]:
         r=adaptive5.replay(rows,now,adaptive=True,dynamic=True,protected=True,
-              start_at=START,end_at=END,
+              start_at=START,end_at=retirement.end_at('combined5',tag,END),
               adaptive_entry=lambda s,w,k:entry(s,w,k,kind=kind,z=z.get(s,1.) if adaptive else 1.,fresh=fresh),
               pair_selector=fill5audit.fresh_pair if fresh else None)
-        lines.append(f'\n{tag}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
+        lines.append(f'\n{retirement.label("combined5",tag,now)}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
         if r.skips:lines.append('  Пропуски: '+', '.join(f'{k} {v}' for k,v in r.skips.most_common()))
         if kind=='combined' and r.modes:lines.append('  Входы: '+', '.join(f'{k} {v}' for k,v in r.modes.most_common()))
         if kind=='combined':
@@ -191,10 +192,10 @@ def report(path,now):
                            ('Кандидат качества: подтверждённый','quality')):
             trace={}
             r=adaptive5.replay(rows,now,adaptive=True,dynamic=True,protected=True,
-                start_at=QUALITY_START,end_at=END,
+                start_at=QUALITY_START,end_at=retirement.end_at('combined5',label,END),
                 adaptive_entry=lambda s,w,k:entry(s,w,k,kind=kind,z=z.get(s,1.),fresh=True),
                 pair_selector=fill5audit.fresh_pair,collect_events=True,audit=trace)
-            lines.append(f'{label}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
+            lines.append(f'{retirement.label("combined5",label,now)}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
             if r.skips:lines.append('  Пропуски: '+', '.join(f'{k} {v}' for k,v in r.skips.most_common()))
             for e in r.events[-4:]:
                 tm=datetime.fromtimestamp(e.stamp/1000,vol5.LOCAL).strftime('%d.%m %H:%M:%S')

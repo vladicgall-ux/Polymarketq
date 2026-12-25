@@ -5,6 +5,7 @@ from pathlib import Path
 import sqlite3
 
 from . import adaptive5, mirror5, vol5
+from . import paper_retirement as retirement
 
 START = int(datetime(2026, 12, 22, 10, tzinfo=vol5.LOCAL).timestamp())
 END = START + 7 * 86400
@@ -44,10 +45,10 @@ def report(path, now):
         ('Кандидат 27–70¢, без отсечения роста', lambda s,w,k: entry(s,w,k,relaxed=True)),
     ]:
         r = adaptive5.replay(rows, now, adaptive=True, dynamic=True, start_at=START,
-                             end_at=END, adaptive_entry=fn, collect_events=True)
+                             end_at=retirement.end_at('mirror5wide',label,END), adaptive_entry=fn, collect_events=True)
         results.append(r)
         opened.append({e.start for e in r.events if e.kind == 'open'})
-        lines.append(f'{label}: {adaptive5.summary(r.closed)} · свободно ${r.balance:.2f} · '
+        lines.append(f'{retirement.label("mirror5wide",label,now)}: {adaptive5.summary(r.closed)} · свободно ${r.balance:.2f} · '
                      f'открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
         if r.skips:
             lines.append('  Пропуски: '+', '.join(f'{why}: {n}' for why,n in r.skips.most_common(5)))
@@ -73,9 +74,9 @@ def depth_lines(rows, now):
             return mirror5.entry(s, w, k, mirror=True, min_fill_cost=MIN_COST,
                                  max_move=None, full_depth=full)
         r = adaptive5.replay(rows, now, adaptive=True, dynamic=True, protected=True, start_at=DEPTH_START,
-                             end_at=END, adaptive_entry=fn, collect_events=True)
+                             end_at=retirement.end_at('mirror5wide',label,END), adaptive_entry=fn, collect_events=True)
         opened.append({e.start for e in r.events if e.kind == 'open'})
-        lines.append(f'{label}: {adaptive5.summary(r.closed)} · свободно ${r.balance:.2f} · '
+        lines.append(f'{retirement.label("mirror5wide",label,now)}: {adaptive5.summary(r.closed)} · свободно ${r.balance:.2f} · '
                      f'открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
         if r.skips:
             lines.append('  Пропуски: '+', '.join(f'{why}: {n}' for why,n in r.skips.most_common(3)))

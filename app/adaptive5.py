@@ -14,6 +14,7 @@ from pathlib import Path
 import sqlite3
 
 from . import reverse5, vol5
+from . import paper_retirement as retirement
 from .reverse5_sessions import Event
 from .execution import PAPER_BAND, simulate_buy
 
@@ -312,8 +313,9 @@ def report(path, now):
               ('Режим 3%',True,True,False,False,btc),
               ('Режим 3% + дневная защита',True,True,True,False,btc),
               ('Режим 3% + пауза',True,True,False,True,btc)]:
-        r = replay(data,now,adaptive=adaptive,dynamic=dynamic,protected=protected,cooldown=cooldown)
-        lines += [f'{label}: {summary(r.closed)}',f'  Свободно ${r.balance:.2f} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}']
+        r = replay(data,now,adaptive=adaptive,dynamic=dynamic,protected=protected,cooldown=cooldown,
+                   end_at=retirement.end_at('adaptive5',label,END))
+        lines += [f'{retirement.label("adaptive5",label,now)}: {summary(r.closed)}',f'  Свободно ${r.balance:.2f} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}']
         daily=defaultdict(list)
         for row in r.closed:
             daily[datetime.fromtimestamp(row[0]/1000,vol5.LOCAL).strftime('%d.%m')].append(row)
@@ -321,7 +323,7 @@ def report(path, now):
             lines.append('  По дате расчёта: '+'; '.join(f'{d} {len(v)} / ${sum(x[2] for x in v):+.2f}' for d,v in sorted(daily.items())))
         full_days=[]
         dt=datetime.fromtimestamp(START,vol5.LOCAL).replace(hour=0,minute=0,second=0,microsecond=0)+timedelta(days=1)
-        while dt.timestamp()+86400 <= min(now,END):
+        while dt.timestamp()+86400 <= min(now,retirement.end_at('adaptive5',label,END)):
             full_days.append(dt.strftime('%d.%m'))
             dt+=timedelta(days=1)
         if full_days:

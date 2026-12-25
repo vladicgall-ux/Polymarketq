@@ -11,6 +11,7 @@ from pathlib import Path
 import sqlite3
 
 from . import adaptive5, chart5, vol5
+from . import paper_retirement as retirement
 from .execution import fee_per_share
 
 START = int(datetime(2026,12,25,12,30,tzinfo=vol5.LOCAL).timestamp())
@@ -87,10 +88,10 @@ def report(path,now):
     lines.append(f'Новых BTC окон {len(rows)}, общих пригодных {len(common)}.')
     for name,raw_min,final_min,slip in VARIANTS:
         audit={}
-        r=adaptive5.replay(common,now,adaptive=True,dynamic=True,protected=True,start_at=START,end_at=END,
+        r=adaptive5.replay(common,now,adaptive=True,dynamic=True,protected=True,start_at=START,end_at=retirement.end_at('chart5price',name,END),
             adaptive_entry=lambda s,w,k:entry(s,w,k,raw_min=raw_min,final_min=final_min,slip=slip),
             market_asset='BTC',collect_events=True,audit=audit)
-        lines.append(f'{name}: {adaptive5.summary(r.closed)} · входов {sum(v is None for v in audit.values())} · открыто {int(r.opened is not None)} · свободно ${r.balance:.2f} · просадка ${r.dd:.2f}')
+        lines.append(f'{retirement.label("chart5price",name,now)}: {adaptive5.summary(r.closed)} · входов {sum(v is None for v in audit.values())} · открыто {int(r.opened is not None)} · свободно ${r.balance:.2f} · просадка ${r.dd:.2f}')
         if r.skips: lines.append('  Отказы: '+', '.join(f'{k}: {v}' for k,v in r.skips.most_common(5)))
         for e in r.events[-2:]:
             tm=datetime.fromtimestamp(e.stamp/1000,vol5.LOCAL).strftime('%d.%m %H:%M:%S')

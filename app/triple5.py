@@ -13,6 +13,7 @@ import sqlite3
 import time
 
 from . import adaptive5, bounce5, chart5, fill5audit, reverse5_alerts, reverse5_sessions, vol5
+from . import paper_retirement as retirement
 
 START = int(datetime(2026, 12, 24, 3, 15, tzinfo=vol5.LOCAL).timestamp())
 END = min(bounce5.END, chart5.END, fill5audit.END)
@@ -71,7 +72,7 @@ class LossStreakGuard:
         return self.stopped_day is None
 
 
-def replay(rows, now, names=NAMES, *, start_at=START, loss_streak=False):
+def replay(rows, now, names=NAMES, *, start_at=START, loss_streak=False, end_at=END):
     r = adaptive5.Result()
     streak = LossStreakGuard()
     def settle(stamp):
@@ -83,7 +84,7 @@ def replay(rows, now, names=NAMES, *, start_at=START, loss_streak=False):
         streak.observe(stamp)
     sources = {}
     for asset,start,samples,winner,known in rows:
-        if asset != 'BTC' or not start_at*1000 <= start < END*1000:
+        if asset != 'BTC' or not start_at*1000 <= start < end_at*1000:
             continue
         plan = candidates(start,samples,now)
         plan = [x for x in plan if x[1] in names]
@@ -168,14 +169,14 @@ def report(path,now):
     rows=rows_for(path,now)
     lines.append(f'Новых BTC окон: {sum(a=="BTC" for a,*_ in rows)}; с общими признаками: {sum(bool(candidates(s,w,now)) for a,s,w,*_ in rows if a=="BTC")}.')
     for label,names in [(x,(x,)) for x in NAMES]+[(COMBINED,NAMES)]:
-        r,sources=replay(rows,now,names)
-        lines.append(f'{label}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · свободно ${r.balance:.2f} · просадка ${r.dd:.2f}')
+        r,sources=replay(rows,now,names,end_at=retirement.end_at('triple5',label,END))
+        lines.append(f'{retirement.label("triple5",label,now)}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · свободно ${r.balance:.2f} · просадка ${r.dd:.2f}')
         if label==COMBINED:
             lines.append('  Входы: '+(', '.join(f'{k}: {v}' for k,v in r.modes.items()) or 'нет'))
             lines.append('  Пропуски/проверки: '+(', '.join(f'{k}: {v}' for k,v in r.skips.most_common(6)) or 'нет'))
             lines.extend('  '+reverse5_sessions.fmt_event(e).replace('\n',' · ') for e in r.events[-4:])
     lines.extend(guard_lines(rows,now))
-    return '\n'.join(lines+['Новые окна принимаются.' if now<END else 'Новые окна завершены; ожидаем остающиеся официальные исходы.', 'Раздельные контрольные портфели не складывать с общим.'])
+    return '\n'.join(lines+['Новые окна принимаются.' if now<min(END,retirement.CUTOFF) else 'Новые входы остановлены; ожидаем остающиеся официальные исходы.', 'Раздельные контрольные портфели не складывать с общим.'])
 
 
 def guard_lines(rows,now):
@@ -186,9 +187,9 @@ def guard_lines(rows,now):
         return lines+['Новые окна сравнения ещё не начались.']
     lines.append(f'Общих новых BTC окон: {sum(a=="BTC" and GUARD_START*1000 <= start < END*1000 and bool(candidates(start,samples,now)) for a,start,samples,*_ in rows)}.')
     for label,flag in [('Контроль 6%',False),('Защита 5 убытков подряд',True)]:
-        result,_=replay(rows,now,start_at=GUARD_START,loss_streak=flag)
+        result,_=replay(rows,now,start_at=GUARD_START,loss_streak=flag,end_at=retirement.end_at('triple5',label,END))
         g=result.loss_streak
-        lines.append(f'{label}: {adaptive5.summary(result.closed)} · открыто {int(result.opened is not None)} · свободно ${result.balance:.2f} · просадка ${result.dd:.2f}')
+        lines.append(f'{retirement.label("triple5",label,now)}: {adaptive5.summary(result.closed)} · открыто {int(result.opened is not None)} · свободно ${result.balance:.2f} · просадка ${result.dd:.2f}')
         lines.append(f'  Серия убытков: {g.losses}, максимум {g.max_losses}; отклонено защитой: {result.skips["пауза после 5 убытков подряд" if flag else "дневной лимит потери/отдачи пика"]}.')
         if flag:
             lines.append('  Пауза до следующего дня: '+('да' if g.stopped_day else 'нет'))
@@ -196,7 +197,8 @@ def guard_lines(rows,now):
 
 
 def events_since(path,now,since_ms,*,loss_streak=False):
-    r,sources=replay(rows_for(path,now),now,start_at=GUARD_START if loss_streak else START,loss_streak=loss_streak)
+    r,sources=replay(rows_for(path,now),now,start_at=GUARD_START if loss_streak else START,loss_streak=loss_streak,
+                     end_at=retirement.end_at('triple5','Защита 5 убытков подряд' if loss_streak else COMBINED,END))
     return [(e,sources[e.start]) for e in r.events if since_ms<=e.stamp<=now*1000]
 
 

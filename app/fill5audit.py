@@ -12,6 +12,7 @@ import sqlite3
 import statistics
 
 from . import adaptive5, bounce5, chart5, eth_bounce5, reverse5_sessions, vol5
+from . import paper_retirement as retirement
 from .execution import PAPER_BAND, fee_per_share, in_band, simulate_buy
 
 START = int(datetime(2026, 12, 22, 18, tzinfo=vol5.LOCAL).timestamp())
@@ -216,10 +217,13 @@ def report(path,now):
         if causes:lines.append('  После сигнала: '+', '.join(f'{k} {v}' for k,v in causes))
         if now>=START:
             for tag,depth,retry_fresh in (('Лучший уровень',False,False),('10 уровней',True,False),('10 уровней + свежая пара',True,True)):
-                r=adaptive5.replay(eligible,now,adaptive=True,dynamic=True,protected=True,start_at=START,end_at=END,
+                group=f'fill5audit:{asset}:{kind}'
+                audit={} if asset=='BTC' and kind=='protected' else None
+                r=adaptive5.replay(eligible,now,adaptive=True,dynamic=True,protected=True,start_at=START,end_at=retirement.end_at(group,tag,END),
                     adaptive_entry=lambda s,w,k:entry(s,w,k,kind=kind,depth=depth,retry_fresh=retry_fresh),market_asset=asset,
-                    pair_selector=fresh_pair if retry_fresh else None)
-                lines.append(f'  {tag}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
+                    pair_selector=fresh_pair if retry_fresh else None,audit=audit)
+                lines.append(f'  {retirement.label(group,tag,now)}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
+                if audit is not None: lines.append('    '+retirement.recent(audit,now))
                 lines.append(f'    Занято предыдущей: {r.skips["предыдущая позиция не рассчитана"]} · дневной лимит: {r.skips["дневной лимит потери/отдачи пика"]}.')
     if now<START:lines.append('Forward ещё не начался.')
     lines.append('Не складывать портфели. Реальных ордеров нет. Доступная глубина не гарантирует реального исполнения.')

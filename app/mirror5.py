@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 
 from . import adaptive5, reverse5, vol5
+from . import paper_retirement as retirement
 from .execution import PAPER_BAND, fee_per_share, in_band, simulate_buy
 
 START = int(datetime(2026, 12, 22, 8, tzinfo=vol5.LOCAL).timestamp())
@@ -122,7 +123,7 @@ def _window_lines(rows, audits, results, quote_details):
                     reason = _detail(reason, quote_details.get(start))
                 lines.append(f'  {label}: пропуск — {reason}')
             else:
-                lines.append(f'  {label}: ещё не оценено')
+                lines.append(f'  {label}: архив — новые входы отключены' if start>=retirement.CUTOFF*1000 else f'  {label}: ещё не оценено')
     return lines
 
 def report(path, now, selected=""):
@@ -149,7 +150,7 @@ def report(path, now, selected=""):
                                          until=min(END+1, now+301), include_known=True)
                 if r[0] == 'BTC']
     lines += [f'Наблюдалось окон BTC: {len(rows)}.',
-              'Окна принимаются.' if now < END else 'Новые входы завершены.']
+              'Окна принимаются.' if now < min(END,retirement.CUTOFF) else 'Новые входы завершены; журнал сохранён.']
     opened_windows, audits, results, quotes = [], [], [], {}
     for label, fn in [
         ('Контроль', entry),
@@ -157,11 +158,11 @@ def report(path, now, selected=""):
     ]:
         audit = {}
         r = adaptive5.replay(rows, now, adaptive=True, dynamic=True, start_at=START,
-                             end_at=END, adaptive_entry=fn, collect_events=True, audit=audit)
+                             end_at=retirement.end_at('mirror5',label,END), adaptive_entry=fn, collect_events=True, audit=audit)
         audits.append(audit)
         results.append(r)
         opened_windows.append({e.start for e in r.events if e.kind == 'open'})
-        lines.append(f'{label}: {adaptive5.summary(r.closed)} · свободно ${r.balance:.2f} · '
+        lines.append(f'{retirement.label("mirror5",label,now)}: {adaptive5.summary(r.closed)} · свободно ${r.balance:.2f} · '
                      f'открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
         if r.skips:
             lines.append('  Пропуски: '+', '.join(f'{why}: {n}' for why,n in r.skips.most_common(5)))

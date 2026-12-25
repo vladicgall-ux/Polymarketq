@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlite3
 
 from . import adaptive5, vol5
+from . import paper_retirement as retirement
 from .execution import PAPER_BAND, fee_per_share, in_band
 
 START = int(datetime(2026, 12, 22, 15, tzinfo=vol5.LOCAL).timestamp())
@@ -176,9 +177,9 @@ def report(path,now):
                     if result[1]=='условия цены/глубины':
                         details[start]=price_depth_detail(start,samples)
                     return result
-            r=adaptive5.replay(common,now,adaptive=True,dynamic=True,protected=True,start_at=START,end_at=END,
+            r=adaptive5.replay(common,now,adaptive=True,dynamic=True,protected=True,start_at=START,end_at=retirement.end_at('chart5:'+asset,label,END),
                                 adaptive_entry=evaluate,market_asset=asset,collect_events=True,audit=audit)
-            lines.append(f'  {label}: {adaptive5.summary(r.closed)} · свободно ${r.balance:.2f} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
+            lines.append(f'  {retirement.label("chart5:"+asset,label,now)}: {adaptive5.summary(r.closed)} · свободно ${r.balance:.2f} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
             if r.modes: lines.append('    Режимы: '+', '.join(f'{k}: {v}' for k,v in r.modes.items()))
             if audit is not None: lines.extend(control_audit_lines(raw,common,audit,now,details))
             if label=='График 5m' and r.skips: lines.append('    Пропуски: '+', '.join(f'{k}: {v}' for k,v in r.skips.most_common(4)))

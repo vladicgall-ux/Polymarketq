@@ -8,6 +8,7 @@ import sqlite3
 import statistics
 
 from . import adaptive5, fill5audit, vol5
+from . import paper_retirement as retirement
 START=int(datetime(2026,12,23,0,25,tzinfo=vol5.LOCAL).timestamp())
 END=adaptive5.END
 
@@ -46,9 +47,9 @@ def entry(start,samples,stake,*,execution=False,growth=False):
         protect_on_pair=True,reference_only=execution,strict_depth=True,
         protect_growth=None if execution or growth else .01)
 
-def replay(data,now,asset,*,execution=False,wait=False,growth=False):
+def replay(data,now,asset,*,execution=False,wait=False,growth=False,end_at=END):
     return adaptive5.replay(data,now,adaptive=True,dynamic=True,protected=True,
-        start_at=START,end_at=END,market_asset=asset,
+        start_at=START,end_at=end_at,market_asset=asset,
         adaptive_entry=lambda s,w,k:entry(s,w,k,execution=execution,growth=growth),
         pair_selector=pair,wait_pair=pair if wait else None,exact_pair=True,collect_events=True)
 
@@ -90,8 +91,9 @@ def report(path,now):
 
 
         for name,growth,execute,wait in [('Контроль',False,False,False),('Рост ≤2¢',True,False,False),('Исполнение',True,True,False),('Исполнение + расчёт',True,True,True)]:
-            r=replay(subset,now,asset,execution=execute,wait=wait,growth=growth)
-            lines.append(f'{name}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
+            r=replay(subset,now,asset,execution=execute,wait=wait,growth=growth,
+                     end_at=retirement.end_at('quality5:'+asset,name,END))
+            lines.append(f'{retirement.label("quality5:"+asset,name,now)}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
             if r.skips:lines.append('  Отказы: '+', '.join(f'{k} {v}' for k,v in r.skips.most_common()))
             for e in r.events[-2:]:
                 tm=datetime.fromtimestamp(e.stamp/1000,vol5.LOCAL).strftime('%d.%m %H:%M:%S')

@@ -8,6 +8,7 @@ import sqlite3
 import statistics
 
 from . import adaptive5, bounce5, chart5, eth_bounce5, fill5audit, fresh5, vol5
+from . import paper_retirement as retirement
 
 START = fill5audit.START
 END = min(fill5audit.END, chart5.END)
@@ -163,12 +164,12 @@ def compare(raw, now, asset):
         v[name]=replay_variant(data,now,asset,audit=audit,**kw)
         blocked[name]=blocked_windows(v[name][0],audit,kw['fn'])
     variant('График контроль',chart,fn=chart5.control,start=chart5.START,end=chart5.END)
-    variant('График',chart,fn=chart5.entry,start=chart5.START,end=chart5.END)
+    variant('График',chart,fn=chart5.entry,start=chart5.START,end=retirement.end_at('chart5:'+asset,'График 5m',chart5.END))
     if asset=='BTC':
         variant('Разворот',bounce,fn=bounce5.protected_reverse,start=bounce5.ROUTE_START,end=bounce5.END)
         variant('Разворот свежая пара',bounce,fn=lambda s,w,k:fill5audit.entry(s,w,k,kind='protected',depth=True,retry_fresh=True),start=fill5audit.START,end=fill5audit.END,pair=fill5audit.fresh_pair)
         variant('Отскок',bounce,fn=bounce5.entry,start=bounce5.START,end=bounce5.END)
-        variant('Режимы',bounce,fn=bounce5.routed_entry,start=bounce5.ROUTE_START,end=bounce5.END)
+        variant('Режимы',bounce,fn=bounce5.routed_entry,start=bounce5.ROUTE_START,end=retirement.end_at('bounce5','Адаптивные режимы',bounce5.END))
         variant('v1 (/bounce5)',bounce,fn=adaptive5.entry,start=bounce5.START,end=bounce5.END,protected=False)
         pairs=[('График контроль','Разворот'),('График контроль','Разворот свежая пара'),('Разворот','Разворот свежая пара'),('Отскок','Разворот'),('Режимы','Разворот'),('v1 (/bounce5)','Отскок')]
     else:

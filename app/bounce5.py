@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 
 from . import adaptive5 as v1, reverse5, reverse5_sessions, vol5
+from . import paper_retirement as retirement
 
 START = int(datetime(2026, 12, 20, tzinfo=vol5.LOCAL).timestamp())
 END = v1.END
@@ -55,8 +56,8 @@ def strength_report(common, now):
         ('Кандидат: без порога силы 15m', entry_without_strength),
     ]:
         r = v1.replay(windows, now, adaptive=True, dynamic=True, protected=True,
-                      start_at=STRENGTH_START, end_at=END, adaptive_entry=fn)
-        lines.append(f'{label}: {v1.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
+                      start_at=STRENGTH_START, end_at=retirement.end_at('bounce5',label,END), adaptive_entry=fn)
+        lines.append(f'{retirement.label("bounce5",label,now)}: {v1.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
         if r.skips:
             lines.append('  Пропуски: '+', '.join(f'{k}: {n}' for k,n in r.skips.most_common(3)))
     return lines
@@ -112,9 +113,12 @@ def route_report(common, now):
     windows = [r for r in common if ROUTE_START*1000 <= r[1] < END*1000]
     lines = [title, f'Общих окон: {len(windows)}.']
     for label, fn in [('Защищённый разворот', protected_reverse), ('Адаптивные режимы', routed_entry)]:
+        audit = {}
         r = v1.replay(windows, now, adaptive=True, dynamic=True, protected=True,
-                      start_at=ROUTE_START, end_at=END, adaptive_entry=fn)
-        lines.append(f'{label}: {v1.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
+                      start_at=ROUTE_START, end_at=retirement.end_at('bounce5',label,END), adaptive_entry=fn,audit=audit)
+        lines.append(f'{retirement.label("bounce5",label,now)}: {v1.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
+        if label == 'Защищённый разворот':
+            lines.append('  '+retirement.recent(audit,now))
         if label == 'Адаптивные режимы':
             lines.append('  Входы по режиму: ' + (', '.join(f'{k}: {n}' for k,n in r.modes.items()) or 'нет'))
             if r.skips:
@@ -184,8 +188,8 @@ def report(path, now):
         ('Новый отскок + дневная защита 6%',entry,True,True)
     ]:
         r = v1.replay(common, now, adaptive=adaptive, dynamic=True, protected=protected,
-                      start_at=START,end_at=END,adaptive_entry=fn)
-        lines += [f'{label}: {v1.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}']
+                      start_at=START,end_at=retirement.end_at('bounce5',label,END),adaptive_entry=fn)
+        lines += [f'{retirement.label("bounce5",label,now)}: {v1.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}']
         if r.skips and adaptive and fn is entry:
             lines += ['  Пропуски: '+', '.join(f'{k}: {n}' for k,n in r.skips.most_common(5))]
     lines += strength_report(common, now)
