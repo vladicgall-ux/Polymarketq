@@ -36,10 +36,10 @@ def test_real_journal_preserves_old_and_all_other_reports(tmp_path):
         old=list(conn.iterdump())
     assert 'ещё не начались' in p.report(db.path,p.START-1)
     result=dict(reportall.collect(db.path,now))
-    assert result['bounce5'] == before
-    assert 'Новых окон BTC: 2, общих пар 2' in result['protectedresume5']
-    assert 'Защищённый разворот (повтор): 1/1 побед' in result['protectedresume5']
-    assert 'открыто 1' in result['protectedresume5']
+    assert result['bounce5'] == before + '\n\n' + p.report(db.path, now)
+    assert 'Новых окон BTC: 2, общих пар 2' in result['bounce5']
+    assert 'Защищённый разворот (повтор): 1/1 побед' in result['bounce5']
+    assert 'открыто 1' in result['bounce5']
     with sqlite3.connect(db.path) as conn:
         assert list(conn.iterdump()) == old
     assert db.state()['paused'] and not db.open_trades()

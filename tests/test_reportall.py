@@ -4,7 +4,7 @@ import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from app import config, reportall, fresh5
+from app import config, reportall, fresh5, protected_resume5
 from app.bot import TelegramUI, COMMANDS
 from app.db import DB
 from app.runtime import Runtime
@@ -27,9 +27,13 @@ def test_collect_is_existing_reports_with_same_cutoff_and_no_state_change(tmp_pa
     with sqlite3.connect(db.path) as conn:
         before = list(conn.iterdump())
     result = reportall.collect(db.path, now)
-    assert len(result) == 13
+    assert len(result) == 12
     for (name, body), (expected, module) in zip(result, reportall.REPORTS):
-        assert name == expected and body == module.report(db.path, now)
+        assert name == expected
+        expected_body = module.report(db.path, now)
+        if name == "bounce5":
+            expected_body += "\n\n" + protected_resume5.report(db.path, now)
+        assert body == expected_body
         assert 'Раздел недоступен: ошибка расчёта.' not in body
     with sqlite3.connect(db.path) as conn:
         assert list(conn.iterdump()) == before
@@ -56,7 +60,7 @@ def test_error_section_does_not_hide_other_reports(monkeypatch, tmp_path):
     result = dict(reportall.collect(db.path, fresh5.START+60))
     assert 'Раздел недоступен' in result[name]
     assert 'private exception' not in result[name]
-    assert len(result) == 13 and 'реальные ордера' in result['chart5'].lower()
+    assert len(result) == 12 and 'реальные ордера' in result['chart5'].lower()
 
 
 def test_telegram_handler_one_command_all_sections_and_no_balance_change(tmp_path, monkeypatch):

@@ -28,7 +28,6 @@ REPORTS = (
     ("diagnostics5", diagnostics5),
     ("triple5", triple5),
     ("chart5price", chart5_price),
-    ("protectedresume5", protected_resume5),
 )
 
 
@@ -38,6 +37,14 @@ def collect(path, now):
     for name, module in REPORTS:
         try:
             body = module.report(path, now)
+            # Keep the new forward portfolio within the existing private
+            # Gallyam Connect allow-listed bounce5 section.
+            if name == "bounce5":
+                try:
+                    body += "\n\n" + protected_resume5.report(path, now)
+                except Exception:
+                    log.exception("PAPER protected resume report failed")
+                    body += "\n\nПовтор защищённого разворота недоступен: ошибка расчёта."
             if not isinstance(body, str) or not body.strip():
                 raise ValueError("empty report")
         except Exception:
