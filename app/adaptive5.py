@@ -200,8 +200,23 @@ class Result:
 def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
            start_at=START, end_at=END, adaptive_entry=entry,
            market_asset="BTC", collect_events=False, audit=None, pair_selector=None,
-           wait_pair=None, exact_pair=False):
+           wait_pair=None, exact_pair=False, loss_streak=False):
     r = Result()
+    if loss_streak and protected:
+        raise ValueError("use one independent protection rule")
+    streak = None
+    if loss_streak:
+        from .triple5 import LossStreakGuard
+        streak = LossStreakGuard()
+
+    def settle(through):
+        n = len(r.closed)
+        r.settle(through)
+        if streak is not None:
+            if len(r.closed)>n:
+                stamp,_,pnl,_=r.closed[-1]
+                streak.settle(stamp,pnl)
+            streak.observe(through)
 
     def record(window, reason):
         if audit is not None:
@@ -218,7 +233,7 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
         stamp = start+pair[1]
         if stamp > now*1000:
             continue
-        r.settle(stamp)
+        settle(stamp)
         if r.opened is not None and wait_pair is not None:
             # Only select at/after the recorded receipt of the actual outcome,
             # never another price after a failed execution.
@@ -227,7 +242,7 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
             if later and start+later[1]<=now*1000:
                 pair=later
                 stamp=start+pair[1]
-                r.settle(stamp)
+                settle(stamp)
         if r.opened is not None:
             r.skips['предыдущая позиция не рассчитана'] += 1
             record(start, 'предыдущая позиция не рассчитана')
@@ -250,6 +265,11 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
             r.recovery.reject()
             continue
         side,shares,_,mode = trade
+        if streak is not None and not streak.permits(stamp):
+            r.skips['пауза после 5 убытков подряд'] += 1
+            record(start, 'пауза после 5 убытков подряд')
+            r.recovery.reject()
+            continue
         if protected and not r.guard.permits(stake,r.balance):
             r.skips['дневной лимит потери/отдачи пика'] += 1
             record(start, 'дневной лимит потери/отдачи пика')
@@ -266,7 +286,8 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
                                   r.balance, r.balance+stake-reverse5.BANK)
             r.events.append(r.entry_event)
         r.modes[mode] += 1
-    r.settle(now*1000)
+    settle(now*1000)
+    if streak is not None:r.loss_streak=streak
     return r
 
 

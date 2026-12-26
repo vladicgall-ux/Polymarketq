@@ -2,7 +2,7 @@
 
 The same first-minute reversal signal and book confirmation as the previously
 reported BTC chart control. Six independent arms (normal vs high volatility,
-three price bands). No global price-band or strategy changes. No real orders.
+three price bands), each with 5-loss protection and a separate 6% control. No global price-band or strategy changes. No real orders.
 """
 from collections import Counter
 import json
@@ -79,8 +79,8 @@ def entry(start,samples,stake,*,high,band):
 
 
 def report(path,now):
-    lines=['PAPER · высокая волатильность и дешёвые контракты BTC · шесть отдельных портфелей',
-           '26.12 09:45 – 28.12 09:45 Челябинск; новые окна. $300 каждый, 3%, одна позиция, дневная защита 6%.',
+    lines=['PAPER · высокая волатильность и дешёвые контракты BTC · 6 сочетаний × 2 защиты',
+           '26.12 09:45 – 28.12 09:45 Челябинск; новые окна. $300 каждый, 3%, одна позиция. Основная защита: 5 официально закрытых убытков подряд — до следующего местного дня, серия сбрасывается победой; до срабатывания переносится через полночь. Отдельно контроль дневной 6%; новая защита допускает больший риск.',
            'Сигнал лидера BTC 5m: разворот первой закрытой минуты, подтверждение двумя стаканами через 5–12с; рост ask ≤2¢, надбавка +2¢ к цене каждого контракта, фактическая комиссия, полная ставка на лучшем уровне. Изменяем только режим и диапазон.',
            'Исходный диапазон: ask обоих кадров ≥20¢, итог 27–70¢. Дешёвый ask 1–<10¢: итог может быть >10¢ из-за расходов. Средний ask 10–<27¢: итог <27¢. Пересекающиеся исходные варианты не суммировать.']
     if now<START:return '\n'.join(lines+['Ожидаем первое новое окно.'])
@@ -98,17 +98,21 @@ def report(path,now):
         except (ValueError,KeyError,TypeError,IndexError):continue
     lines.append(f'Новых окон {len(rows)}; режимы: '+(', '.join(f'{k} {v}' for k,v in counts.items()) or 'нет признаков')+'.')
     for label,high,band in VARIANTS:
-        audit={}
-        r=adaptive5.replay(rows,now,adaptive=True,dynamic=True,protected=True,start_at=START,end_at=END,
-            adaptive_entry=lambda s,w,k:entry(s,w,k,high=high,band=band),
-            collect_events=True,audit=audit)
-        trades=[e for e in r.events if e.kind=="open"];closed=[e for e in r.events if e.kind=="close"]
-        lines.append(f'{label}: {adaptive5.summary(r.closed)} · входов {len(trades)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
-        if trades:
-            lines.append(f'  Итоговая цена после расходов: <10¢ {sum(e.cost<.10 for e in trades)}, 10–<27¢ {sum(.10<=e.cost<.27 for e in trades)}; медиана {statistics.median(e.cost for e in trades)*100:.2f}¢.')
-        if closed:
-            total=sum(e.stake for e in closed);shares=sum(e.stake/e.cost for e in closed)
-            lines.append(f'  Частота побед {sum(e.pnl>0 for e in closed)/len(closed):.1%}; усреднённое пороговое p по контрактам {total/shares:.1%} (не прогноз вероятности).')
-        if r.skips:lines.append('  Отказы: '+', '.join(f'{k}: {v}' for k,v in r.skips.most_common(5)))
+        for guard_label,streak in (("5 убытков",True),("контроль 6%",False)):
+            audit={}
+            r=adaptive5.replay(rows,now,adaptive=True,dynamic=True,protected=not streak,loss_streak=streak,start_at=START,end_at=END,
+                adaptive_entry=lambda s,w,k:entry(s,w,k,high=high,band=band),
+                collect_events=True,audit=audit)
+            trades=[e for e in r.events if e.kind=="open"];closed=[e for e in r.events if e.kind=="close"]
+            lines.append(f'{label} · {guard_label}: {adaptive5.summary(r.closed)} · входов {len(trades)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
+            if trades:
+                lines.append(f'  Итоговая цена после расходов: <10¢ {sum(e.cost<.10 for e in trades)}, 10–<27¢ {sum(.10<=e.cost<.27 for e in trades)}; медиана {statistics.median(e.cost for e in trades)*100:.2f}¢.')
+            if closed:
+                total=sum(e.stake for e in closed);shares=sum(e.stake/e.cost for e in closed)
+                lines.append(f'  Частота побед {sum(e.pnl>0 for e in closed)/len(closed):.1%}; усреднённое пороговое p по контрактам {total/shares:.1%} (не прогноз вероятности).')
+            if streak:
+                g=r.loss_streak
+                lines.append(f'  Серия убытков {g.losses}, максимум {g.max_losses}; пауза {"да" if g.stopped_day else "нет"}; отказов защитой {r.skips["пауза после 5 убытков подряд"]}.')
+            if r.skips:lines.append('  Отказы: '+', '.join(f'{k}: {v}' for k,v in r.skips.most_common(5)))
     lines.append('Раздельные PAPER-портфели; доходность не гарантируется. Реальных ордеров нет.')
     return '\n'.join(lines)
