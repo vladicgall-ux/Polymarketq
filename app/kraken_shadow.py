@@ -55,6 +55,9 @@ def _source_timestamp(raw: Any) -> float:
 class KrakenShadow:
     """Single asyncio-loop observer. Snapshot is synchronous and side-effect free."""
 
+    _subscription = SUBSCRIPTION
+    _channel = "trade"
+
     def __init__(
         self,
         *,
@@ -310,7 +313,7 @@ class KrakenShadow:
                     ) as ws:
                         self._state = "subscribing"
                         async with asyncio.timeout(self.receive_timeout_s):
-                            await ws.send(json.dumps(SUBSCRIPTION))
+                            await ws.send(json.dumps(self._subscription))
                         acked = False
                         loop = asyncio.get_running_loop()
                         last_tick_mono = loop.time()
@@ -334,8 +337,9 @@ class KrakenShadow:
                                 if (
                                     message.get("success") is True
                                     and isinstance(result, dict)
-                                    and result.get("channel") == "trade"
+                                    and result.get("channel") == self._channel
                                     and result.get("symbol") == SYMBOL
+                                    and (self._channel != "ticker" or result.get("event_trigger") == "bbo")
                                     and message.get("req_id", 1) == 1
                                 ):
                                     if not acked:

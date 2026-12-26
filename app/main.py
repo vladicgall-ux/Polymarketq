@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .chainlink_feed import ChainlinkFeed
 from .kraken_shadow import KrakenShadow
+from .kraken_bbo import KrakenBBOShadow
 from .health import Health, worker_finished
 
 from . import alt15, config, eth_bounce5, reverse5_alerts, triple5
@@ -88,6 +89,8 @@ async def main():
     ui.binance_spot_stream = spot_stream
     ui.kraken_shadow = (KrakenShadow() if config.MODE == "paper" and
                         os.getenv("PAPER_KRAKEN_SHADOW", "0").strip() == "1" else None)
+    ui.kraken_bbo = (KrakenBBOShadow() if config.MODE == "paper" and
+                     os.getenv("PAPER_KRAKEN_BBO_SHADOW", "0").strip() == "1" else None)
     ui.research15 = Research15(db.path, spot_stream.last_trade.get,
                                chainlink_tick=chainlink.research_snapshot if chainlink else None,
                                twap_tick=twap.research_snapshot if twap and twap_15_enabled else None,
@@ -114,6 +117,7 @@ async def main():
     engine = Engine(db, settings, md, PriceFeed(md.client, stream=spot_stream),
                     AdaptiveStrategy(), ui, rt, chainlink, groq=groq, eth_fast=eth_fast, eth_flow=eth_flow, twap5=twap if reference_5_enabled else None)
     engine.kraken_shadow = ui.kraken_shadow
+    engine.kraken_bbo = ui.kraken_bbo
     announce_price_source(ui, engine.chainlink)
     ui.groq = groq
     md.on_update = engine.book_updated
@@ -153,6 +157,8 @@ async def main():
             tasks.append(asyncio.create_task(ui.lab.run()))
     if ui.kraken_shadow is not None:
         tasks.append(asyncio.create_task(ui.kraken_shadow.run()))
+    if ui.kraken_bbo is not None:
+        tasks.append(asyncio.create_task(ui.kraken_bbo.run()))
     if chainlink:
         chainlink.on_update = lambda asset: engine.market_updated(asset, "chainlink")
         tasks.append(asyncio.create_task(chainlink.run()))

@@ -74,6 +74,7 @@ class Engine:
         self._next_log_cleanup = 0.0
         self._timing = TimingExperiment(db, strategy, self.confirmed)
         self.kraken_shadow = None
+        self.kraken_bbo = None
 
     def market_updated(self, asset, source="other"):
         if self._active_assets is not None and asset not in self._active_assets:
@@ -403,6 +404,15 @@ class Engine:
                     "coverage_seconds", "latest_spot_usd", "proxy_twap60_usd", "proxy_only")}
             except Exception:
                 log.exception("Kraken PAPER shadow snapshot unavailable")
+        if self.kraken_bbo is not None and asset == "BTC" and 75 <= observed-epoch < 92:
+            try:
+                v = self.kraken_bbo.snapshot(observed)
+                details["kraken_bbo"] = {key: v.get(key) for key in (
+                    "source", "price_kind", "status", "observed_at", "source_timestamp",
+                    "received_at", "coverage_seconds", "latest_spot_usd",
+                    "proxy_twap60_usd", "proxy_only")}
+            except Exception:
+                log.exception("Kraken BBO PAPER shadow snapshot unavailable")
         # Commit eligible PAPER entries before the research-only writes.
         if not blocked and book_pair_ok:
             await self.try_paper_entry(meta, snap, op, epoch, observed, cfg, previous_candidate,

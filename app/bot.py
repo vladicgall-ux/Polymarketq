@@ -162,6 +162,7 @@ class TelegramUI:
         self.twap_feed = None
         self.market_data = None
         self.kraken_shadow = None
+        self.kraken_bbo = None
         self.binance_spot_stream = None
         self.groq = None
         self.lab = None
@@ -251,6 +252,23 @@ class TelegramUI:
                              f"{10000*(spot/tick[1]-1):+.2f} б.п.; только сопоставление близких меток.")
             else:
                 lines.append("  Binance/Kraken: нет двух свежих сопоставимых цен.")
+        bbo = getattr(self, "kraken_bbo", None)
+        if bbo is None:
+            lines.append("Kraken BBO midpoint · отдельный PAPER shadow: выключено")
+        else:
+            obs = bbo.snapshot(now)
+            spot, proxy = obs.get("latest_spot_usd"), obs.get("proxy_twap60_usd")
+            counts, age, lag = obs["counts"], obs["source_age_s"], obs["transport_age_s"]
+            lines.append(f"Kraken BBO midpoint · {obs['status']} · " +
+                         (f"{spot:.2f} USD" if spot is not None else "свежей цены нет"))
+            lines.append(f"  BBO Proxy 60с: {obs['coverage_seconds']}/60 наблюдений; " +
+                         (f"{proxy:.2f} USD" if proxy is not None else "недостаточно данных") +
+                         "; без заполнения пропусков, не официальный Chainlink TWAP и не вход.")
+            lines.append("  возраст " + (f"{age*1000:.0f}мс" if age is not None else "нет") +
+                         "; доставка " + (f"{lag*1000:.0f}мс" if lag is not None else "нет") +
+                         f"; принято {counts.get('ticks_accepted',0)}; соединений {counts.get('connection_attempts',0)}; "
+                         f"разрывов {counts.get('disconnects',0)}; пропуски времени {counts.get('temporal_gaps',0)}; "
+                         f"устарело {counts.get('stale_source',0)}; ошибочных {counts.get('malformed',0)}")
         if self.market_data is not None:
             health = self.market_data.sequence_health()
             lines.append(f"Стакан WS: с seq {health['tracked']} исходов, без seq {health.get('unsequenced',0)}, "

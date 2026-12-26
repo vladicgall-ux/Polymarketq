@@ -134,6 +134,36 @@ def entry(start, samples, stake, *, kind='bounce', depth=False, audit=None, retr
         return fail('некорректный снимок')
 
 
+def fresh_protection_audit(rows, now, kind):
+    """Fixed $9 diagnostic on the same recorded fresh pair, no outcomes/portfolio.
+
+    Compare only the protection frame selection, without changing replay.
+    A snapshot not yet observed at the report cutoff cannot affect either arm.
+    """
+    counts = Counter()
+    for _, start, samples, *_ in rows:
+        if not START*1000 <= start < END*1000:
+            continue
+        available = {t: raw for t, raw in samples.items() if start+t <= now*1000}
+        pair = fresh_pair(start, available)
+        ordinary = vol5.select(sorted(available))
+        if not pair or not ordinary or pair == ordinary:
+            continue
+        counts['different_pair'] += 1
+        original, original_reason = entry(start, available, 9., kind=kind, depth=True, retry_fresh=True)
+        consistent, consistent_reason = entry(start, available, 9., kind=kind, depth=True,
+                                              retry_fresh=True, protect_on_pair=True)
+        if original is None and consistent is not None:
+            counts['old_reject_new_pass'] += 1
+        elif original is not None and consistent is None:
+            counts['old_pass_new_reject'] += 1
+        elif original is None and consistent is None and original_reason != consistent_reason:
+            counts['both_reject_different_reason'] += 1
+        else:
+            counts['same_verdict'] += 1
+    return counts
+
+
 KINDS = (
     ('BTC','Отскок','bounce',bounce5.START),
     ('BTC','Адаптивный v1','v1',bounce5.START),
@@ -215,6 +245,12 @@ def report(path,now):
         lines.append(f'\n{asset} · {label} · окон {len(eligible)} · сигналы {old["сигнал прошёл"]} · исполнимо {old["исполнение прошло"]} → {new["исполнение прошло"]} → {retry["исполнение прошло"]}')
         causes=[(k,v) for k,v in old.most_common() if not k.startswith('сигнал') and k!='исполнение прошло']
         if causes:lines.append('  После сигнала: '+', '.join(f'{k} {v}' for k,v in causes))
+        if asset=='BTC' and kind in ('protected','route'):
+            c=fresh_protection_audit(eligible,now,kind)
+            lines.append(f'  Диагностика защиты свежей пары ($9, не портфель): разных пар {c["different_pair"]}; '
+                         f'старый отказ → согласованное исполнение {c["old_reject_new_pass"]}; '
+                         f'старое исполнение → согласованный отказ {c["old_pass_new_reject"]}; '
+                         f'оба отказали, причины различны {c["both_reject_different_reason"]}; одинаковый вердикт {c["same_verdict"]}.')
         if now>=START:
             for tag,depth,retry_fresh in (('Лучший уровень',False,False),('10 уровней',True,False),('10 уровней + свежая пара',True,True)):
                 group=f'fill5audit:{asset}:{kind}'

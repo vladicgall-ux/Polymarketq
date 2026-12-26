@@ -41,7 +41,7 @@ def rows(path,now):
         result.append((asset,start,{x[3]-start:x[4] for x in group},winner,known if winner else None))
     return result
 
-def shadow_coverage(data):
+def shadow_coverage(data, key="kraken_shadow"):
     """One fixed prospective reference and confirmation per market; no P/L or outcome prediction."""
     seen=spots=proxies=valid_pairs=same_direction=0
     def number(x):
@@ -49,7 +49,7 @@ def shadow_coverage(data):
     for r,p in data:
         if p is None:continue
         a,b=(json.loads(r[2][t]) for t in p)
-        x,y=a.get("kraken_shadow"),b.get("kraken_shadow")
+        x,y=a.get(key),b.get(key)
         if not isinstance(x,dict):continue
         seen+=1
         spot=x.get("latest_spot_usd")
@@ -111,6 +111,11 @@ def report(path,now):
                              f'свежая цена {spots}, Proxy60 {proxies}; сравнимые пары {valid_pairs}, '
                              f'совпадение направления изменения спота {same_direction}/{valid_pairs}. '
                              'Только наблюдение, не сигнал или результат стратегии.')
+            seen,spots,proxies,valid_pairs,same_direction=shadow_coverage(paired, "kraken_bbo")
+            if seen:
+                lines.append(f'  Kraken BBO midpoint shadow (отдельно, уникальные окна): {seen}; '
+                             f'свежая цена {spots}, Proxy60 {proxies}; сравнимые пары {valid_pairs}, '
+                             f'совпадение направления {same_direction}/{valid_pairs}. Не официальный исход и не сигнал.')
         delay=[r[4]-r[1]/1000-300 for r in observed if r[4] is not None and r[4]>=r[1]/1000+300]
         if delay:lines.append(f'  Официальный итог записан {len(delay)}/{len(observed)}; медиана после конца окна {statistics.median(delay):.0f}с (время получения, не задержка заявки).')
         lines.append('  Воронка отдельных сигналов (фиксированные $9, без портфеля): сигнал / исполнимо по двум кадрам → по второму.')

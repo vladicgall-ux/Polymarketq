@@ -53,6 +53,7 @@ def test_forward_reports_do_not_change_db(tmp_path,monkeypatch):
     out=fill5audit.report(db.path,fill5audit.START+550)
     assert 'сигналы 3 · исполнимо 0 → 3' in out
     assert '10 уровней: 1/1 побед' in out
+    assert 'Диагностика защиты свежей пары ($9, не портфель)' in out
     assert db.state()==before and not db.open_trades()
     monkeypatch.setattr(config,'TOKEN','123:test-only')
     monkeypatch.setattr('time.time',lambda:fill5audit.START+550)
@@ -92,3 +93,24 @@ def test_fresh_pair_can_use_only_a_later_fresh_book_not_future_or_cherrypicked_p
     samples[81000]=json.dumps(bad)
     assert fill5audit.fresh_pair(start,samples)==(75000,81000)
     assert fill5audit.entry(start,samples,9,kind='bounce',depth=True,retry_fresh=True)[0] is None
+
+
+@pytest.mark.parametrize('bad,good,expected',[(.58,.565,'old_reject_new_pass'),(.56,.575,'old_pass_new_reject')])
+def test_fresh_protection_audit_uses_selected_pair_and_asof(bad,good,expected):
+    start=fill5audit.START*1000
+    def frame(up,dn,seen):
+        return json.dumps(dict(vol5=['normal','up'],up_asks=[[up,100]],down_asks=[[dn,100]],
+                               book_seen_ms={'up':seen,'down':seen},fee_schedule=[.05,1]))
+    samples={75000:frame(.45,.56,start+75000),80000:frame(1.01-bad,bad,start+75000),
+             85000:frame(1.01-good,good,start+85000)}
+    rows=[('BTC',start,samples,'down',fill5audit.START+310)]
+    baseline=fill5audit.entry(start,samples,9.,kind='protected',depth=True,retry_fresh=True)
+    snapshot=samples.copy()
+    assert fill5audit.fresh_pair(start,samples)==(75000,85000)
+    assert not fill5audit.fresh_protection_audit(rows,fill5audit.START+84,'protected')
+    counts=fill5audit.fresh_protection_audit(rows,fill5audit.START+85,'protected')
+    assert counts['different_pair']==1 and counts[expected]==1
+    assert counts==fill5audit.fresh_protection_audit([('BTC',start,samples,'up',fill5audit.START+360)],
+                                                   fill5audit.START+85,'protected')
+    assert samples==snapshot
+    assert fill5audit.entry(start,samples,9.,kind='protected',depth=True,retry_fresh=True)==baseline
