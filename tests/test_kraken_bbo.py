@@ -133,3 +133,44 @@ def test_main_wires_flag_and_default_off(tmp_path,monkeypatch):
         assert ui.kraken_bbo is None and len(constructed)==1
     monkeypatch.setattr(TelegramUI,'run',disabled)
     asyncio.run(main.main())
+
+
+def test_quote_state60_is_separate_and_receive_causal():
+    s=KrakenBBOShadow()
+    # True BBO updates every two seconds. A quote-state estimate uses only
+    # bounded recent known prices while strict sample coverage stays <60.
+    for i in range(-2,61,2):
+        s.ingest(quote(1000+i-.1,100,102),1000+i)
+    v=s.snapshot(1060.)
+    assert v['coverage_seconds']<60 and v['proxy_twap60_usd'] is None
+    assert v['state_coverage_s']==60 and v['state_twap60_usd']==pytest.approx(101.)
+    assert v['proxy_only']
+    # As-of time before the last received tick must not look into future data.
+    assert s.snapshot(1059.)['state_twap60_usd'] is None
+    s.reset()
+    assert s.snapshot(1060.)['state_twap60_usd'] is None
+
+
+def test_quote_state_never_spans_gap_or_stale_quote():
+    s=KrakenBBOShadow()
+    for i in range(0,61):
+        if i not in (20,21,22,23):
+            s.ingest(quote(1000+i-.1),1000+i)
+    v=s.snapshot(1060.)
+    assert v['state_coverage_s']<60 and v['state_twap60_usd'] is None
+    assert s.snapshot(1065.)['state_twap60_usd'] is None
+
+
+def test_quote_state_uses_receive_time_and_age_not_retroactive_timestamps():
+    s=KrakenBBOShadow()
+    # A two-second delayed quote only becomes available on receipt.
+    for i in range(-1,60):
+        s.ingest(quote(1000+i-2.,100,102),1000+i)
+    v=s.snapshot(1060.)
+    assert v['state_twap60_usd']==pytest.approx(101.)
+    # An arrival with a lag close to 3s has much less than a second of valid
+    # remaining state lifetime, so gaps remain instead of imputing seconds.
+    s=KrakenBBOShadow()
+    for i in range(-1,60):
+        s.ingest(quote(1000+i-2.9),1000+i)
+    assert s.snapshot(1060.)['state_twap60_usd'] is None

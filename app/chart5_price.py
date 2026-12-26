@@ -99,4 +99,6 @@ def report(path,now):
             tm=datetime.fromtimestamp(e.stamp/1000,vol5.LOCAL).strftime('%d.%m %H:%M:%S')
             lines.append(f'  {tm} {e.side.upper()} · {"вход" if e.kind=="open" else f"итог ${e.pnl:+.2f}"} · ставка ${e.stake:.2f} · цена {e.cost*100:.2f}¢')
     lines.append('Окна принимаются.' if now<END else 'Новые входы завершены; ожидание официальных исходов.')
+    from . import stress5
+    lines.append(stress5.report(path,now))
     return '\n'.join(lines+['Только журнал, независимые виртуальные портфели. Реальных ордеров нет.'])

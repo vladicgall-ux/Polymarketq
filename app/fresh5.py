@@ -116,6 +116,21 @@ def report(path,now):
                 lines.append(f'  Kraken BBO midpoint shadow (отдельно, уникальные окна): {seen}; '
                              f'свежая цена {spots}, Proxy60 {proxies}; сравнимые пары {valid_pairs}, '
                              f'совпадение направления {same_direction}/{valid_pairs}. Не официальный исход и не сигнал.')
+            # New independent diagnostic denominator: only records actually
+            # carrying the new method marker. Old records are not failures.
+            state_seen=state_full=strict_full=0
+            for r,p in paired:
+                if p is None:continue
+                try:
+                    obs=json.loads(r[2][p[0]]).get("kraken_bbo")
+                    if not isinstance(obs,dict) or obs.get("state_method")!="receive_clock_bbo_state_max_age_3s":continue
+                    state_seen+=1
+                    state=obs.get("state_twap60_usd");strict=obs.get("proxy_twap60_usd")
+                    state_full+=int(obs.get("state_coverage_s")==60 and type(state) in (float,int) and math.isfinite(state) and state>0)
+                    strict_full+=int(obs.get("coverage_seconds")==60 and type(strict) in (float,int) and math.isfinite(strict) and strict>0)
+                except (ValueError,TypeError,KeyError,AttributeError):continue
+            if state_seen:
+                lines.append(f'  BBO новый метод · окон {state_seen}; 60 наблюдаемых секунд {strict_full}; условный proxy состояния по времени получения ≤3с {state_full}. Это не подмена Chainlink.')
         delay=[r[4]-r[1]/1000-300 for r in observed if r[4] is not None and r[4]>=r[1]/1000+300]
         if delay:lines.append(f'  Официальный итог записан {len(delay)}/{len(observed)}; медиана после конца окна {statistics.median(delay):.0f}с (время получения, не задержка заявки).')
         lines.append('  Воронка отдельных сигналов (фиксированные $9, без портфеля): сигнал / исполнимо по двум кадрам → по второму.')

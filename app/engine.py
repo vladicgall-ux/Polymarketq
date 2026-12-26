@@ -9,7 +9,7 @@ import math
 import time
 from dataclasses import dataclass
 
-from . import adaptive5, chart5, config, eth_bounce5, risk, vol5, fresh5
+from . import protection_fix5, adaptive5, chart5, config, eth_bounce5, risk, vol5, fresh5
 from .calibration import comparison_report
 from .execution import simulate_buy
 from .feeds import sigma_per_sec, window_open
@@ -410,7 +410,7 @@ class Engine:
                 details["kraken_bbo"] = {key: v.get(key) for key in (
                     "source", "price_kind", "status", "observed_at", "source_timestamp",
                     "received_at", "coverage_seconds", "latest_spot_usd",
-                    "proxy_twap60_usd", "proxy_only")}
+                    "proxy_twap60_usd", "proxy_only", "state_coverage_s", "state_twap60_usd", "state_method")}
             except Exception:
                 log.exception("Kraken BBO PAPER shadow snapshot unavailable")
         # Commit eligible PAPER entries before the research-only writes.
@@ -424,7 +424,7 @@ class Engine:
                 and meta.get("resolution_source") == f"https://data.chain.link/streams/{asset.lower()}-usd-twap-60s-streams"
                 and getattr(self.feed, "uses_binance", lambda _: False)(asset)):
             details["vol5_signal"] = vol5.signal(kl, epoch)
-            if ((asset == "BTC" and adaptive5.START <= epoch < adaptive5.END)
+            if ((asset == "BTC" and (adaptive5.START <= epoch < adaptive5.END or protection_fix5.enrolled(epoch)))
                     or (asset == "ETH" and eth_bounce5.START <= epoch < eth_bounce5.END)):
                 details["adaptive5_signal"] = adaptive5.features(kl, epoch)
             if chart5.START <= epoch < chart5.END:

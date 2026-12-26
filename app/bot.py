@@ -264,6 +264,10 @@ class TelegramUI:
             lines.append(f"  BBO Proxy 60с: {obs['coverage_seconds']}/60 наблюдений; " +
                          (f"{proxy:.2f} USD" if proxy is not None else "недостаточно данных") +
                          "; без заполнения пропусков, не официальный Chainlink TWAP и не вход.")
+            state_proxy=obs.get("state_twap60_usd")
+            lines.append(f"  BBO Proxy состояния (новая метрика): {obs.get('state_coverage_s',0.):.1f}/60.0с; " +
+                         (f"{state_proxy:.2f} USD" if state_proxy is not None else "недостаточно данных") +
+                         "; время получения и удержание котировки максимум до 3с возраста, не 60 реальных обновлений и не Chainlink.")
             lines.append("  возраст " + (f"{age*1000:.0f}мс" if age is not None else "нет") +
                          "; доставка " + (f"{lag*1000:.0f}мс" if lag is not None else "нет") +
                          f"; принято {counts.get('ticks_accepted',0)}; соединений {counts.get('connection_attempts',0)}; "

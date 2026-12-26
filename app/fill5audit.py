@@ -262,5 +262,9 @@ def report(path,now):
                 if audit is not None: lines.append('    '+retirement.recent(audit,now))
                 lines.append(f'    Занято предыдущей: {r.skips["предыдущая позиция не рассчитана"]} · дневной лимит: {r.skips["дневной лимит потери/отдачи пика"]}.')
     if now<START:lines.append('Forward ещё не начался.')
+    # New prospective pair-correction is a separate comparison; never rewrite
+    # or merge old published portfolio balances.
+    from . import protection_fix5
+    lines.append(protection_fix5.report(path,now))
     lines.append('Не складывать портфели. Реальных ордеров нет. Доступная глубина не гарантирует реального исполнения.')
     return '\n'.join(lines)
