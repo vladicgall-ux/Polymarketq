@@ -4,7 +4,7 @@ import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from app import config, reportall, fresh5, protected_resume5
+from app import config, reportall, fresh5, protected_resume5, fast_chart5
 from app.bot import TelegramUI, COMMANDS
 from app.db import DB
 from app.runtime import Runtime
@@ -33,6 +33,8 @@ def test_collect_is_existing_reports_with_same_cutoff_and_no_state_change(tmp_pa
         expected_body = module.report(db.path, now)
         if name == "bounce5":
             expected_body += "\n\n" + protected_resume5.report(db.path, now)
+        if name == "chart5":
+            expected_body += "\n\n" + fast_chart5.report(db.path, now)
         assert body == expected_body
         assert 'Раздел недоступен: ошибка расчёта.' not in body
     with sqlite3.connect(db.path) as conn:

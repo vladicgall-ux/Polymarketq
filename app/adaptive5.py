@@ -72,18 +72,20 @@ def classify(feat):
         return None, 'нет новых признаков'
 
 
-def entry(start, samples, stake, *, classifier=classify):
-    pair = vol5.select(sorted(samples))
+def entry(start, samples, stake, *, classifier=classify, selected_pair=None, confirmation_ms=5000):
+    pair = selected_pair if selected_pair is not None else vol5.select(sorted(samples))
     if not pair:
         return None, 'нет пары снимков'
     t,u = pair
+    if u-t < confirmation_ms:
+        return None, 'нет пары снимков'
     try:
         first, second = json.loads(samples[t]), json.loads(samples[u])
         side, reason = classifier(first.get('adaptive5'))
         if side is None:
             return None, reason
         a = vol5._frame(first, start+t)
-        b = vol5._frame(second, start+u, start+t+5000)
+        b = vol5._frame(second, start+u, start+t+confirmation_ms)
         fee = first.get('fee_schedule')
         if not a or not b or not fee or fee != second.get('fee_schedule'):
             return None, 'стаканы или комиссия'

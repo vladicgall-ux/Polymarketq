@@ -9,7 +9,7 @@ import math
 import time
 from dataclasses import dataclass
 
-from . import protected_resume5, protection_fix5, adaptive5, chart5, config, eth_bounce5, risk, vol5, fresh5
+from . import protected_resume5, protection_fix5, adaptive5, chart5, config, eth_bounce5, risk, vol5, fresh5, fast_chart5
 from .calibration import comparison_report
 from .execution import simulate_buy
 from .feeds import sigma_per_sec, window_open
@@ -420,7 +420,8 @@ class Engine:
 
         if (asset in ("BTC", "ETH") and 75 <= observed-epoch < 80
                 and ((slug, 15) not in self._timing.samples or
-                     (fresh5.START <= epoch < fresh5.END and (slug, int(observed-epoch)) not in self._timing.fresh5_samples))
+                     ((fresh5.START <= epoch < fresh5.END or fast_chart5.enrolled(epoch, asset))
+                      and (slug, int(observed-epoch)) not in self._timing.fresh5_samples))
                 and meta.get("resolution_source") == f"https://data.chain.link/streams/{asset.lower()}-usd-twap-60s-streams"
                 and getattr(self.feed, "uses_binance", lambda _: False)(asset)):
             details["vol5_signal"] = vol5.signal(kl, epoch)

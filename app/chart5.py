@@ -73,18 +73,19 @@ def entry(start,samples,stake):
     return fill(start,samples,stake,lambda _:classify(f))
 
 
+def control_signal(f):
+    try:
+        if f['state']=='high': return None,'высокая волатильность'
+        c=f['body1']
+        if not math.isfinite(c) or c==0: return None,'нет направления'
+        return ('down' if c>0 else 'up'),'разворот контроль'
+    except (KeyError,TypeError,ValueError):
+        return None,'нет признаков графика 5m'
+
+
 def control(start,samples,stake):
     # Existing reversal signal, with the same book checks, confirmation and cost.
-    def classifier(_):
-        f = feature_for(samples,start,(start+300000)//1000)
-        try:
-            if f['state']=='high': return None,'высокая волатильность'
-            c=f['body1']
-            if not math.isfinite(c) or c==0: return None,'нет направления'
-            return ('down' if c>0 else 'up'),'разворот контроль'
-        except (KeyError,TypeError,ValueError):
-            return None,'нет признаков графика 5m'
-    return fill(start,samples,stake,classifier)
+    return fill(start,samples,stake,lambda _:control_signal(feature_for(samples,start,(start+300000)//1000)))
 
 
 def fill(start,samples,stake,classifier):

@@ -9,7 +9,7 @@ import html
 import logging
 from datetime import datetime
 
-from . import adaptive5, bounce5, chart5, chart5_price, combined5, diagnostics5, eth_bounce5, fill5audit, fresh5, mirror5, mirror5wide, protected_resume5, triple5, vol5
+from . import adaptive5, bounce5, chart5, chart5_price, combined5, diagnostics5, eth_bounce5, fill5audit, fresh5, mirror5, mirror5wide, protected_resume5, triple5, vol5, fast_chart5
 
 log = logging.getLogger(__name__)
 
@@ -45,6 +45,12 @@ def collect(path, now):
                 except Exception:
                     log.exception("PAPER protected resume report failed")
                     body += "\n\nПовтор защищённого разворота недоступен: ошибка расчёта."
+            if name == "chart5":
+                try:
+                    body += "\n\n" + fast_chart5.report(path, now)
+                except Exception:
+                    log.exception("PAPER fast confirmation report failed")
+                    body += "\n\nБыстрое подтверждение недоступно: ошибка расчёта."
             if not isinstance(body, str) or not body.strip():
                 raise ValueError("empty report")
         except Exception:
