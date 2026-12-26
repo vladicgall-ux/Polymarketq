@@ -9,7 +9,7 @@ import html
 import logging
 from datetime import datetime
 
-from . import adaptive5, bounce5, chart5, chart5_price, combined5, diagnostics5, eth_bounce5, fill5audit, fresh5, mirror5, mirror5wide, triple5, vol5
+from . import adaptive5, bounce5, chart5, chart5_price, combined5, diagnostics5, eth_bounce5, fill5audit, fresh5, mirror5, mirror5wide, protected_resume5, triple5, vol5
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +28,7 @@ REPORTS = (
     ("diagnostics5", diagnostics5),
     ("triple5", triple5),
     ("chart5price", chart5_price),
+    ("protectedresume5", protected_resume5),
 )
 
 
