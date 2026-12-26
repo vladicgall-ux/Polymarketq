@@ -23,6 +23,8 @@ class OrderBookStream:
         self.ask_source_ms = {}
         self.bid_source_ms = {}
         self.sequence = {}  # per outcome, shared by bid and ask deltas
+        self._ask_order = {}  # immutable ordered levels, invalidated on content changes
+        self._bid_top = {}    # immutable top ten, separate from timestamps
         self.resync = {}  # outcome -> monotonic time when invalidated
         self.sequence_counts = {"gap": 0, "duplicate": 0, "recovered": 0}
         self.last_used = time.monotonic()
@@ -30,8 +32,28 @@ class OrderBookStream:
 
     def asks(self, token):
         if token in self.books and time.monotonic() - self.updated_at[token] <= 12:
-            return sorted((price, size) for price, size in self.books[token].items() if 0 < price < 1)
+            return list(self._ordered_asks(token))
         return None
+
+    def _ordered_asks(self, token):
+        if token not in self._ask_order:
+            self._ask_order[token] = tuple(sorted((price,size) for price,size in self.books[token].items() if 0 < price < 1))
+        return self._ask_order[token]
+
+    def top_asks(self, token, count=12):
+        # Caller separately verifies its stricter frame age. The book itself
+        # only contains positive sizes; return a copy to preserve isolation.
+        if token not in self.books:
+            return []
+        return list(self._ordered_asks(token)[:count])
+
+    def top_bids(self, token):
+        if token not in self.bids:
+            return None
+        if token not in self._bid_top:
+            self._bid_top[token] = tuple(sorted(self.bids[token].items(),reverse=True)[:10])
+        return list(self._bid_top[token])
+
 
     @staticmethod
     def level(entry):
@@ -60,7 +82,8 @@ class OrderBookStream:
 
     def _invalidate(self, token):
         for mapping in (self.books, self.bids, self.updated_at, self.bid_updated_at,
-                        self.ask_source_ms, self.bid_source_ms, self.sequence):
+                        self.ask_source_ms, self.bid_source_ms, self.sequence,
+                        self._ask_order, self._bid_top):
             mapping.pop(token, None)
         if token not in self.resync:
             self.resync[token] = time.monotonic()
@@ -104,6 +127,10 @@ class OrderBookStream:
                     if self._invalidate(token):requests.add(token)
                     changed=True
                     continue
+                if self.books.get(token) != asks:
+                    self._ask_order.pop(token,None)
+                if self.bids.get(token) != bids or "bids" not in event:
+                    self._bid_top.pop(token,None)
                 self.books[token] = asks
                 self.updated_at[token] = time.monotonic()
                 self.ask_source_ms[token] = source
@@ -168,7 +195,10 @@ class OrderBookStream:
                         self.sequence[token] = position
                     times[token] = time.monotonic()
                     stamps[token] = source
-                    changed = changed or book.get(price, 0) != size
+                    content_changed = book.get(price, 0) != size
+                    if content_changed:
+                        (self._ask_order if side=="SELL" else self._bid_top).pop(token,None)
+                    changed = changed or content_changed
                     if size:
                         book[price] = size
                     else:
@@ -224,6 +254,8 @@ class OrderBookStream:
                 self.bid_source_ms.clear()
                 self.sequence.clear()
                 self.resync.clear()
+                self._ask_order.clear()
+                self._bid_top.clear()
             if time.monotonic() - self.last_used >= 120:
                 return
             await asyncio.sleep(delay)

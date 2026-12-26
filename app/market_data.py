@@ -396,7 +396,8 @@ class MarketData:
             bid_source=self._seen(now_ms,getattr(stream,"bid_source_ms",{}).get(token))
             if (bids is not None and bid_at is not None and 0 <= now_mono-bid_at <= 2
                     and bid_source is not None and 0 <= now_ms-bid_source <= 2000):
-                self._bid_snapshot[token]=(min(bid_source,int(now_ms-(now_mono-bid_at)*1000)),sorted(bids.items(),reverse=True)[:10])
+                top_bids = stream.top_bids(token) if hasattr(stream,"top_bids") else sorted(bids.items(),reverse=True)[:10]
+                self._bid_snapshot[token]=(min(bid_source,int(now_ms-(now_mono-bid_at)*1000)),top_bids)
             else:
                 self._bid_snapshot.pop(token,None)
             return asks
@@ -448,7 +449,8 @@ class MarketData:
         now = time.monotonic()
         # Do not reuse stale cached books as a fresh update for the other outcome.
         return {token: (stream.updated_at[token],
-                        nsmallest(12, ((p, size) for p, size in levels.items() if 0 < p < 1 and size > 0)))
+                        (stream.top_asks(token,12) if hasattr(stream,"top_asks") else
+                         nsmallest(12, ((p, size) for p, size in levels.items() if 0 < p < 1 and size > 0))))
                 for token, levels in stream.books.items() if now - stream.updated_at[token] <= .15}
 
     def sequence_health(self):
