@@ -223,6 +223,19 @@ class TelegramUI:
             fresh = ", ".join(f"{a} {age:.2f}с" for a, age in sorted(health["fresh"].items())) or "нет"
             lines.append(f"{title}: {health['state']} · свежие: {fresh} · обновлений с запуска {health['count']} · "
                          f"переподключений {health['reconnects']}; последняя ошибка {health['last_error'] or 'нет'}")
+        proxy60 = getattr(getattr(self,"binance_spot_stream",None),"proxy60",None)
+        if proxy60 is None:
+            lines.append("Binance Proxy60 BTC/ETH · выключено")
+        else:
+            for asset in ("BTC","ETH"):
+                d = proxy60.health(asset,now); c=d['counts']
+                lines.append(f"Binance {asset}/USDT Proxy60 · покрытие {d['coverage']}/60, фактических секунд {d['actual']}/60; "
+                             f"возраст {d['age_ms']}мс, доставка {d['transport_ms']}мс; принято {c.get('accepted',0)}, "
+                             f"отброшено {c.get('stale_invalid_or_duplicate',0)+c.get('invalid',0)+c.get('unordered',0)}, "
+                             f"из них несвежие/будущие {c.get('stale_or_future',0)}, дубликаты ID {c.get('duplicate_id',0)}, нарушенный порядок {c.get('source_order',0)}, неверные {c.get('invalid_trade',0)}; "
+                             f"разрывы ID {c.get('sequence_gap',0)}, сбросы {c.get('stream_reset',0)}, ошибки {c.get('internal_error',0)+c.get('snapshot_error',0)}.")
+            lines.append(f"Некорректные сообщения aggTrade: {proxy60.parse_errors} (все символы, без отнесения к конкретному активу).")
+            lines.append("Proxy60 — среднее закрытых 1с цен USDT, удержание только до 3с; не официальный USD Chainlink и не расчёт рынка.")
         shadow = getattr(self, "kraken_shadow", None)
         if shadow is None:
             lines.append("Kraken BTC/USD · независимое наблюдение: выключено")

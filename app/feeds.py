@@ -12,6 +12,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from .price_math import sigma_for_closed
+from .binance_proxy60 import Proxy60
 
 SYMBOLS = {"BTC": ("BTCUSDT", "BTC-USD"), "ETH": ("ETHUSDT", "ETH-USD"), "SOL": ("SOLUSDT", "SOL-USD"),
            "XRP": ("XRPUSDT", "XRP-USD"), "DOGE": ("DOGEUSDT", "DOGE-USD")}
@@ -24,7 +25,8 @@ log = logging.getLogger(__name__)
 
 
 class BinanceCandles:
-    def __init__(self, on_update=None):
+    def __init__(self, on_update=None, *, proxy60_enabled=False):
+        self.proxy60 = Proxy60() if proxy60_enabled else None
         self.candles = {}
         self.last_trade = {}
         # Last trade, signed base volume and total per second, independent of tick rate.
@@ -149,17 +151,20 @@ class BinanceCandles:
     def ingest_trade(self, message):
         event = message.get("data") if isinstance(message, dict) else None
         if not isinstance(event, dict):
+            if self.proxy60 is not None:self.proxy60.parse_errors += 1
             return
         try:
             if (event["e"] != "aggTrade" or type(event["T"]) is not int
                     or type(event["a"]) is not int or type(event["m"]) is not bool
                     or isinstance(event["p"], bool) or isinstance(event["q"], bool)):
+                if self.proxy60 is not None:self.proxy60.parse_errors += 1
                 return
             asset = BINANCE_ASSETS[event["s"]]
             stamp = event["T"] / 1000
             index = event["a"]
             price, qty = float(event["p"]), float(event["q"])
         except (KeyError, TypeError, ValueError, OverflowError):
+            if self.proxy60 is not None:self.proxy60.parse_errors += 1
             return
         now = time.time()
         previous = self.last_trade.get(asset)
@@ -168,9 +173,21 @@ class BinanceCandles:
         if (not math.isfinite(price) or price <= 0 or not math.isfinite(qty) or qty <= 0
                 or index < 0 or stamp <= 0 or not 0 <= now-stamp <= 2
                 or index <= self._agg_id.get(asset, -1) or (previous and stamp < previous[0])):
+            if self.proxy60 is not None:
+                self.proxy60.reject(asset,"stale_invalid_or_duplicate")
+                if not 0 <= now-stamp <= 2:self.proxy60.reject(asset,"stale_or_future")
+                elif index <= self._agg_id.get(asset,-1):self.proxy60.reject(asset,"duplicate_id")
+                elif previous and stamp < previous[0]:self.proxy60.reject(asset,"source_order")
+                else:self.proxy60.reject(asset,"invalid_trade")
             return
         self._agg_id[asset] = index
         self.last_trade[asset] = (stamp, price)
+        if self.proxy60 is not None and asset in self.proxy60.rows:
+            try:
+                self.proxy60.ingest(asset,stamp,now,price,index)
+            except Exception:
+                self.proxy60.reset(asset,"internal_error")
+                log.exception("Binance Proxy60 observation failed: %s",asset)
         rows = self._flow.get(asset)
         if rows is not None:
             signed = -qty if event["m"] else qty
@@ -202,6 +219,8 @@ class BinanceCandles:
         return (math.log(ticks[-1][1]/ticks[0][1]), sum(t[2] for t in ticks[1:])/volume)
 
     def _clear_trades(self):
+        if self.proxy60 is not None:
+            self.proxy60.reset(reason="stream_reset")
         self.last_trade.clear()
         self._agg_id.clear()
         for rows in self._flow.values():

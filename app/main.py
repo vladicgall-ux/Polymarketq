@@ -84,7 +84,8 @@ async def main():
     ui.chainlink_explicitly_disabled = not chainlink_enabled
     if not chainlink_enabled:
         logging.info("Optional Chainlink subscriptions disabled: PAPER_CHAINLINK_ENABLED=0; official outcome rules unchanged")
-    spot_stream = BinanceCandles()
+    spot_stream = BinanceCandles(proxy60_enabled=config.MODE == "paper" and os.getenv("PAPER_BINANCE_PROXY60", "1").strip() == "1")
+    logging.info("Binance Proxy60 PAPER observation: %s", "enabled BTC/ETH" if spot_stream.proxy60 else "disabled")
     # Independent public read-only diagnostics: never feed order or settlement logic.
     ui.binance_spot_stream = spot_stream
     ui.kraken_shadow = (KrakenShadow() if config.MODE == "paper" and

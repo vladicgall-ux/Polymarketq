@@ -9,7 +9,7 @@ import math
 import time
 from dataclasses import dataclass
 
-from . import protected_resume5, protection_fix5, adaptive5, chart5, config, eth_bounce5, risk, loss_guard5, vol5, fresh5, fast_chart5, bid_quality5, eth_chart_relax5, btc_fresh_reversal5, paired_chart5
+from . import protected_resume5, protection_fix5, adaptive5, chart5, config, eth_bounce5, risk, loss_guard5, vol5, fresh5, fast_chart5, bid_quality5, eth_chart_relax5, btc_fresh_reversal5, paired_chart5, proxy_chart5
 from .calibration import comparison_report
 from .execution import simulate_buy, valid_fee_schedule
 from .feeds import sigma_per_sec, window_open
@@ -442,6 +442,18 @@ class Engine:
                     "proxy_twap60_usd", "proxy_only", "state_coverage_s", "state_twap60_usd", "state_method")}
             except Exception:
                 log.exception("Kraken BBO PAPER shadow snapshot unavailable")
+        # Only the existing sparse sample, no extra write or network request.
+        # Calculate before any await so observation never consumes a future tick.
+        if (proxy_chart5.enrolled(epoch, asset) and 75 <= observed-epoch < 92
+                and (slug,int((observed-epoch)//5)) not in self._timing.samples
+                and meta.get("resolution_source") == f"https://data.chain.link/streams/{asset.lower()}-usd-twap-60s-streams"):
+            proxy = getattr(getattr(self.feed,"stream",None),"proxy60",None)
+            if proxy is not None:
+                try:
+                    details["binance_proxy60"] = proxy.snapshot(asset,epoch,observed)
+                except Exception:
+                    proxy.reject(asset,"snapshot_error")
+                    log.exception("Binance Proxy60 snapshot failed: %s",asset)
         # Commit eligible PAPER entries before the research-only writes.
         if not blocked and book_pair_ok:
             await self.try_paper_entry(meta, snap, op, epoch, observed, cfg, previous_candidate,
@@ -459,7 +471,7 @@ class Engine:
                 details["adaptive5_signal"] = adaptive5.features(kl, epoch)
             if (chart5.START <= epoch < chart5.END or bid_quality5.enrolled(epoch, asset)
                     or fast_chart5.enrolled(epoch, asset) or eth_chart_relax5.enrolled(epoch,asset)
-                    or btc_fresh_reversal5.enrolled(epoch,asset) or paired_chart5.enrolled(epoch,asset)):
+                    or btc_fresh_reversal5.enrolled(epoch,asset) or paired_chart5.enrolled(epoch,asset) or proxy_chart5.enrolled(epoch,asset)):
                 details["chart5_signal"] = chart5.features(kl, epoch)
 
         if asset == "ETH" and self.eth_flow is not None:
