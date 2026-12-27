@@ -33,6 +33,8 @@ GALLYAM_CONNECT_BOT_ID = 9031730371
 MODE = os.getenv("TRADING_MODE", "paper").strip().lower()
 START_BALANCE = _float("PAPER_START_BALANCE", 300.0)
 POLL_SECONDS = max(2, _int("POLL_SECONDS", 2))
+# PAPER-only, cache-ready 50ms coalescing inside the observed entry window.
+PAPER_FAST_ENTRY_CADENCE = os.getenv("PAPER_FAST_ENTRY_CADENCE", "1").strip() == "1"
 # DATA_DIR is injected by Bothost and set in our Docker image. An explicit
 # DB_PATH stays authoritative, except the old template value meant as a default.
 data_dir = os.getenv("DATA_DIR", "").strip()

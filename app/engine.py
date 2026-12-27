@@ -22,6 +22,9 @@ from .trade_card import outcome_ru, render_trade_card
 log = logging.getLogger("engine")
 PROBE_BUCKETS = (60, 150, 210)
 EVENT_INTERVAL = 0.10
+ENTRY_EVENT_INTERVAL = 0.05
+ENTRY_WINDOW_START = 70
+ENTRY_WINDOW_END = 95
 VOID_AFTER = 3600  # если рынок не разрешился за час — ставка возвращается
 
 
@@ -111,6 +114,25 @@ class Engine:
             if mapping:
                 self.latency.add_frame(asset, stamp, mapping)
 
+    def event_interval(self, now):
+        """Use a shorter PAPER coalescing floor only near sampled entries.
+
+        Require all active assets to have warm spot and book paths: never
+        accelerate the periodic poll, or intentionally drive fallback REST.
+        Freshness is still checked independently at actual dispatch.
+        """
+        phase = now - window_epoch(now)
+        assets = self._active_assets
+        if (not config.PAPER_FAST_ENTRY_CADENCE or not assets
+                or not assets <= {"BTC", "ETH"}
+                or not ENTRY_WINDOW_START <= phase < ENTRY_WINDOW_END):
+            return EVENT_INTERVAL
+        book_ready = getattr(self.md, "fast_path_ready", None)
+        spot_ready = getattr(getattr(self, "feed", None), "fast_path_ready", None)
+        if book_ready and spot_ready and all(book_ready(a) and spot_ready(a, now) for a in assets):
+            return ENTRY_EVENT_INTERVAL
+        return EVENT_INTERVAL
+
     async def run(self):
         self._fast_mode = True
         next_full_cycle = 0.0
@@ -140,7 +162,8 @@ class Engine:
             except Exception as e:  # noqa: BLE001
                 log.exception("Ошибка цикла")
                 self.rt.last_error, self.rt.last_error_ts = f"{type(e).__name__}: {e}", time.time()
-            await asyncio.sleep(max(0, EVENT_INTERVAL - (time.monotonic() - started)))
+            interval = self.event_interval(time.time())
+            await asyncio.sleep(max(0, interval - (time.monotonic() - started)))
             try:
                 async with asyncio.timeout(max(0, next_full_cycle - time.monotonic())):
                     await self._updates.wait()
@@ -252,6 +275,9 @@ class Engine:
                 self.latency.observe(asset, "queue_first", (dispatch-event.first_at)*1000)
                 self.latency.observe(asset, "queue_first_"+event.first_source, (dispatch-event.first_at)*1000)
                 self.latency.observe(asset, "queue_latest", (dispatch-event.latest_at)*1000)
+                if asset in ("BTC", "ETH") and ENTRY_WINDOW_START <= now-epoch < ENTRY_WINDOW_END:
+                    self.latency.observe(asset, "queue_first_entry_window", (dispatch-event.first_at)*1000)
+                    self.latency.observe(asset, "queue_latest_entry_window", (dispatch-event.latest_at)*1000)
             if self._fast_mode and received is None and dispatch - self._last_market_event.get(asset, -100) < 2:
                 return
             actual_now = now if cycle_started is None else now+max(0., dispatch-cycle_started)

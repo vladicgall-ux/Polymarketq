@@ -1032,3 +1032,80 @@ def test_stale_first_book_after_slow_second_is_not_paper_entry(tmp_path):
         assert observed-MixedBook.seen["U"]<1000
         assert conn.execute("select count(*) from timing_entries").fetchone()[0]==0
     assert "стаканы" in eng.rt.skip["BTC"]
+
+
+def test_entry_cadence_window_requires_both_warm_sources_and_active_assets(tmp_path, monkeypatch):
+    from app.engine import EVENT_INTERVAL, ENTRY_EVENT_INTERVAL
+    db = DB(tmp_path/'cadence.db', 300)
+    eng = Engine(db, Settings(db), FakeMD(), FakeFeed(), AdaptiveStrategy(), Notes(), Runtime())
+    monkeypatch.setattr(config, 'PAPER_FAST_ENTRY_CADENCE', True)
+    eng._active_assets = frozenset({'BTC','ETH'})
+    ready = {'BTC':True,'ETH':True}
+    eng.md.fast_path_ready = lambda a: ready[a]
+    eng.feed.fast_path_ready = lambda a, now: ready[a]
+    assert eng.event_interval(EPOCH + 69.99) == EVENT_INTERVAL
+    assert eng.event_interval(EPOCH + 70) == ENTRY_EVENT_INTERVAL
+    assert eng.event_interval(EPOCH + 94.99) == ENTRY_EVENT_INTERVAL
+    assert eng.event_interval(EPOCH + 95) == EVENT_INTERVAL
+    ready['ETH'] = False
+    assert eng.event_interval(EPOCH + 75) == EVENT_INTERVAL
+    ready['ETH'] = True
+    eng.feed.fast_path_ready = lambda a, now: a == 'BTC'
+    assert eng.event_interval(EPOCH + 75) == EVENT_INTERVAL
+    eng._active_assets = frozenset({'BTC'})
+    assert eng.event_interval(EPOCH + 75) == ENTRY_EVENT_INTERVAL
+    eng._active_assets = frozenset({'SOL'})
+    assert eng.event_interval(EPOCH + 75) == EVENT_INTERVAL
+    eng._active_assets = frozenset({'BTC'})
+    monkeypatch.setattr(config, 'PAPER_FAST_ENTRY_CADENCE', False)
+    assert eng.event_interval(EPOCH + 75) == EVENT_INTERVAL
+
+
+def test_pricefeed_entry_cadence_readiness_requires_current_proven_binance_minute():
+    from app.feeds import PriceFeed, BinanceCandles
+    stream = BinanceCandles(); feed = PriceFeed(None, stream=stream)
+    now = EPOCH + 75; minute = EPOCH + 60
+    history = [{'t':minute-i*60,'o':100.,'c':100.} for i in range(11,0,-1)]
+    feed._cache['BTC'] = (now, history, True)
+    stream.candles['BTC']={minute:(now-1, {'t':minute,'o':100.,'c':100.},False)}
+    assert not feed.fast_path_ready('BTC',now)
+    assert len(stream.merge('BTC', history, now)) == 12
+    assert feed.fast_path_ready('BTC',now)
+    assert not feed.fast_path_ready('BTC',now+4)
+    assert not feed.fast_path_ready('ETH',now)
+    feed._cache['BTC'] = (now, history, False)
+    assert not feed.fast_path_ready('BTC',now)
+
+
+def test_warm_entry_burst_stays_bounded_and_full_poll_runs(tmp_path, monkeypatch):
+    import time
+    from app.engine import ENTRY_EVENT_INTERVAL
+    monkeypatch.setattr(config, 'PAPER_FAST_ENTRY_CADENCE', True)
+    monkeypatch.setattr(config, 'POLL_SECONDS', 2)
+    db=DB(tmp_path/'entryburst.db',300)
+    eng=Engine(db,Settings(db),FakeMD(),FakeFeed(),AdaptiveStrategy(),Notes(),Runtime())
+    eng._active_assets=frozenset({'BTC'})
+    eng.md.fast_path_ready=lambda a: True
+    eng.feed.fast_path_ready=lambda a, now: True
+    cadence=eng.event_interval
+    eng.event_interval=lambda now: cadence(EPOCH+75)
+    calls=[]
+    async def record(now, *, updates, full_cycle, cycle_started=None):
+        calls.append((time.monotonic(),frozenset(updates),full_cycle))
+    eng.step=record
+    async def run():
+        task=asyncio.create_task(eng.run())
+        try:
+            started=time.monotonic()
+            while time.monotonic()-started<2.2:
+                for _ in range(100): eng.fast_spot_updated('BTC')
+                eng.fast_spot_updated('SOL')
+                await asyncio.sleep(.005)
+            assert 25 <= len(calls) <= 46
+            assert all(b[0]-a[0]>=ENTRY_EVENT_INTERVAL-.008 for a,b in zip(calls,calls[1:]))
+            assert sum(full for _,_,full in calls)>=2
+            assert all(not (assets-{'BTC'}) for _,assets,_ in calls)
+            assert len(eng._pending_updates)<=1
+        finally:
+            task.cancel(); await asyncio.gather(task,return_exceptions=True)
+    asyncio.run(run())

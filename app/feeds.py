@@ -181,7 +181,7 @@ class BinanceCandles:
             rows.append((stamp, price, signed, qty))
         # A fresh changed aggTrade price can wake reevaluation, never bypass
         # confirmation. Previous-minute ticks remain available for other research
-        # but cannot override the current candle. Engine coalesces at most 10Hz.
+        # but cannot override the current candle. Engine bounds coalescing (10Hz normally, 20Hz in the warm entry window).
         minute = int(now) // 60 * 60
         live = self.candles.get(asset, {}).get(minute)
         if (self.on_trade_update and (previous is None or price != previous[1])
@@ -291,6 +291,16 @@ class PriceFeed:
     def has_current_spot(candles, observed):
         """Past completed history remains useful, but is not a current spot."""
         return bool(candles and candles[-1]["t"] == int(observed)//60*60)
+
+    def fast_path_ready(self, asset, now):
+        """Advisory: a proven merged Binance minute with a freshness reserve."""
+        hit = self._cache.get(asset)
+        if not (self.stream and hit and hit[2] and len(hit[1]) >= 11):
+            return False
+        minute = int(now) // 60 * 60
+        live = self.stream.candles.get(asset, {}).get(minute)
+        return bool(self.stream._ready_minute.get(asset) == minute and live
+                    and not live[2] and -1 <= now - live[0] <= 4.8)
 
     async def klines(self, asset: str):
         candles = await self._klines(asset)
