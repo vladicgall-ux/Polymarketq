@@ -236,6 +236,15 @@ class TelegramUI:
                              f"разрывы ID {c.get('sequence_gap',0)}, сбросы {c.get('stream_reset',0)}, ошибки {c.get('internal_error',0)+c.get('snapshot_error',0)}.")
             lines.append(f"Некорректные сообщения aggTrade: {proxy60.parse_errors} (все символы, без отнесения к конкретному активу).")
             lines.append("Proxy60 — среднее закрытых 1с цен USDT, удержание только до 3с; не официальный USD Chainlink и не расчёт рынка.")
+        kl60 = getattr(getattr(self,"binance_spot_stream",None),"kline60",None)
+        if kl60 is not None:
+            for asset in ("BTC","ETH"):
+                d=kl60.health(asset,now);c=d['counts']
+                lines.append(f"Binance {asset} Kline60 · покрытие {d['coverage']}/60, REST {d['rest_seconds']}/60; возраст {d['age_ms']}мс; "
+                             f"WS {c.get('ws',0)}, REST {c.get('rest',0)}, пропуски {60-d['coverage']}, "
+                             f"ошибки REST {c.get('rest_error',0)+c.get('rest_invalid',0)}, лимиты {c.get('rest_rate_limit',0)}, "
+                             f"конфликты {c.get('conflict',0)}, устарело WS {c.get('stale_ws',0)}, разрывы соединения {c.get('disconnects',0)}.")
+            lines.append(f"Kline60 · только закрытые 1s свечи, без заполнения; ошибки разбора {kl60.parse_errors}; не официальный Chainlink.")
         shadow = getattr(self, "kraken_shadow", None)
         if shadow is None:
             lines.append("Kraken BTC/USD · независимое наблюдение: выключено")

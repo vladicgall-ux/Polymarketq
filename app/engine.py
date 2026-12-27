@@ -451,6 +451,13 @@ class Engine:
             if proxy is not None:
                 try:
                     details["binance_proxy60"] = proxy.snapshot(asset,epoch,observed)
+                    kline = getattr(self.feed.stream,"kline60",None)
+                    if kline is not None:
+                        try:
+                            details["binance_proxy60"]["kline1s"] = kline.snapshot(asset,epoch,observed)
+                        except Exception:
+                            kline.reject(asset,"snapshot_error")
+                            log.exception("Binance Kline60 snapshot failed: %s",asset)
                 except Exception:
                     proxy.reject(asset,"snapshot_error")
                     log.exception("Binance Proxy60 snapshot failed: %s",asset)

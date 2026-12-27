@@ -6,6 +6,8 @@ import json
 import logging
 import math
 import time
+
+import httpx
 from collections import deque
 
 from websockets.asyncio.client import connect
@@ -13,6 +15,7 @@ from websockets.exceptions import WebSocketException
 
 from .price_math import sigma_for_closed
 from .binance_proxy60 import Proxy60
+from .binance_kline60 import Kline60, ASSETS as KLINE_ASSETS
 
 SYMBOLS = {"BTC": ("BTCUSDT", "BTC-USD"), "ETH": ("ETHUSDT", "ETH-USD"), "SOL": ("SOLUSDT", "SOL-USD"),
            "XRP": ("XRPUSDT", "XRP-USD"), "DOGE": ("DOGEUSDT", "DOGE-USD")}
@@ -27,6 +30,7 @@ log = logging.getLogger(__name__)
 class BinanceCandles:
     def __init__(self, on_update=None, *, proxy60_enabled=False):
         self.proxy60 = Proxy60() if proxy60_enabled else None
+        self.kline60 = Kline60() if proxy60_enabled else None
         self.candles = {}
         self.last_trade = {}
         # Last trade, signed base volume and total per second, independent of tick rate.
@@ -268,10 +272,57 @@ class BinanceCandles:
         finally:
             reset()
 
+    async def _run_kline60(self):
+        # Separate public feed (BTC/ETH only), independent of the existing trading stream.
+        delay=1
+        streams="/".join(f"{s.lower()}@kline_1s" for s in KLINE_ASSETS.values())
+        while True:
+            try:
+                async with connect(BINANCE_SOCKET+streams,open_timeout=8,close_timeout=2,max_queue=16) as ws:
+                    for asset in KLINE_ASSETS: self.kline60.reject(asset,'connections')
+                    while True:
+                        async with asyncio.timeout(10):
+                            raw=await ws.recv()
+                        self.kline60.ingest_ws(json.loads(raw),time.time())
+                        delay=1
+            except (OSError,WebSocketException,ValueError,TypeError,AttributeError) as exc:
+                for asset in KLINE_ASSETS: self.kline60.reject(asset,'disconnects')
+                log.warning("Binance kline60 websocket: %s",type(exc).__name__)
+            await asyncio.sleep(delay)
+            delay=min(delay*2,60)
+
+    async def _recover_kline60(self):
+        # Read-only official market data, maximum two requests per 15 seconds;
+        # only when actual seconds are missing. No synthetic price or history edits.
+        delay=15
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            while True:
+                end=int(time.time())-1;start=end-150
+                backoff=15
+                for asset,symbol in KLINE_ASSETS.items():
+                    rows=self.kline60.rows[asset]
+                    if all(sec in rows and rows[sec][1] is not None for sec in range(start,end)):
+                        continue
+                    # Bounded by actual receipt; REST cannot claim data from before a decision.
+                    try:
+                        self.kline60.reject(asset,'rest_requests')
+                        response=await client.get(BINANCE_HOSTS[0]+"/api/v3/klines",params={"symbol":symbol,"interval":"1s","startTime":start*1000,"endTime":end*1000-1,"limit":150})
+                        if response.status_code in (418,429):
+                            self.kline60.reject(asset,'rest_rate_limit');backoff=120;break
+                        response.raise_for_status()
+                        self.kline60.ingest_rest(asset,response.json(),time.time(),start,end)
+                    except (httpx.HTTPError,ValueError,TypeError) as exc:
+                        self.kline60.reject(asset,'rest_error');backoff=max(60,backoff)
+                        log.warning("Binance kline60 REST: %s",type(exc).__name__)
+                await asyncio.sleep(backoff)
+
     async def run(self):
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(self._run_stream("kline_1m", self.ingest, self._clear_candles))
             tasks.create_task(self._run_stream("aggTrade", self.ingest_trade, self._clear_trades))
+            if self.kline60 is not None:
+                tasks.create_task(self._run_kline60())
+                tasks.create_task(self._recover_kline60())
 
 
 def _validate_candles(rows):
