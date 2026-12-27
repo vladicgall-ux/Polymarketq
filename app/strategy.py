@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from .execution import fee_per_share
+from .execution import fee_per_share, valid_fee_schedule
 from .price_math import closed_log_returns
 
 REGIME_RU = {"volatile": "волатильный", "trending": "трендовый", "calm": "спокойный",
@@ -25,6 +25,8 @@ def norm_cdf(x: float) -> float:
 
 
 def prob_up(open_price: float, price: float, sigma_sec: float, left: float, confidence: float = 1.0) -> float:
+    if not all(math.isfinite(x) for x in (open_price,price,sigma_sec,left,confidence)):
+        return math.nan
     if open_price <= 0 or price <= 0:
         return 0.5
     if left <= 0 or sigma_sec <= 0:
@@ -95,6 +97,12 @@ class AdaptiveStrategy:
         return prob_up(open_price, price, sigma_sec, left, confidence)
 
     def evaluate(self, s: Snapshot, cfg: dict) -> Decision:
+        if (not all(math.isfinite(x) for x in (s.p_up,s.elapsed,s.left))
+                or not 0 <= s.p_up <= 1):
+            return Decision("SKIP", "некорректная вероятность или время", regime=s.regime)
+        schedule = cfg.get("fee_schedule")
+        if schedule is not None and not valid_fee_schedule(schedule):
+            return Decision("SKIP", "некорректная комиссия", regime=s.regime)
         if s.regime == "insufficient_data":
             return Decision("SKIP", "мало данных для оценки волатильности", regime=s.regime)
         if s.elapsed < cfg["min_elapsed"]:

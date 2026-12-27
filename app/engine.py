@@ -9,7 +9,7 @@ import math
 import time
 from dataclasses import dataclass
 
-from . import protected_resume5, protection_fix5, adaptive5, chart5, config, eth_bounce5, risk, vol5, fresh5, fast_chart5
+from . import protected_resume5, protection_fix5, adaptive5, chart5, config, eth_bounce5, risk, vol5, fresh5, fast_chart5, bid_quality5
 from .calibration import comparison_report
 from .execution import simulate_buy
 from .feeds import sigma_per_sec, window_open
@@ -377,12 +377,15 @@ class Engine:
             return
         op, price = oracle or (window_open(kl, epoch), kl[-1]["c"])
         sigma = sigma_per_sec(kl)
-        if op is None or op <= 0 or price <= 0 or not sigma:
+        if op is None or sigma is None or not all(0 < x < math.inf for x in (op,price,sigma)):
             self.rt.snap[asset] = "нет цены открытия окна / мало истории"
             return
         up_ask = up_asks[0][0] if up_asks else None
         dn_ask = dn_asks[0][0] if dn_asks else None
         p_up = self.strategy.prob_up(op, price, sigma, left, cfg["model_confidence"])
+        if not math.isfinite(p_up) or not 0 <= p_up <= 1:
+            self.rt.skip[asset] = "некорректная вероятность модели"
+            return
         regime = classify([k["c"] for k in kl])
         move = (price / op - 1) * 100
         self.rt.snap[asset] = (f"Δ{move:+.3f}% · p(Up) {p_up:.0%} · Up {up_ask or '—'} / Down {dn_ask or '—'} "
@@ -446,7 +449,7 @@ class Engine:
 
         if (asset in ("BTC", "ETH") and 75 <= observed-epoch < 80
                 and ((slug, 15) not in self._timing.samples or
-                     ((fresh5.START <= epoch < fresh5.END or fast_chart5.enrolled(epoch, asset))
+                     ((fresh5.START <= epoch < fresh5.END or fast_chart5.enrolled(epoch, asset) or bid_quality5.enrolled(epoch, asset))
                       and (slug, int(observed-epoch)) not in self._timing.fresh5_samples))
                 and meta.get("resolution_source") == f"https://data.chain.link/streams/{asset.lower()}-usd-twap-60s-streams"
                 and getattr(self.feed, "uses_binance", lambda _: False)(asset)):
@@ -454,7 +457,7 @@ class Engine:
             if ((asset == "BTC" and (adaptive5.START <= epoch < adaptive5.END or protection_fix5.enrolled(epoch) or protected_resume5.enrolled(epoch)))
                     or (asset == "ETH" and eth_bounce5.START <= epoch < eth_bounce5.END)):
                 details["adaptive5_signal"] = adaptive5.features(kl, epoch)
-            if chart5.START <= epoch < chart5.END:
+            if chart5.START <= epoch < chart5.END or bid_quality5.enrolled(epoch, asset):
                 details["chart5_signal"] = chart5.features(kl, epoch)
 
         if asset == "ETH" and self.eth_flow is not None:

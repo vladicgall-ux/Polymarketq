@@ -76,10 +76,10 @@ class TimingExperiment:
 
         # Extra bounded first-fresh-per-second journal for independent PAPER
         # comparison; original market_log snapshots remain untouched.
-        from . import fresh5, vol5, fast_chart5
+        from . import fresh5, vol5, fast_chart5, bid_quality5
         sec = int(observed - epoch)
         fresh_key = (snap.slug, sec)
-        fast = fast_chart5.enrolled(epoch, snap.asset)
+        fast = fast_chart5.enrolled(epoch, snap.asset) or bid_quality5.enrolled(epoch, snap.asset)
         if ((fresh5.START <= epoch < fresh5.END and snap.asset in ("BTC", "ETH") or fast)
                 and 75 <= sec <= 91 and fresh_key not in self.fresh5_samples):
             payload = pack_snapshot(cfg=cfg, elapsed=observed-epoch, blocked=blocked,

@@ -255,14 +255,22 @@ class BinanceCandles:
             tasks.create_task(self._run_stream("aggTrade", self.ingest_trade, self._clear_trades))
 
 
+def _validate_candles(rows):
+    # Reject the source response as a whole; dropping a bad row can hide a gap.
+    if any(not (r["t"] % 60 == 0 and 0 < r["o"] < math.inf and 0 < r["c"] < math.inf)
+           for r in rows) or any(b["t"]-a["t"] != 60 for a,b in zip(rows,rows[1:])):
+        raise ValueError("Invalid or non-contiguous minute candles")
+    return rows
+
+
 def parse_binance(rows):
-    return [{"t": int(r[0]) // 1000, "o": float(r[1]), "c": float(r[4])} for r in rows]
+    return _validate_candles([{"t": int(r[0]) // 1000, "o": float(r[1]), "c": float(r[4])} for r in rows])
 
 
 def parse_coinbase(rows):  # [time, low, high, open, close, volume], новые первыми
     out = [{"t": int(r[0]), "o": float(r[3]), "c": float(r[4])} for r in rows]
     out.sort(key=lambda k: k["t"])
-    return out[-61:]
+    return _validate_candles(out[-61:])
 
 
 def window_open(klines, epoch: int):

@@ -34,15 +34,45 @@ def fee_per_share(price, schedule):
     return rate * (price * (1 - price)) ** exponent
 
 
+def valid_fee_schedule(schedule):
+    """Reject unavailable/malformed tariff instead of inventing a rebate."""
+    try:
+        rate, exponent = schedule
+        return (type(rate) in (float, int) and type(exponent) in (float, int)
+                and math.isfinite(rate) and math.isfinite(exponent)
+                and 0 <= rate <= 1 and exponent > 0)
+    except (TypeError, ValueError):
+        return False
+
+
+def validated_levels(asks):
+    """Aggregated CLOB levels are unique. Never count duplicates as liquidity."""
+    try:
+        levels = sorted(asks)
+        if not levels or any(
+                type(p) not in (int, float) or type(q) not in (int, float)
+                or not math.isfinite(p) or not math.isfinite(q)
+                or not 0 < p < 1 or q <= 0 for p, q in levels):
+            return None
+        if any(a[0] == b[0] for a, b in zip(levels, levels[1:])):
+            return None
+        return levels
+    except (TypeError, ValueError):
+        return None
+
+
 def simulate_buy(asks, stake: float, fee_pct: float, slippage: float, schedule=None, *, band=None):
     """Возвращает dict(entry, shares, fee, break_even) либо None."""
-    if band is not None:
-        if not (math.isfinite(stake) and stake > 0 and math.isfinite(slippage)
-                and slippage >= 0 and (schedule is not None or 0 <= fee_pct < 100)):
-            return None
+    if not (math.isfinite(stake) and stake > 0 and math.isfinite(slippage)
+            and slippage >= 0 and (valid_fee_schedule(schedule) if schedule is not None
+                                  else math.isfinite(fee_pct) and 0 <= fee_pct < 100)):
+        return None
+    asks = validated_levels(asks)
+    if asks is None:
+        return None
     if schedule is not None or band is not None:
         remaining, shares, cost, fees = stake, 0.0, 0.0, 0.0
-        for ask, size in sorted(asks):
+        for ask, size in asks:
             price = ask + slippage
             if not 0 < price < 1 or size <= 0:
                 continue
@@ -66,6 +96,8 @@ def simulate_buy(asks, stake: float, fee_pct: float, slippage: float, schedule=N
         return None
     avg, _ = fill
     entry = avg + slippage
+    if not 0 < entry < 1:
+        return None
     shares = (stake - fee) / entry
     return {"entry": entry, "shares": shares, "fee": fee, "break_even": stake / shares}
 
