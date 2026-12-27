@@ -9,7 +9,7 @@ import math
 import time
 from dataclasses import dataclass
 
-from . import protected_resume5, protection_fix5, adaptive5, chart5, config, eth_bounce5, risk, vol5, fresh5, fast_chart5, bid_quality5
+from . import protected_resume5, protection_fix5, adaptive5, chart5, config, eth_bounce5, risk, vol5, fresh5, fast_chart5, bid_quality5, eth_chart_relax5, btc_fresh_reversal5
 from .calibration import comparison_report
 from .execution import simulate_buy
 from .feeds import sigma_per_sec, window_open
@@ -449,15 +449,17 @@ class Engine:
 
         if (asset in ("BTC", "ETH") and 75 <= observed-epoch < 80
                 and ((slug, 15) not in self._timing.samples or
-                     ((fresh5.START <= epoch < fresh5.END or fast_chart5.enrolled(epoch, asset) or bid_quality5.enrolled(epoch, asset))
+                     ((fresh5.START <= epoch < fresh5.END or fast_chart5.enrolled(epoch, asset) or bid_quality5.enrolled(epoch, asset) or btc_fresh_reversal5.enrolled(epoch, asset))
                       and (slug, int(observed-epoch)) not in self._timing.fresh5_samples))
                 and meta.get("resolution_source") == f"https://data.chain.link/streams/{asset.lower()}-usd-twap-60s-streams"
                 and getattr(self.feed, "uses_binance", lambda _: False)(asset)):
             details["vol5_signal"] = vol5.signal(kl, epoch)
-            if ((asset == "BTC" and (adaptive5.START <= epoch < adaptive5.END or protection_fix5.enrolled(epoch) or protected_resume5.enrolled(epoch)))
+            if ((asset == "BTC" and (adaptive5.START <= epoch < adaptive5.END or protection_fix5.enrolled(epoch) or protected_resume5.enrolled(epoch) or btc_fresh_reversal5.enrolled(epoch,asset)))
                     or (asset == "ETH" and eth_bounce5.START <= epoch < eth_bounce5.END)):
                 details["adaptive5_signal"] = adaptive5.features(kl, epoch)
-            if chart5.START <= epoch < chart5.END or bid_quality5.enrolled(epoch, asset):
+            if (chart5.START <= epoch < chart5.END or bid_quality5.enrolled(epoch, asset)
+                    or fast_chart5.enrolled(epoch, asset) or eth_chart_relax5.enrolled(epoch,asset)
+                    or btc_fresh_reversal5.enrolled(epoch,asset)):
                 details["chart5_signal"] = chart5.features(kl, epoch)
 
         if asset == "ETH" and self.eth_flow is not None:

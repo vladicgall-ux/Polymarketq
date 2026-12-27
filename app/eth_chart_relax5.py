@@ -16,6 +16,9 @@ from . import adaptive5, chart5, vol5
 START = int(datetime(2026, 12, 27, 18, 20, tzinfo=vol5.LOCAL).timestamp())
 END = START + 48*3600
 
+def enrolled(epoch,asset):
+    return asset == "ETH" and START <= epoch < END
+
 
 def single_candle(feat):
     """Same last closed 5m/body1 thresholds; previous candle need not agree."""
