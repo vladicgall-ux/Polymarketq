@@ -6,6 +6,7 @@ from collections import Counter
 from contextlib import closing
 from datetime import datetime
 import json
+from .report_decode import decode as decode_snapshot
 import math
 from pathlib import Path
 import sqlite3
@@ -54,9 +55,9 @@ def fresh_pair(start,samples):
     t=next((x for x in times if 75000<=x<80000),None)
     if t is None:return None
     try:
-        if not vol5._frame(json.loads(samples[t]),start+t):return None
+        if not vol5._frame(decode_snapshot(samples[t]),start+t):return None
         for u in times:
-            if 5000<=u-t<=12000 and vol5._frame(json.loads(samples[u]),start+u,start+t+5000):
+            if 5000<=u-t<=12000 and vol5._frame(decode_snapshot(samples[u]),start+u,start+t+5000):
                 return t,u
     except (ValueError,TypeError,KeyError,IndexError):return None
     return None
@@ -73,7 +74,7 @@ def entry(start, samples, stake, *, kind='bounce', depth=False, audit=None, retr
     if not pair: return fail('нет пары снимков')
     t,u=pair
     try:
-        first,second = json.loads(samples[t]),json.loads(samples[u])
+        first,second = decode_snapshot(samples[t]),decode_snapshot(samples[u])
         side,mode,confirmation,protect = signal(first) if signal is not None else _side(first,kind)
         if side is None: return fail('сигнал: '+mode)
         if audit is not None: audit['сигнал прошёл'] += 1
@@ -193,7 +194,7 @@ def report(path,now):
             if r[1]<START*1000:continue
             for key,raw in r[2].items():
                 try:
-                    snap=json.loads(raw)
+                    snap=decode_snapshot(raw)
                     book=snap.get("bid_snapshot") or {}
                     if any(book.get(side) for side in vol5.SIDES):bids+=1
                 except (ValueError,TypeError,AttributeError):continue
@@ -209,7 +210,7 @@ def report(path,now):
             ref_rows = []
             for raw in r[2].values():
                 try:
-                    ref = json.loads(raw).get("reference5")
+                    ref = decode_snapshot(raw).get("reference5")
                     if isinstance(ref, dict):
                         ref_rows.append(ref)
                 except (ValueError, TypeError, AttributeError):

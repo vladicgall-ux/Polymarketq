@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import closing
 from datetime import datetime
 import json
+from .report_decode import decode as decode_snapshot
 import math
 from pathlib import Path
 import sqlite3
@@ -62,7 +63,7 @@ def feature_for(samples, start, now):
     if not pair or start+pair[1] > now*1000:
         return None
     try:
-        f = json.loads(samples[pair[0]]).get('chart5')
+        f = decode_snapshot(samples[pair[0]]).get('chart5')
         return f if isinstance(f,dict) and f.get('v')==VERSION else None
     except (ValueError,TypeError,AttributeError):
         return None
@@ -104,7 +105,7 @@ def price_depth_detail(start, samples):
     """
     try:
         t,u=vol5.select(sorted(samples))
-        first,second=json.loads(samples[t]),json.loads(samples[u])
+        first,second=decode_snapshot(samples[t]),decode_snapshot(samples[u])
         f=first['chart5']
         i=2 if f['body1']>0 else 0
         a=vol5._frame(first,start+t)

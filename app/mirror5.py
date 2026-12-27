@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import datetime
 import json
+from .report_decode import decode as decode_snapshot
 import math
 from pathlib import Path
 import sqlite3
@@ -23,7 +24,7 @@ def entry(start, samples, stake, *, mirror=False, details=None, max_move=.020000
         return None, 'нет пары снимков'
     t, u = pair
     try:
-        first, second = json.loads(samples[t]), json.loads(samples[u])
+        first, second = decode_snapshot(samples[t]), decode_snapshot(samples[u])
         feat = first.get('vol5')
         if not feat:
             return None, 'нет сигнала первой минуты'

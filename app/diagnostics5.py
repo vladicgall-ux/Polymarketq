@@ -2,6 +2,7 @@
 from collections import Counter
 from contextlib import closing
 import json
+from .report_decode import decode as decode_snapshot
 import math
 from pathlib import Path
 import sqlite3
@@ -39,9 +40,17 @@ def best(levels, *, bid=False):
         return 'некорректный', None
     if not levels:
         return 'пустой', None
-    if any(not isinstance(level, (list, tuple)) or len(level)!=2 or not all(map(number,level)) or not 0<level[0]<1 or level[1]<=0 for level in levels):
-        return 'некорректный', None
-    return 'уровни', (max if bid else min)(p for p,q in levels)
+    # Validate and select in one pass; no second traversal or per-level map.
+    best_price = None
+    for level in levels:
+        if not isinstance(level,(list,tuple)) or len(level)!=2:
+            return 'некорректный',None
+        price,qty=level
+        if not number(price) or not number(qty) or not 0<price<1 or qty<=0:
+            return 'некорректный',None
+        if best_price is None or (price>best_price if bid else price<best_price):
+            best_price=price
+    return 'уровни',best_price
 
 
 def quote(payload, stamp, side):
@@ -70,7 +79,7 @@ def describe_quotes(rows, asset, source):
             if not 75_000<=t<=91_999:continue
             n+=1
             try:
-                payload=json.loads(raw)
+                payload=decode_snapshot(raw)
                 if not isinstance(payload,dict):raise ValueError('not an object')
             except (TypeError,ValueError):
                 counts['повреждённые записи']+=1;continue
@@ -135,7 +144,7 @@ def recorded_ask(row, event):
     """Best ask recorded at actual entry frame, not the fill price."""
     try:
         raw=row[2][event.entered-event.start]
-        state,px=best(json.loads(raw)[event.side+'_asks'])
+        state,px=best(decode_snapshot(raw)[event.side+'_asks'])
         return px if state=='уровни' else None
     except (ValueError,TypeError,KeyError,AttributeError):return None
 

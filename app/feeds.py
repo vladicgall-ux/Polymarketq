@@ -11,6 +11,8 @@ from collections import deque
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
+from .price_math import sigma_for_closed
+
 SYMBOLS = {"BTC": ("BTCUSDT", "BTC-USD"), "ETH": ("ETHUSDT", "ETH-USD"), "SOL": ("SOLUSDT", "SOL-USD"),
            "XRP": ("XRPUSDT", "XRP-USD"), "DOGE": ("DOGEUSDT", "DOGE-USD")}
 BINANCE_HOSTS = ("https://data-api.binance.vision", "https://api.binance.com")
@@ -269,16 +271,7 @@ def window_open(klines, epoch: int):
 
 def sigma_per_sec(klines):
     """Консервативная волатильность: max(последние 15 мин, последний час), по закрытым свечам."""
-    closes = [k["c"] for k in klines[:-1]]
-    r = [math.log(closes[i] / closes[i - 1]) for i in range(1, len(closes)) if closes[i - 1] > 0 and closes[i] > 0]
-    if len(r) < 10:
-        return None
-
-    def rms(x):
-        return math.sqrt(sum(v * v for v in x) / len(x))
-
-    return max(rms(r[-15:]), rms(r)) / math.sqrt(60.0)
-
+    return sigma_for_closed(tuple(k["c"] for k in klines[:-1]))
 
 class PriceFeed:
     def __init__(self, client, ttl: float = 2.0, stream: BinanceCandles | None = None):

@@ -3,6 +3,7 @@ from collections import Counter
 from contextlib import closing
 from datetime import datetime
 import json
+from .report_decode import decode as decode_snapshot
 
 from pathlib import Path
 import sqlite3
@@ -90,7 +91,7 @@ def routed_entry(start, samples, stake):
     if not pair:
         return None, 'нет пары снимков'
     try:
-        feat = json.loads(samples[pair[0]]).get('adaptive5')
+        feat = decode_snapshot(samples[pair[0]]).get('adaptive5')
         _, reason = v1.classify(feat)
         if reason in ('нет новых признаков', 'некорректные признаки',
                       'защита высокой волатильности'):
@@ -131,7 +132,7 @@ def feature_for(samples, start, now):
     if not pair or start+pair[1] > now*1000:
         return None
     try:
-        f = json.loads(samples[pair[0]]).get('adaptive5')
+        f = decode_snapshot(samples[pair[0]]).get('adaptive5')
         return f if isinstance(f, dict) and f.get('v') == v1.VERSION else None
     except (ValueError, KeyError, AttributeError, TypeError):
         return None

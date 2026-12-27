@@ -5,6 +5,7 @@ from collections import Counter, defaultdict, deque
 from contextlib import closing
 from datetime import datetime
 import json
+from .report_decode import decode as decode_snapshot
 import math
 import sqlite3
 from pathlib import Path
@@ -157,7 +158,7 @@ def report(path,now):
             pair=vol5.select(sorted(samples))
             if not pair or start+pair[1]>now*1000:continue
             try:
-                first=json.loads(samples[pair[0]])
+                first=decode_snapshot(samples[pair[0]])
                 ss,_=signals(first,z.get(start,1.) if dynamic else 1.)
                 if ss:
                     counts.update(ss.keys())

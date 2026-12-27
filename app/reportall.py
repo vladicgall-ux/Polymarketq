@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html
 import logging
+from .report_decode import report_cache
 from datetime import datetime
 
 from . import adaptive5, bounce5, chart5, chart5_price, combined5, diagnostics5, eth_bounce5, fill5audit, fresh5, mirror5, mirror5wide, protected_resume5, triple5, vol5, fast_chart5
@@ -32,6 +33,10 @@ REPORTS = (
 
 
 def collect(path, now):
+    with report_cache():
+        return _collect(path, now)
+
+def _collect(path, now):
     """Sequential reads in the existing bounded report worker, never parallel replays."""
     sections = []
     for name, module in REPORTS:

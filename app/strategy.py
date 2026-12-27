@@ -14,6 +14,7 @@ import math
 from dataclasses import dataclass
 
 from .execution import fee_per_share
+from .price_math import closed_log_returns
 
 REGIME_RU = {"volatile": "волатильный", "trending": "трендовый", "calm": "спокойный",
              "insufficient_data": "мало данных"}
@@ -45,7 +46,11 @@ def _rms(x):
 
 
 def classify(closes: list[float]) -> str:
-    r = [math.log(closes[i] / closes[i - 1]) for i in range(1, len(closes)) if closes[i - 1] > 0 and closes[i] > 0]
+    # The current close is never cached. Every update re-evaluates it, while
+    # the exact immutable prefix can share log returns with sigma_per_sec.
+    r = closed_log_returns(tuple(closes[:-1]))
+    if len(closes) >= 2 and closes[-2] > 0 and closes[-1] > 0:
+        r = (*r, math.log(closes[-1] / closes[-2]))
     if len(r) < 11:
         return "insufficient_data"
     short, long_ = _rms(r[-5:]), _rms(r)

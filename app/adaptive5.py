@@ -9,6 +9,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import json
+from .report_decode import decode as decode_snapshot
 import math
 from pathlib import Path
 import sqlite3
@@ -80,7 +81,7 @@ def entry(start, samples, stake, *, classifier=classify, selected_pair=None, con
     if u-t < confirmation_ms:
         return None, 'нет пары снимков'
     try:
-        first, second = json.loads(samples[t]), json.loads(samples[u])
+        first, second = decode_snapshot(samples[t]), decode_snapshot(samples[u])
         side, reason = classifier(first.get('adaptive5'))
         if side is None:
             return None, reason
@@ -321,7 +322,7 @@ def report(path, now):
         pair = vol5.select(sorted(samples))
         if pair:
             try:
-                feat = json.loads(samples[pair[0]]).get('adaptive5')
+                feat = decode_snapshot(samples[pair[0]]).get('adaptive5')
                 if isinstance(feat,dict) and feat.get('v')==VERSION:
                     common.append(row)
             except (TypeError,ValueError,KeyError):

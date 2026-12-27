@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
 import json
+from .report_decode import decode as decode_snapshot
 import math
 from pathlib import Path
 import sqlite3
@@ -179,7 +180,7 @@ def report(path, now):
                 continue
             t, u = pair
             try:
-                first, second = json.loads(samples[t]), json.loads(samples[u])
+                first, second = decode_snapshot(samples[t]), decode_snapshot(samples[u])
                 feature = first.get("vol5")
                 if not feature:
                     counts["missing"] += 1

@@ -6,6 +6,7 @@ from collections import Counter
 from contextlib import closing
 from datetime import datetime
 import json
+from .report_decode import decode as decode_snapshot
 import math
 from pathlib import Path
 import sqlite3
@@ -30,7 +31,7 @@ def entry(start,samples,stake,*,raw_min,final_min,slip):
     if not pair: return None,'нет пары снимков'
     t,u=pair
     try:
-        first,second=json.loads(samples[t]),json.loads(samples[u])
+        first,second=decode_snapshot(samples[t]),decode_snapshot(samples[u])
         f=first['chart5']
         if f['state']=='high': return None,'высокая волатильность'
         c=f['body1']

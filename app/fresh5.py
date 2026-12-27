@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import datetime
 import json
+from .report_decode import decode as decode_snapshot
 import math
 from itertools import groupby
 from pathlib import Path
@@ -18,7 +19,7 @@ def pair(start,samples,after=0):
     second observation 5–12s later, optionally after known prior result.
     Never selects by price, direction, outcome, or later profitability."""
     def is_fresh(t, earliest=0):
-        try:return bool(vol5._frame(json.loads(samples[t]),start+t,earliest))
+        try:return bool(vol5._frame(decode_snapshot(samples[t]),start+t,earliest))
         except (ValueError,TypeError,KeyError,IndexError):return False
     times=sorted(samples)
     t=next((x for x in times if 75_000<=x<80_000 and is_fresh(x)),None)
@@ -48,7 +49,7 @@ def shadow_coverage(data, key="kraken_shadow"):
         return (type(x) in (int,float) and math.isfinite(x) and x>0)
     for r,p in data:
         if p is None:continue
-        a,b=(json.loads(r[2][t]) for t in p)
+        a,b=(decode_snapshot(r[2][t]) for t in p)
         x,y=a.get(key),b.get(key)
         if not isinstance(x,dict):continue
         seen+=1
@@ -96,7 +97,7 @@ def report(path,now):
         subset=[r for r in data if r[0]==asset]
         observed=[r for r in raw if r[0]==asset]
         paired=[(r,pair(r[1],r[2])) for r in subset]
-        signal_count=sum(p is not None and combined5.choice(json.loads(r[2][p[0]]),1.,'quality')[0] is not None for r,p in paired)
+        signal_count=sum(p is not None and combined5.choice(decode_snapshot(r[2][p[0]]),1.,'quality')[0] is not None for r,p in paired)
         lines.append(f'{asset}: {len(observed)} окон общего журнала, {len(subset)} с новыми свежими кадрами, пригодных пар {sum(p is not None for _,p in paired)}, сигналов после маршрута {signal_count}.')
         pairs=[p for _,p in paired if p is not None]
         if pairs:
@@ -122,7 +123,7 @@ def report(path,now):
             for r,p in paired:
                 if p is None:continue
                 try:
-                    obs=json.loads(r[2][p[0]]).get("kraken_bbo")
+                    obs=decode_snapshot(r[2][p[0]]).get("kraken_bbo")
                     if not isinstance(obs,dict) or obs.get("state_method")!="receive_clock_bbo_state_max_age_3s":continue
                     state_seen+=1
                     state=obs.get("state_twap60_usd");strict=obs.get("proxy_twap60_usd")
@@ -138,7 +139,7 @@ def report(path,now):
             count=strict=actual=0
             for r,p in paired:
                 if p is None:continue
-                first=json.loads(r[2][p[0]])
+                first=decode_snapshot(r[2][p[0]])
                 selector=(lambda f:fill5audit._side(f,'chart')) if kind=='chart' else (lambda f:combined5.choice(f,1.,kind))
                 if selector(first)[0] is None:continue
                 count+=1

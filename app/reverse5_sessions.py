@@ -4,6 +4,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 import json
+from .report_decode import decode as decode_snapshot
 import math
 from pathlib import Path
 import sqlite3
@@ -53,7 +54,7 @@ def regime_for(samples):
     pair = vol5.select(sorted(samples))
     if pair:
         try:
-            return json.loads(samples[pair[0]])["vol5"][0]
+            return decode_snapshot(samples[pair[0]])["vol5"][0]
         except (ValueError, KeyError, TypeError, IndexError):
             pass
     return None
@@ -62,7 +63,7 @@ def regime_for(samples):
 def protection(samples, side):
     """Only already-observed inputs: existing high-vol regime or 1¢ ask deterioration."""
     t, u = vol5.select(sorted(samples))
-    first, second = json.loads(samples[t]), json.loads(samples[u])
+    first, second = decode_snapshot(samples[t]), decode_snapshot(samples[u])
     if first["vol5"][0] == "high":
         return "высокая волатильность"
     asks = side + "_asks"

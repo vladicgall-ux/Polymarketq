@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import datetime
 from itertools import groupby
 import json
+from .report_decode import decode as decode_snapshot
 from pathlib import Path
 import sqlite3
 import statistics
@@ -25,7 +26,7 @@ def enrolled(epoch, asset="BTC"):
 
 def payload(samples, t):
     try:
-        obj = json.loads(samples[t])
+        obj = decode_snapshot(samples[t])
         return obj if isinstance(obj,dict) else {}
     except (KeyError, TypeError, ValueError):
         return {}
