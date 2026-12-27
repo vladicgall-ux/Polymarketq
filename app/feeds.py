@@ -294,12 +294,13 @@ class BinanceCandles:
     async def _recover_kline60(self):
         # Read-only official market data, maximum two requests per 15 seconds;
         # only when actual seconds are missing. No synthetic price or history edits.
-        delay=15
+        retry_at={asset:0.0 for asset in KLINE_ASSETS}
         async with httpx.AsyncClient(timeout=4.0) as client:
             while True:
                 end=int(time.time())-1;start=end-150
                 backoff=15
                 for asset,symbol in KLINE_ASSETS.items():
+                    if time.monotonic()<retry_at[asset]:continue
                     rows=self.kline60.rows[asset]
                     if all(sec in rows and rows[sec][1] is not None for sec in range(start,end)):
                         continue
@@ -312,7 +313,7 @@ class BinanceCandles:
                         response.raise_for_status()
                         self.kline60.ingest_rest(asset,response.json(),time.time(),start,end)
                     except (httpx.HTTPError,ValueError,TypeError) as exc:
-                        self.kline60.reject(asset,'rest_error');backoff=max(60,backoff)
+                        self.kline60.reject(asset,'rest_error');retry_at[asset]=time.monotonic()+60
                         log.warning("Binance kline60 REST: %s",type(exc).__name__)
                 await asyncio.sleep(backoff)
 

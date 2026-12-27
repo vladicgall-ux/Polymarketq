@@ -21,6 +21,7 @@ from aiogram.types import (
 from . import impulse15, impulse15_audit, late15_capacity, maker15, vol5, cal5, reverse5, reverse5_sessions, adaptive5, bounce5, calm5, calm5_audit, eth_bounce5, mirror5, mirror5wide, chart5, fill5audit, combined5, fresh5, reportall, diagnostics5, triple5
 from . import adaptive_eth, btc_band, btc_filters, calibration, config, cross15, edge, eth15_chainlink, eth15_exit, eth15_exit_fixed, eth15_forward, eth_depth, eth_fast, eth_models, eth_pace, eth_prices, eth_thresholds, groq_review, latency, paper_candidate, paper_combo, paper_signal, pair15, unified15
 from .research import timing_report
+from .report_worker import collect_isolated
 from .settings import SPECS, Settings, parse
 
 log = logging.getLogger("bot")
@@ -193,11 +194,11 @@ class TelegramUI:
     def _thresholds_running(self):
         return self._active_report is not None and not self._active_report.done()
 
-    async def _history_report(self, fn, *args, **kwargs):
-        # A cancelled Telegram handler does not stop a running worker thread.
+    async def _history_report(self, fn, *args, isolated=False, **kwargs):
+        # A cancelled Telegram handler does not stop a running report worker.
         if self._thresholds_running:
             return "Отчёт уже рассчитывается. Дождитесь завершения и повторите команду."
-        task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+        task = asyncio.create_task(fn(*args, **kwargs) if isolated else asyncio.to_thread(fn, *args, **kwargs))
         self._active_report = task
 
         def release(done):
@@ -378,7 +379,11 @@ class TelegramUI:
         try:
             now = int(time.time())
             report_started = time.monotonic()
-            sections = await self._history_report(reportall.collect, self.db.path, now)
+            try:
+                sections = await self._history_report(collect_isolated, self.db.path, now, isolated=True)
+            except (OSError,ValueError,RuntimeError,asyncio.TimeoutError):
+                log.exception("PAPER isolated report failed")
+                return await m.answer("Сводный отчёт недоступен: ошибка расчёта. Данные не подставлены.", **reply)
             report_seconds = time.monotonic() - report_started
             if isinstance(sections, str):  # another report is still running
                 return await m.answer(html.escape(sections), **reply)
