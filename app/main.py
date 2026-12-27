@@ -6,7 +6,7 @@ from pathlib import Path
 from .chainlink_feed import ChainlinkFeed
 from .kraken_shadow import KrakenShadow
 from .kraken_bbo import KrakenBBOShadow
-from .health import Health, worker_finished
+from .health import Health, worker_finished, supervise_critical
 
 from . import alt15, config, eth_bounce5, reverse5_alerts, triple5
 from .bot import BINANCE_WARNING, TelegramUI
@@ -127,9 +127,12 @@ async def main():
     ui.chainlink_feed = chainlink
     ui.twap_feed = twap
     ui.market_data = md
-    tasks = [asyncio.create_task(engine.run()), asyncio.create_task(engine.run_reports()),
+    critical = [asyncio.create_task(engine.run(), name="paper-engine"),
+                asyncio.create_task(engine.run_reports(), name="paper-research-settlement"),
+                asyncio.create_task(engine.run_fast_settlement(), name="paper-open-settlement"),
+                asyncio.create_task(engine.run_trade_outbox(), name="paper-report-outbox")]
+    tasks = [*critical,
              asyncio.create_task(engine.send_entry_messages()), asyncio.create_task(spot_stream.run()),
-             asyncio.create_task(engine.run_fast_settlement()), asyncio.create_task(engine.run_trade_outbox()),
              asyncio.create_task(md.prefetch_next(settings)), asyncio.create_task(learner.run()), asyncio.create_task(adaptive.run())]
     if os.getenv("PAPER_REVERSE5_ALERTS", "1").strip() == "1":
         tasks.append(asyncio.create_task(reverse5_alerts.run(db.path, ui)))
@@ -167,7 +170,7 @@ async def main():
     for task in tasks:
         task.add_done_callback(worker_finished)
     try:
-        await ui.run()
+        await supervise_critical(ui.run(), critical)
     finally:
         for task in tasks:
             task.cancel()

@@ -1,6 +1,8 @@
 """Риск-контроль: дневные лимиты и серия убытков."""
 from __future__ import annotations
 
+import math
+
 from . import config
 
 
@@ -10,10 +12,11 @@ def day_start_ts(now: float, offset_hours: int = None) -> int:
     return local // 86400 * 86400 - off * 3600
 
 
-def check(db, cfg: dict, now: float) -> str | None:
+def check(db, cfg: dict, now: float, *, next_stake: float | None = None) -> str | None:
     """Возвращает причину блокировки новых входов или None."""
     start = day_start_ts(now)
-    if len(db.open_trades()) >= cfg["max_open_trades"]:
+    opened = db.open_trades()
+    if len(opened) >= cfg["max_open_trades"]:
         return "достигнут лимит открытых сделок"
     limit = cfg["daily_loss_limit_pct"]
     if limit > 0:
@@ -21,6 +24,15 @@ def check(db, cfg: dict, now: float) -> str | None:
         day_start_equity = db.equity() - realized
         if day_start_equity > 0 and realized <= -limit / 100.0 * day_start_equity:
             return f"дневной стоп: убыток {realized:+.2f}$ ≥ {limit:g}%"
+        if next_stake is not None:
+            # Reserve the full worst-case loss from existing open positions
+            # plus the proposed stake. This changes neither the configured daily
+            # limit nor its existing inferred day-opening equity semantics.
+            if not math.isfinite(next_stake) or next_stake <= 0 or day_start_equity <= 0:
+                return "дневной стоп: невозможно подтвердить риск"
+            worst = realized - sum(t["stake"] for t in opened) - next_stake
+            if worst < -limit / 100.0 * day_start_equity - 1e-8:
+                return f"дневной стоп: с риском ставки {worst:+.2f}$ превысит {limit:g}%"
     return None
 
 

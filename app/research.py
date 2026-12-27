@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from .config import WINDOW_SECONDS
-from .execution import simulate_buy
+from .execution import simulate_buy, valid_fee_schedule
 
 SAMPLE_SECONDS = 5
 RETENTION_SECONDS = 14 * 86400
@@ -97,7 +97,7 @@ class TimingExperiment:
             if key in self.recorded:
                 continue
             previous = self.pending.pop(key, None)
-            if blocked or not execution_ready:
+            if blocked or not execution_ready or not valid_fee_schedule(cfg.get("fee_schedule")):
                 continue
             dec = self.strategy.evaluate(snap, {**cfg, "min_elapsed": seconds})
             if dec.action != "BUY":

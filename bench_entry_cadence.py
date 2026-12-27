@@ -18,7 +18,7 @@ class Market:
     def fast_path_ready(self, asset): return True
     async def event(self,slug):
         return {'slug':slug,'tokens':['U','D'],'outcomes':['Up','Down'], 'closed':False,
-                'tradable':True,'url':'https://example.invalid/'+slug}
+                'tradable':True,'fee_schedule':(.05,1),'url':'https://example.invalid/'+slug}
     async def book_asks(self,token): return [(.60,1000)] if token=='U' else [(.42,1000)]
 
 class Spot:

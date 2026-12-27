@@ -19,7 +19,7 @@ class FakeMD:
 
     async def event(self, slug):
         return {"slug": slug, "title": "t", "tokens": ["U", "D"], "outcomes": ["Up", "Down"],
-                "closed": False, "prices": [], "url": "https://polymarket.com/event/" + slug}
+                "closed": False, "prices": [], "fee_schedule": (.05, 1), "url": "https://polymarket.com/event/" + slug}
 
     async def book_asks(self, token):
         return [(0.60, 1000)] if token == "U" else [(0.42, 1000)]

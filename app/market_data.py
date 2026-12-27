@@ -42,8 +42,10 @@ def market_fee(m):
         return (0.0, 1.0)
     schedule = m.get("feeSchedule") or {}
     try:
+        if isinstance(schedule["rate"], bool) or isinstance(schedule["exponent"], bool):
+            return None
         rate, exponent = float(schedule["rate"]), float(schedule["exponent"])
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
     if math.isfinite(rate) and math.isfinite(exponent) and 0 <= rate <= 1 and exponent > 0:
         return rate, exponent
@@ -444,14 +446,21 @@ class MarketData:
 
     def cached_book_frame(self, asset):
         stream = self._streams.get(asset.lower())
-        if stream is None:
+        if stream is None or stream.task.done():
             return {}
-        now = time.monotonic()
-        # Do not reuse stale cached books as a fresh update for the other outcome.
-        return {token: (stream.updated_at[token],
-                        (stream.top_asks(token,12) if hasattr(stream,"top_asks") else
-                         nsmallest(12, ((p, size) for p, size in levels.items() if 0 < p < 1 and size > 0))))
-                for token, levels in stream.books.items() if now - stream.updated_at[token] <= .15}
+        now, wall = time.monotonic(), time.time()*1000
+        frames = {}
+        # Local receipt alone cannot establish source freshness (a reconnect
+        # or delayed packet may be received now but already obsolete). Keep
+        # the 150ms receipt bound and the same 2s venue bound as normal entry.
+        for token, levels in stream.books.items():
+            received = stream.updated_at.get(token)
+            seen = self._seen(wall, stream.ask_source_ms.get(token))
+            if received is None or not 0 <= now-received <= .15 or seen is None or not 0 <= wall-seen <= 2000:
+                continue
+            frames[token] = (received, stream.top_asks(token,12) if hasattr(stream,"top_asks") else
+                             nsmallest(12, ((p, size) for p, size in levels.items() if 0 < p < 1 and size > 0)))
+        return frames
 
     def sequence_health(self):
         counts = self._sequence_totals.copy()

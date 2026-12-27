@@ -41,7 +41,7 @@ def valid_fee_schedule(schedule):
         return (type(rate) in (float, int) and type(exponent) in (float, int)
                 and math.isfinite(rate) and math.isfinite(exponent)
                 and 0 <= rate <= 1 and exponent > 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
 
 

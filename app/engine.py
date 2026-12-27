@@ -9,9 +9,9 @@ import math
 import time
 from dataclasses import dataclass
 
-from . import protected_resume5, protection_fix5, adaptive5, chart5, config, eth_bounce5, risk, vol5, fresh5, fast_chart5, bid_quality5, eth_chart_relax5, btc_fresh_reversal5
+from . import protected_resume5, protection_fix5, adaptive5, chart5, config, eth_bounce5, risk, vol5, fresh5, fast_chart5, bid_quality5, eth_chart_relax5, btc_fresh_reversal5, paired_chart5
 from .calibration import comparison_report
-from .execution import simulate_buy
+from .execution import simulate_buy, valid_fee_schedule
 from .feeds import sigma_per_sec, window_open
 from .market_data import slug_for, window_epoch
 from .latency import LatencyTracker
@@ -215,7 +215,7 @@ class Engine:
             except Exception as exc:
                 log.debug("Приоритетный расчёт: %s (%s)", t["slug"], type(exc).__name__)
                 return
-            checked_at = time.time() if self._fast_mode else now
+            checked_at = max(now, time.time())
             if win:
                 known=math.ceil(checked_at)
                 self.db.finalize_market_log(t["slug"],t["end_ts"],known,win)
@@ -391,7 +391,7 @@ class Engine:
         self.rt.snap[asset] = (f"Δ{move:+.3f}% · p(Up) {p_up:.0%} · Up {up_ask or '—'} / Down {dn_ask or '—'} "
                                f"· {left:.0f}с · {REGIME_RU.get(regime, regime)}"
                                f" · {'Chainlink' if oracle else kl[-1].get('source', 'спот REST')}"
-                               f" · комиссия {'Gamma' if cfg['fee_schedule'] is not None else 'по настройке'}")
+                               f" · комиссия {'Gamma' if cfg['fee_schedule'] is not None else 'неизвестна: новые входы запрещены'}")
 
         snap = Snapshot(asset, slug, p_up, elapsed, left, regime, meta["outcomes"][ui], up_tok, up_ask,
                         meta["outcomes"][di], dn_tok, dn_ask)
@@ -459,7 +459,7 @@ class Engine:
                 details["adaptive5_signal"] = adaptive5.features(kl, epoch)
             if (chart5.START <= epoch < chart5.END or bid_quality5.enrolled(epoch, asset)
                     or fast_chart5.enrolled(epoch, asset) or eth_chart_relax5.enrolled(epoch,asset)
-                    or btc_fresh_reversal5.enrolled(epoch,asset)):
+                    or btc_fresh_reversal5.enrolled(epoch,asset) or paired_chart5.enrolled(epoch,asset)):
                 details["chart5_signal"] = chart5.features(kl, epoch)
 
         if asset == "ETH" and self.eth_flow is not None:
@@ -523,6 +523,8 @@ class Engine:
                               received=received)
 
     def compare_entry(self, snap, cfg, up_asks, dn_asks, epoch, now, previous_candidate, fingerprint=None, *, groq_context=None):
+        if not valid_fee_schedule(cfg.get("fee_schedule")):
+            return  # Do not silently substitute a configured percentage for an unknown venue tariff.
         for variant, options in (("baseline", {**cfg, "min_model_probability": 0.0}), ("filtered", cfg)):
             key = (snap.slug, variant)
             if key in self._comparison_entered:
@@ -571,6 +573,9 @@ class Engine:
 
     async def open_paper(self, meta, asset, dec, asks, open_price, epoch, now, cfg, previous_candidate=None, fingerprint=None, *,
                          received=None):
+        if not valid_fee_schedule(cfg.get("fee_schedule")):
+            self.rt.skip[asset] = "официальная комиссия не подтверждена"
+            return
         balance = self.db.state()["balance"]
         stake = balance * cfg["stake_percent"] / 100.0
         if stake < cfg["min_stake_usd"] or stake > balance:
@@ -592,6 +597,11 @@ class Engine:
                               entry_confirm=cfg.get("entry_confirm", 1)):
             self._entry_candidates[asset] = (meta["slug"], dec.token, now, fingerprint)
             self.rt.skip[asset] = "ждём повторного подтверждения входа"
+            return
+        block = risk.check(self.db, cfg, now, next_stake=stake)
+        if block:
+            self.rt.blocked = block
+            self.rt.skip[asset] = block
             return
         self.rt.skip.pop(asset, None)
         signal_at = time.monotonic()
@@ -659,15 +669,15 @@ class Engine:
                 log.warning("resolve %s: %s",slug,e)
                 return
             if win:
-                # Use the instant the actual successful response arrives,
-                # rounded upward to avoid backdating a subsecond outcome.
-                known=math.ceil(max(now,time.time())) if background else int(now)
+                # All paths use actual response receipt, never the loop start.
+                checked_at = max(now, time.time())
+                known = math.ceil(checked_at)
                 self.db.finalize_market_log(slug,end,known,win)
                 self.db.settle_comparison(slug,win)
                 self.db.settle_probes(slug,1 if win.lower()=="up" else 0)
                 if not background:
                     for t in [t for t in active_trades if t["slug"]==slug]:
-                        await self._close(t,win,now,cfg)
+                        await self._close(t,win,checked_at,cfg)
                 self._next_check.pop(slug,None)
             elif not background and now>end+VOID_AFTER:
                 for t in [t for t in self.db.open_trades() if t["slug"]==slug]:

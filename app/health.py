@@ -77,3 +77,23 @@ def worker_finished(task):
         log.error("Background task failed: %s", name, exc_info=error)
     else:
         log.warning("Background task returned: %s", name)
+
+
+async def supervise_critical(ui_run, critical_tasks):
+    """Stop the process if a core PAPER worker exits; optional workers are separate.
+
+    The host can restart the container rather than serving an apparently healthy
+    Telegram interface after the engine or settlement/report outbox has died.
+    """
+    ui_task = asyncio.create_task(ui_run, name="telegram-ui")
+    try:
+        done, _ = await asyncio.wait((ui_task, *critical_tasks), return_when=asyncio.FIRST_COMPLETED)
+        failed = next((task for task in critical_tasks if task in done), None)
+        if failed is not None:
+            # Worker cancellation or a clean return is equally unexpected.
+            raise RuntimeError(f"Critical PAPER worker stopped: {failed.get_name()}")
+        await ui_task
+    finally:
+        if not ui_task.done():
+            ui_task.cancel()
+        await asyncio.gather(ui_task, return_exceptions=True)
