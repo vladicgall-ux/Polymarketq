@@ -13,7 +13,7 @@ import math
 from pathlib import Path
 import sqlite3
 
-from . import adaptive5, chart5, vol5
+from . import adaptive5, chart5, vol5, loss_guard5
 from .execution import PAPER_BAND, simulate_buy
 from .report_decode import decode as decode_snapshot
 
@@ -77,10 +77,18 @@ def replay(items, now, assets=ASSETS):
     """One fixed ledger, same entry math and risk order as adaptive5.replay."""
     study = Study()
     r = study.result
+    guard = loss_guard5.LossGuard()
+    def settle(stamp):
+        n = len(r.closed)
+        r.settle(stamp)
+        if len(r.closed)>n:
+            known,_,pnl,_ = r.closed[-1]
+            guard.settle(known,pnl)
+        guard.observe(stamp)
     for d in items:
         if d.asset not in assets or d.stamp > now*1000:
             continue
-        r.settle(d.stamp)
+        settle(d.stamp)
         if r.opened is not None:
             r.skips['предыдущая позиция не рассчитана'] += 1
             continue
@@ -96,6 +104,9 @@ def replay(items, now, assets=ASSETS):
         side,shares,stamp,mode = trade
         if stamp != d.stamp:
             raise ValueError('control decision timestamp mismatch')
+        if not guard.permits(d.stamp):
+            r.skips[loss_guard5.REASON] += 1
+            continue
         if not r.guard.permits(stake,r.balance):
             r.skips['дневной лимит потери/отдачи пика'] += 1
             continue
@@ -104,7 +115,8 @@ def replay(items, now, assets=ASSETS):
         r.modes[mode] += 1
         study.entries[d.asset] += 1
         study.trace.append((d.stamp,d.asset,d.start,stake,side,shares))
-    r.settle(now*1000)
+    settle(now*1000)
+    r.prospective_loss_streak = guard
     return study
 
 

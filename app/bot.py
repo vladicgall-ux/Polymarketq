@@ -953,7 +953,12 @@ class TelegramUI:
         async def resume(m: Message):
             self.db.put_setting("_streak_reset", self.db.max_closed_id())
             self.db.pause(False)
-            await m.answer("▶️ Торговля возобновлена.")
+            from . import risk
+            now = time.time()
+            if not risk.main_loss_guard(self.db,now).permits(int(now*1000)):
+                await m.answer("Ручная пауза снята. Защита после пяти убытков сохраняется до завтра; сбор данных продолжается.")
+            else:
+                await m.answer("▶️ Торговля возобновлена.")
 
         @d.message(Command("papertest"))
         async def papertest(m: Message, command: CommandObject):

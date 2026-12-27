@@ -9,7 +9,7 @@ import math
 import time
 from dataclasses import dataclass
 
-from . import protected_resume5, protection_fix5, adaptive5, chart5, config, eth_bounce5, risk, vol5, fresh5, fast_chart5, bid_quality5, eth_chart_relax5, btc_fresh_reversal5, paired_chart5
+from . import protected_resume5, protection_fix5, adaptive5, chart5, config, eth_bounce5, risk, loss_guard5, vol5, fresh5, fast_chart5, bid_quality5, eth_chart_relax5, btc_fresh_reversal5, paired_chart5
 from .calibration import comparison_report
 from .execution import simulate_buy, valid_fee_schedule
 from .feeds import sigma_per_sec, window_open
@@ -705,10 +705,18 @@ class Engine:
             self._report_confirmed_at[t["id"]] = now
         self.latency.observe(t["asset"], "result", (now - t["end_ts"]) * 1000)
         self._report_ready.set()
-        if risk.loss_streak_hit(self.db, cfg):
+        warning = None
+        if now >= loss_guard5.START:
+            daily = risk.main_loss_guard(self.db, now)
+            if daily.triggered_at == int(now)*1000:
+                warning = "⏸ <b>Дневная защитная пауза:</b> 5 убыточных закрытий подряд. Новые PAPER-входы до завтра остановлены."
+        # Default five-loss protection now clears next local day. Preserve any
+        # separately configured legacy loss-streak threshold and manual pause.
+        if (now < loss_guard5.START or cfg['max_loss_streak'] != 5) and risk.loss_streak_hit(self.db, cfg):
             self.db.pause(True)
             warning = (f"⏸ <b>Авто-пауза:</b> {cfg['max_loss_streak']} убытков подряд. "
                        "Проверьте /calibration и настройки, затем /resume.")
+        if warning:
             if self._fast_mode:
                 self._entry_messages.put_nowait((warning, None))
             else:

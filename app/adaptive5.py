@@ -14,7 +14,7 @@ import math
 from pathlib import Path
 import sqlite3
 
-from . import reverse5, vol5
+from . import reverse5, vol5, loss_guard5
 from . import paper_retirement as retirement
 from .reverse5_sessions import Event
 from .execution import PAPER_BAND, simulate_buy
@@ -207,7 +207,7 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
     r = Result()
     if loss_streak and protected:
         raise ValueError("use one independent protection rule")
-    streak = None
+    streak = loss_guard5.LossGuard()
     if loss_streak:
         from .triple5 import LossStreakGuard
         streak = LossStreakGuard()
@@ -215,11 +215,10 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
     def settle(through):
         n = len(r.closed)
         r.settle(through)
-        if streak is not None:
-            if len(r.closed)>n:
-                stamp,_,pnl,_=r.closed[-1]
-                streak.settle(stamp,pnl)
-            streak.observe(through)
+        if len(r.closed)>n:
+            stamp,_,pnl,_=r.closed[-1]
+            streak.settle(stamp,pnl)
+        streak.observe(through)
 
     def record(window, reason):
         if audit is not None:
@@ -268,7 +267,7 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
             r.recovery.reject()
             continue
         side,shares,_,mode = trade
-        if streak is not None and not streak.permits(stamp):
+        if not streak.permits(stamp):
             r.skips['пауза после 5 убытков подряд'] += 1
             record(start, 'пауза после 5 убытков подряд')
             r.recovery.reject()
@@ -290,7 +289,8 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
             r.events.append(r.entry_event)
         r.modes[mode] += 1
     settle(now*1000)
-    if streak is not None:r.loss_streak=streak
+    if loss_streak: r.loss_streak=streak  # existing historical five-loss arm unchanged
+    else: r.prospective_loss_streak=streak
     return r
 
 

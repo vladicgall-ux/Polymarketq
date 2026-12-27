@@ -7,7 +7,7 @@ import time
 from collections import Counter
 from datetime import datetime, timezone
 
-from . import edge, flow_learning, oracle_learning, paper_learning
+from . import edge, flow_learning, oracle_learning, paper_learning, loss_guard5
 
 START = 300
 STAKE_PCT = 0.03
@@ -135,6 +135,11 @@ class EthWallet:
                 return
             if c.execute(f"SELECT 1 FROM {self._windows} WHERE window_end=?", (end,)).fetchone():
                 return
+            if now >= loss_guard5.START:
+                closed = c.execute(f"SELECT release_ms,pnl FROM {self._windows} WHERE status='CLOSED' AND release_ms>=? AND release_ms<=? ORDER BY release_ms,window_end", (loss_guard5.START*1000,int(now*1000)))
+                if not loss_guard5.from_closed(closed,int(now*1000)).permits(int(now*1000)):
+                    self._skip(c,end,"","BLOCKED",loss_guard5.REASON)
+                    return
             rows = _journal_rows(c, end, now)
             if elapsed > LAST_TICK_FOR_ENTRY:
                 # The worker may have restarted. Do not invent a decision or a backdated fill.

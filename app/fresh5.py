@@ -9,7 +9,7 @@ from pathlib import Path
 import sqlite3
 import statistics
 
-from . import adaptive5, fill5audit, vol5
+from . import adaptive5, fill5audit, vol5, dense5read
 from . import paper_retirement as retirement
 START=int(datetime(2026,12,23,0,25,tzinfo=vol5.LOCAL).timestamp())
 END=adaptive5.END
@@ -29,10 +29,7 @@ def pair(start,samples,after=0):
 
 def rows(path,now):
     with closing(sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro',uri=True,timeout=3)) as db:
-        records=db.execute("""SELECT f.asset,f.slug,f.end_ts,f.observed_ms,f.snapshot,o.winner,o.known_ts
-          FROM market_log_fresh5 f LEFT JOIN market_log_outcomes o ON o.slug=f.slug AND o.end_ts=f.end_ts
-          WHERE f.end_ts>=? AND f.end_ts<=? AND f.observed_ms<=?
-          ORDER BY f.end_ts,f.slug,f.observed_ms""",(START+300,min(END,now+300),now*1000)).fetchall()
+        records=list(dense5read.records(db,START+300,min(END,now+300),now))
     result=[]
     for _,g in groupby(records,key=lambda x:x[1]):
         group=list(g);asset,slug,end,_,_,winner,known=group[0]

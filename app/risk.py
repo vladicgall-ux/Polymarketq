@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 
-from . import config
+from . import config, loss_guard5
 
 
 def day_start_ts(now: float, offset_hours: int = None) -> int:
@@ -33,7 +33,17 @@ def check(db, cfg: dict, now: float, *, next_stake: float | None = None) -> str 
             worst = realized - sum(t["stake"] for t in opened) - next_stake
             if worst < -limit / 100.0 * day_start_equity - 1e-8:
                 return f"дневной стоп: с риском ставки {worst:+.2f}$ превысит {limit:g}%"
+    if next_stake is not None and now >= loss_guard5.START and not main_loss_guard(db,now).permits(int(now*1000)):
+        return loss_guard5.REASON
     return None
+
+
+def main_loss_guard(db, now):
+    if now < loss_guard5.START:
+        return loss_guard5.LossGuard()
+    with db._ro() as c:
+        rows = c.execute("SELECT closed_ts*1000,pnl FROM trades WHERE status='CLOSED' AND closed_ts>=? AND closed_ts<=? ORDER BY closed_ts,id", (loss_guard5.START, int(now))).fetchall()
+    return loss_guard5.from_closed(rows, int(now*1000))
 
 
 def loss_streak_hit(db, cfg: dict) -> bool:

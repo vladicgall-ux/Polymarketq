@@ -5,6 +5,7 @@ import math
 import time
 
 from . import book15, pair15
+from . import loss_guard5
 from .execution import PAPER_BAND, fee_per_share, simulate_buy
 from .research15 import ASSETS, LAG_MS, WINDOW, pair_ready
 
@@ -383,6 +384,8 @@ class Late15:
                     elif (min(p, second.raw) < (PROBE_MIN if probe else MIN_P) or
                           min(p-signal.quote, p-second.quote, second.raw-second.quote) < EDGE):
                         status = "filter"
+                    elif after["received_ms"] >= loss_guard5.START*1000 and not self.loss_guard(db,i,after["received_ms"]).permits(after["received_ms"]):
+                        status = "guard5"
                     elif db.execute("SELECT cash FROM late15_cash WHERE model=?", (i,)).fetchone()[0] < STAKE:
                         status = "cash"
                     else:
@@ -408,7 +411,7 @@ class Late15:
                                 book15.record(db, asset, start, first, after, signal, second, p,
                                               STAKE, INITIAL, PROBE_MIN, EDGE)
                 reason = {"paper":"вход", "watch":"наблюдение 70–75¢", "filter":"низкая оценка",
-                          "cash":"нет средств", None:"уже учтено"}.get("paper" if "paper" in outcomes else next(iter(outcomes),None))
+                          "cash":"нет средств", "guard5":loss_guard5.REASON, None:"уже учтено"}.get("paper" if "paper" in outcomes else next(iter(outcomes),None))
             if timing:
                 db.execute("INSERT OR IGNORE INTO late15_timing_checks VALUES(?,?,?,?)",
                            (asset,start,stamp//1000,reason))
@@ -417,6 +420,13 @@ class Late15:
             table = "late15_probe_checks" if probe else "late15_checks"
             db.execute(f"INSERT OR IGNORE INTO {table} VALUES(?,?,?)", (asset,stamp//1000,reason))
             db.execute(f"DELETE FROM {table} WHERE stamp<?", (stamp//1000-7*DAY,))
+
+    @staticmethod
+    def loss_guard(db,model,stamp):
+        # Only actual model-specific debits with settled known outcome count;
+        # watch/filter/rejected rows are observations, never financial losses.
+        rows = db.execute("SELECT known*1000,CASE WHEN won=1 THEN qty-? ELSE -? END FROM late15 WHERE model=? AND status='paper' AND qty>0 AND won IN (0,1) AND known>=? AND known<=? ORDER BY known,asset,start",(STAKE,STAKE,model,loss_guard5.START,stamp//1000))
+        return loss_guard5.from_closed(rows,stamp)
 
     def open_markets(self):
         with closing(self.research.connect()) as db:

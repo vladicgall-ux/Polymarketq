@@ -3,7 +3,7 @@ from collections import Counter
 import json
 import math
 
-from . import pair15
+from . import pair15, loss_guard5
 from .execution import PAPER_BAND, simulate_buy
 from .research15 import pair_ready, WINDOW
 
@@ -54,6 +54,11 @@ def decision(first, after, side, p, initial, delayed, floor, edge):
 def record(db, asset, start, first, after, signal, second, p, stake, initial, floor, edge):
     """Called only for a newly committed control fill, in the same transaction."""
     estimate, reason = decision(first, after, signal.side, p, signal.quote, second.quote, floor, edge)
+    if reason == "вход" and after["received_ms"] >= loss_guard5.START*1000:
+        stamp = after["received_ms"]
+        rows = db.execute("SELECT known*1000,CASE WHEN won=1 THEN qty-? ELSE -? END FROM late15 WHERE model=? AND status='paper' AND qty>0 AND won IN (0,1) AND known>=? AND known<=? ORDER BY known,asset,start", (stake,stake,MODEL,loss_guard5.START,stamp//1000))
+        if not loss_guard5.from_closed(rows,stamp).permits(stamp):
+            reason = loss_guard5.REASON
     if reason == "вход":
         db.execute("INSERT OR IGNORE INTO late15_cash VALUES(?,?)", (MODEL,initial))
         if db.execute("SELECT cash FROM late15_cash WHERE model=?", (MODEL,)).fetchone()[0] < stake:

@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from . import pair15, unified15
+from . import pair15, unified15, loss_guard5
 from .research15 import ASSETS, WINDOW, pair_ready
 
 INITIAL = 300.
@@ -139,6 +139,8 @@ class Lag15Wallet:
             if side:
                 if db.execute("SELECT 1 FROM fills WHERE winner IS NULL").fetchone():
                     reason = "предыдущая позиция не рассчитана"
+                elif decision_time >= loss_guard5.START and not self.loss_guard(db,int(decision_time*1000)).permits(int(decision_time*1000)):
+                    reason = loss_guard5.REASON
                 else:
                     stake = cash * FRACTION
                     reason, qty = fill(start, side, threshold, pair15.schedule(meta.get("fee")), first, after, stake)
@@ -147,6 +149,11 @@ class Lag15Wallet:
                                    (asset,start,after["received_ms"],side,stake,qty))
                         db.execute("UPDATE state SET cash=cash-?", (stake,))
             db.execute("INSERT INTO observations VALUES(?,?,?,?,?)", (asset,start,stamp,reason,int(side is not None)))
+
+    @staticmethod
+    def loss_guard(db,stamp):
+        rows = db.execute("SELECT known*1000,pnl FROM fills WHERE winner IS NOT NULL AND known>=? AND known<=? ORDER BY known,asset,start", (loss_guard5.START,stamp//1000))
+        return loss_guard5.from_closed(rows,stamp)
 
     def open_markets(self):
         if not self.path.exists():

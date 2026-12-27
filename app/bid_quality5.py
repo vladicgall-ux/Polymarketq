@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 import sqlite3
 
-from . import adaptive5, fast_chart5, vol5
+from . import adaptive5, fast_chart5, vol5, dense5read
 from .report_decode import decode as decode_snapshot
 
 START = int(datetime(2026, 12, 27, 16, 40, tzinfo=vol5.LOCAL).timestamp())
@@ -66,10 +66,7 @@ def entry(start,samples,stake,*,quality=False):
 
 def rows_for(path,now):
     with closing(sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro',uri=True,timeout=3)) as db:
-        raw = db.execute("""SELECT f.asset,f.slug,f.end_ts,f.observed_ms,f.snapshot,o.winner,o.known_ts
-          FROM market_log_fresh5 f LEFT JOIN market_log_outcomes o ON f.slug=o.slug AND f.end_ts=o.end_ts
-          WHERE f.asset='BTC' AND f.end_ts>=? AND f.end_ts<=? AND f.observed_ms<=?
-          ORDER BY f.end_ts,f.slug,f.observed_ms""",(START+300,min(END,now+300),now*1000)).fetchall()
+        raw=list(dense5read.records(db,START+300,min(END,now+300),now,asset='BTC'))
     result=[]
     for _,g in groupby(raw,key=lambda row:row[1]):
         group=list(g); asset,slug,end,_,_,winner,known=group[0]

@@ -10,7 +10,7 @@ import logging
 from .report_decode import report_cache
 from datetime import datetime
 
-from . import adaptive5, bounce5, chart5, chart5_price, combined5, diagnostics5, eth_bounce5, fill5audit, fresh5, mirror5, mirror5wide, protected_resume5, triple5, vol5, fast_chart5, bid_quality5, eth_chart_relax5, btc_fresh_reversal5, entry_health5, paired_chart5
+from . import adaptive5, bounce5, chart5, chart5_price, combined5, diagnostics5, eth_bounce5, fill5audit, fresh5, mirror5, mirror5wide, protected_resume5, triple5, vol5, fast_chart5, bid_quality5, eth_chart_relax5, btc_fresh_reversal5, entry_health5, paired_chart5, loss_guard5
 
 log = logging.getLogger(__name__)
 
@@ -87,6 +87,11 @@ def _collect(path, now):
                         body += "\n\nОбщий BTC/ETH недоступен: ошибка расчёта."
             if not isinstance(body, str) or not body.strip():
                 raise ValueError("empty report")
+            if now >= loss_guard5.START and name == "chart5":
+                body += ("\n\nЕдиная защита PAPER с " + loss_guard5.STAMP + ": все действующие отдельные 5m-портфели "
+                         "дополнительно приостанавливаются до следующего местного дня после 5 подряд отрицательных закрытых результатов. "
+                         "Нулевой результат прерывает серию; открытые/нерассчитанные не считаются. "
+                         "Прежние лимиты и архивы сохранены; существовавшие тесты защиты 5 убытков продолжают прежний учёт.")
         except Exception:
             log.exception("PAPER report section failed: %s", name)
             body = "Раздел недоступен: ошибка расчёта. Результаты не подставлены."

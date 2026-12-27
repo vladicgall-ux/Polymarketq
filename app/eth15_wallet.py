@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from . import unified15 as u
+from . import loss_guard5
 from .research15 import WINDOW
 
 INITIAL = 300.
@@ -72,6 +73,19 @@ class Eth15Wallet:
                 payout=qty if row[0]==side else 0.
                 db.execute("UPDATE decisions SET winner=?,pnl=? WHERE start=?",(row[0],payout-stake,start))
                 db.execute("UPDATE state SET cash=cash+? WHERE id=1",(payout,))
+                # The legacy decisions table has no settlement receipt field.
+                # Add a new-only guard ledger, never infer/backfill old closures.
+                observed = row[1]*1000  # authoritative persisted receipt, not a reconstruction
+                if observed >= loss_guard5.START*1000:
+                    db.execute("CREATE TABLE IF NOT EXISTS guard5_closures(start INTEGER PRIMARY KEY,known_ms INTEGER NOT NULL,pnl REAL NOT NULL)")
+                    db.execute("INSERT OR IGNORE INTO guard5_closures VALUES(?,?,?)",(start,observed,payout-stake))
+
+    @staticmethod
+    def loss_guard(db,stamp):
+        if stamp < loss_guard5.START*1000 or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guard5_closures'").fetchone():
+            return loss_guard5.LossGuard()
+        rows = db.execute("SELECT known_ms,pnl FROM guard5_closures WHERE known_ms>=? AND known_ms<=? ORDER BY known_ms,start",(loss_guard5.START*1000,stamp))
+        return loss_guard5.from_closed(rows,stamp)
 
     def prepare(self, asset, start, first, fee):
         stamp = first["received_ms"]
@@ -85,6 +99,8 @@ class Eth15Wallet:
             args = (start, stamp, since, stake)
             if db.execute("SELECT 1 FROM decisions WHERE side IS NOT NULL AND winner IS NULL").fetchone():
                 return Plan(*args, "предыдущая позиция не рассчитана")
+            if not self.loss_guard(db,stamp).permits(stamp):
+                return Plan(*args,loss_guard5.REASON)
         if u.pair15.schedule(fee) is None:
             return Plan(*args, "нет комиссии")
         if not u.pair15.fresh(first, start):
@@ -117,6 +133,8 @@ class Eth15Wallet:
             if plan.choice:
                 if db.execute("SELECT 1 FROM decisions WHERE side IS NOT NULL AND winner IS NULL").fetchone():
                     reason = "предыдущая позиция не рассчитана"
+                elif after is not None and not self.loss_guard(db,after["received_ms"]).permits(after["received_ms"]):
+                    reason = loss_guard5.REASON
                 elif stake != cash * FRACTION:
                     reason = "средства изменились после прогноза"
                 elif not plan.stamp <= ready_ms <= plan.stamp + 2000:
