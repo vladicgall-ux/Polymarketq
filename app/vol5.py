@@ -54,7 +54,7 @@ def select(times):
             return first, second
 
 
-def entries(feature, first, second, fee, *, slippage=.02):
+def entries(feature, first, second, fee, *, slippage=.02, max_ask_growth=.02):
     """Each frame is (up ask, up size, down ask, down size). No outcome input."""
     state, move = feature
     if state not in STATES or move not in (*SIDES, None) or not fee:
@@ -73,7 +73,7 @@ def entries(feature, first, second, fee, *, slippage=.02):
         if side is None:
             continue
         i = 0 if side == "up" else 2
-        if second[i] > first[i] + .020000001:
+        if second[i] > first[i] + max_ask_growth + 1e-9:
             continue
         for frame in (first, second):
             ask, size = frame[i:i+2]

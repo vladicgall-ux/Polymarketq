@@ -73,7 +73,7 @@ def classify(feat):
         return None, 'нет новых признаков'
 
 
-def entry(start, samples, stake, *, classifier=classify, selected_pair=None, confirmation_ms=5000):
+def entry(start, samples, stake, *, classifier=classify, selected_pair=None, confirmation_ms=5000, max_ask_growth=.02):
     pair = selected_pair if selected_pair is not None else vol5.select(sorted(samples))
     if not pair:
         return None, 'нет пары снимков'
@@ -91,7 +91,7 @@ def entry(start, samples, stake, *, classifier=classify, selected_pair=None, con
         if not a or not b or not fee or fee != second.get('fee_schedule'):
             return None, 'стаканы или комиссия'
         # Same geometry, full stake and cost band as the reversal control.
-        if not vol5.entries(('normal',side),a,b,fee).get(vol5.RULES[1]):
+        if not vol5.entries(('normal',side),a,b,fee,max_ask_growth=max_ask_growth).get(vol5.RULES[1]):
             return None, 'условия цены/глубины'
         i = 0 if side == 'up' else 2
         # Demand non-decreasing normalized quote for chosen side across the delay.

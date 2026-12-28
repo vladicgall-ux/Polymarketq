@@ -84,13 +84,13 @@ def control_signal(f):
         return None,'нет признаков графика 5m'
 
 
-def control(start,samples,stake):
+def control(start,samples,stake,*,max_ask_growth=.02):
     # Existing reversal signal, with the same book checks, confirmation and cost.
-    return fill(start,samples,stake,lambda _:control_signal(feature_for(samples,start,(start+300000)//1000)))
+    return fill(start,samples,stake,lambda _:control_signal(feature_for(samples,start,(start+300000)//1000)),max_ask_growth=max_ask_growth)
 
 
-def fill(start,samples,stake,classifier):
-    trade,reason=adaptive5.entry(start,samples,stake,classifier=classifier)
+def fill(start,samples,stake,classifier,*,max_ask_growth=.02):
+    trade,reason=adaptive5.entry(start,samples,stake,classifier=classifier,max_ask_growth=max_ask_growth)
     if trade and stake/trade[1] < MIN_COST-1e-12:
         return None,"итоговая цена ниже 27¢"
     return trade,reason
