@@ -63,6 +63,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("combined5", "BTC · единый портфель PAPER"),
             ("quality5", "BTC/ETH · качество исполнения PAPER"),
             ("reportall", "Все активные тесты BTC/ETH PAPER"),
+            ("ordercheck", "Самопроверка симулятора ордеров"),
             ("apicheck", "Геофильтр и доступ к API Polymarket"),
             ("triple5", "BTC · три контроля · общий PAPER"),
             ("diagnostics5", "BTC/ETH · качество данных PAPER"),
@@ -940,6 +941,13 @@ class TelegramUI:
                     if accepted else "Этот тест не ждёт одобрения. Проверь /lab.")
             stopped = await asyncio.to_thread(self.lab.store.stop, ident)
             await m.answer(f"Тест #{ident} остановлен." if stopped else "Нет такого активного предложения или теста.")
+
+        @d.message(Command("ordercheck"))
+        async def order_check_report(m: Message):
+            if m.forward_origin or m.via_bot:
+                return
+            from .order_preview import self_check
+            await m.answer(html.escape(self_check()))
 
         @d.message(Command("apicheck"))
         async def api_check_report(m: Message):
