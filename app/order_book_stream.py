@@ -23,6 +23,7 @@ class OrderBookStream:
         self.ask_source_ms = {}
         self.bid_source_ms = {}
         self.sequence = {}  # per outcome, shared by bid and ask deltas
+        self.verified_state = {}  # isolated research: complete sequenced, top-verified state
         self._ask_order = {}  # immutable ordered levels, invalidated on content changes
         self._bid_top = {}    # immutable top ten, separate from timestamps
         self.resync = {}  # outcome -> monotonic time when invalidated
@@ -81,6 +82,7 @@ class OrderBookStream:
         return epoch, seq
 
     def _invalidate(self, token):
+        getattr(self, "verified_state", {}).pop(token, None)
         for mapping in (self.books, self.bids, self.updated_at, self.bid_updated_at,
                         self.ask_source_ms, self.bid_source_ms, self.sequence,
                         self._ask_order, self._bid_top):
@@ -93,6 +95,8 @@ class OrderBookStream:
         return False
 
     def apply(self, message):
+        if not hasattr(self, "verified_state"):
+            self.verified_state = {}
         events = message if isinstance(message, list) else [message]
         changed = False
         requests = set()
@@ -146,6 +150,13 @@ class OrderBookStream:
                     self.sequence.pop(token, None)
                 else:
                     self.sequence[token] = position
+                # No effect on the existing book/price path. Only an authoritative
+                # numbered full snapshot with both halves establishes this lineage.
+                if (position is not None and source is not None and "bids" in event
+                        and asks and bids and max(bids) < min(asks)):
+                    self.verified_state[token] = (position, source, int(time.time()*1000))
+                else:
+                    self.verified_state.pop(token, None)
                 if self.resync.pop(token, None) is not None:
                     self.sequence_counts["recovered"] += 1
                     requests.discard(token)
@@ -203,6 +214,25 @@ class OrderBookStream:
                         book[price] = size
                     else:
                         book.pop(price, None)
+                    # A fresh BUY delta can certify an unchanged ask, but only
+                    # from a previously verified full snapshot, consecutive ID,
+                    # both reported top prices matching the reconstructed ladders.
+                    verified = self.verified_state.get(token)
+                    if verified is not None:
+                        top_ok = False
+                        if (previous == verified[0] and position is not None
+                                and position == (previous[0],previous[1]+1) and source is not None
+                                and source >= verified[1]):
+                            try:
+                                ask = min(self.books[token]); bid = max(self.bids[token])
+                                top_ok = (bid < ask and abs(float(change['best_ask'])-ask)<1e-10
+                                          and abs(float(change['best_bid'])-bid)<1e-10)
+                            except (KeyError, ValueError, TypeError):
+                                pass
+                        if top_ok:
+                            self.verified_state[token] = (position, source, int(time.time()*1000))
+                        else:
+                            self.verified_state.pop(token,None)
 
         if changed and self.on_update:
             self.on_update()
@@ -253,6 +283,7 @@ class OrderBookStream:
                 self.ask_source_ms.clear()
                 self.bid_source_ms.clear()
                 self.sequence.clear()
+                self.verified_state.clear()
                 self.resync.clear()
                 self._ask_order.clear()
                 self._bid_top.clear()

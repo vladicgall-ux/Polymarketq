@@ -1,0 +1,267 @@
+"""Forward-only PAPER study: fixed time slots, strict depth, verified book state.
+
+No orders, account keys, existing portfolio changes, or winner-aware selection.
+Every simulated fill uses the recorded post-decision book, not the earlier quote.
+"""
+from collections import Counter, defaultdict
+from contextlib import closing
+from dataclasses import dataclass, field
+from datetime import datetime
+import json
+import math
+from pathlib import Path
+import sqlite3
+
+from . import adaptive5, chart5, loss_guard5, vol5
+from .execution import PAPER_BAND, fee_per_share, in_band, simulate_buy, valid_fee_schedule
+from .strategy import norm_cdf
+
+START = int(datetime(2026,12,28,12,15,tzinfo=vol5.LOCAL).timestamp())
+END = START + 72*3600
+ASSETS = ('BTC','ETH')
+PHASES = (75,105,135)
+VARIANTS = (("Контроль: одна пара, 1 уровень",1,1,False),
+            ("Три пары, 1 уровень",3,1,False),
+            ("Три пары, 10 уровней",3,10,False),
+            ("Три пары, 10 уровней + проверенный WS",3,10,True))
+SLIP=.02
+
+
+def enrolled(epoch, asset):
+    return asset in ASSETS and START <= epoch < END
+
+
+def slot_for(epoch, observed):
+    """Fixed slots; no best-price search inside a slot. Last is >=250ms later."""
+    t=observed-epoch
+    for i,phase in enumerate(PHASES):
+        for j,(lo,hi) in enumerate(((phase,phase+1),(phase+6,phase+7),(phase+7.25,phase+8.75))):
+            if lo <= t < hi:
+                return i*3+j
+    return None
+
+
+def first_minute_features(bars, epoch):
+    # chart5 ignores the final/live row. Pin the prefix at first-minute close,
+    # even when the 105/135-second evaluation sees later Binance candles.
+    return chart5.features([r for r in bars if r['t'] <= epoch+60], epoch)
+
+
+def p_twap_proxy(spot, opening, sigma, remaining):
+    """Brownian/log-price approximation before the final 60s TWAP begins.
+    For Brownian motion, variance of a future L-average is sigma²*(T-2L/3).
+    Binance reference is not Chainlink, and this is not an entry signal.
+    """
+    if not all(isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v) for v in (spot,opening,sigma,remaining)):
+        return None
+    if not (spot>0 and opening>0 and sigma>0 and remaining>=60):
+        return None
+    return norm_cdf(math.log(spot/opening)/(sigma*math.sqrt(remaining-40)))
+
+
+def numeric(v):
+    return isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v)
+
+
+def frame(raw, stamp, earliest=0):
+    """Two coherent asks and bids, unique levels, venue/receipt-derived timestamps."""
+    try:
+        if not isinstance(raw,dict):return None
+        quotes={}
+        for side in vol5.SIDES:
+            seen=raw['book_seen_ms'][side]
+            bseen,bids=raw['bid_snapshot'][side]
+            if not all(numeric(t) and earliest<=t<=stamp and stamp-t<=2000 for t in (seen,bseen)):
+                return None
+            asks=raw[side+'_asks']
+            if not asks or not bids:return None
+            if any(not (numeric(p) and numeric(q) and 0<p<1 and q>0) for p,q in [*asks,*bids]):return None
+            if len({p for p,q in asks})!=len(asks) or len({p for p,q in bids})!=len(bids):return None
+            asks=sorted(asks);bids=sorted(bids,reverse=True)
+            if bids[0][0]>=asks[0][0]:return None
+            quotes[side]=(asks,bids)
+        total=sum(v[0][0][0] for v in quotes.values())
+        if not 1-1e-9<=total<=1.03+1e-9:return None
+        return quotes
+    except (ValueError,TypeError,KeyError,IndexError,AttributeError):
+        return None
+
+
+def select_frame(raw,stamp,earliest,verified):
+    normal=frame(raw.get('legacy'),stamp,earliest)
+    if normal is not None:return normal
+    # Fallback only for missing/invalid evidence; never select on price or winner.
+    return frame(raw.get('verified'),stamp,earliest) if verified else None
+
+
+def quote_cost(ask,fee):
+    price=ask+SLIP
+    return price+fee_per_share(price,fee)
+
+
+def attempt(triple,stake,levels,verified):
+    """A fixed triple's confirmed direction and post-delay simulated fill."""
+    try:
+        (t,a),(u,b),(v,c)=triple
+        if not (5000<=u-t<=12000 and 250<=v-u<=2750):return None,'интервал/повторная проверка'
+        side,reason=chart5.control_signal(a.get('features') or {})
+        if not side:return None,reason
+        bside,_=chart5.control_signal(b.get('features') or {})
+        cside,_=chart5.control_signal(c.get('features') or {})
+        if side!=bside or side!=cside:return None,'сигнал изменился/утрачен'
+        fee=a.get('fee');
+        if not valid_fee_schedule(fee) or fee!=b.get('fee') or fee!=c.get('fee'):
+            return None,'комиссия отсутствует/изменилась'
+        fa=select_frame(a,t,0,verified);fb=select_frame(b,u,t+5000,verified);fc=select_frame(c,v,u,verified)
+        if not fa:return None,'первый стакан не подтверждён'
+        if not fb:return None,'второй стакан не подтверждён'
+        if not fc:return None,'стакан после задержки не подтверждён'
+        ap,bp,cp=[f[side][0][0][0] for f in (fa,fb,fc)]
+        if bp>ap+.020000001 or cp>bp+.020000001:return None,'рост ask больше 2¢'
+        for f in (fa,fb,fc):
+            price,size=f[side][0][0]
+            if not in_band(price,quote_cost(price,fee),PAPER_BAND):return None,'цена вне диапазона'
+            if levels==1 and size<vol5.SIZE:return None,'лучший уровень меньше 9 акций'
+        if bp/sum(q[0][0][0] for q in fb.values())<ap/sum(q[0][0][0] for q in fa.values())-1e-9:
+            return None,'нет подтверждения стаканом'
+        fills=[simulate_buy(f[side][0][:levels],stake,0.,SLIP,fee,band=PAPER_BAND) for f in (fa,fb,fc)]
+        if not all(fills):return None,'не хватает полной глубины'
+        if any(f['break_even']<chart5.MIN_COST-1e-12 for f in fills[1:]):return None,'итоговая цена ниже 27¢'
+        return (side,fills[-1]['shares'],v),None
+    except (ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError,ZeroDivisionError):
+        return None,'некорректный снимок'
+
+
+class Sampler:
+    def __init__(self):
+        self.epoch=None;self.seen=set()
+
+    def due(self,slug,asset,epoch,observed):
+        if not enrolled(epoch,asset):return None
+        if epoch!=self.epoch:
+            self.epoch=epoch;self.seen.clear()
+        slot=slot_for(epoch,observed)
+        if slot is not None and (slug,slot) not in self.seen:return slot
+        return None
+
+    def record(self,db,slug,asset,epoch,slot,observed,payload):
+        if not enrolled(epoch,asset) or slot!=slot_for(epoch,observed):return
+        key=(slug,slot)
+        if key in self.seen:return
+        db.log_smart5(slug,asset,epoch+300,slot,int(observed*1000),json.dumps(payload,separators=(',',':'),allow_nan=False))
+        self.seen.add(key)
+
+
+@dataclass(frozen=True)
+class Window:
+    asset:str
+    start:int # milliseconds
+    frames:dict
+    winner:str|None=None
+    known:int|None=None # seconds when recorded
+
+
+@dataclass
+class Study:
+    result:adaptive5.Result=field(default_factory=adaptive5.Result)
+    opens:Counter=field(default_factory=Counter)
+    trace:list=field(default_factory=list)
+    attempted:int=0
+    missing:int=0
+
+
+def replay(windows,now,pairs,levels,verified):
+    study=Study();r=study.result;guard=loss_guard5.LossGuard();attempts=[];entered=set();seen=set()
+    for w in windows:
+        key=(w.asset,w.start)
+        if key in seen:raise ValueError('duplicate market window')
+        seen.add(key)
+        if not enrolled(w.start//1000,w.asset):continue
+        for i in range(pairs):
+            frames=tuple(w.frames.get(3*i+j) for j in range(3))
+            if not all(frames):
+                if w.start+(PHASES[i]+8.75)*1000<=now*1000:study.missing+=1
+                continue
+            if any(not (w.start<=t<=now*1000 and slot_for(w.start//1000,t/1000)==3*i+j) for j,(t,_) in enumerate(frames)):
+                study.missing+=1;continue
+            attempts.append((frames[-1][0],ASSETS.index(w.asset),w.start,i,w,frames))
+    for stamp,_,__,i,w,frames in sorted(attempts,key=lambda x:x[:4]):
+        if (w.asset,w.start) in entered:continue
+        prev=len(r.closed);r.settle(stamp)
+        if len(r.closed)>prev:
+            known,_,pnl,_=r.closed[-1];guard.settle(known,pnl)
+        guard.observe(stamp)
+        if r.opened is not None:
+            r.skips['предыдущая позиция не рассчитана']+=1;continue
+        stake=math.floor(r.balance*3+1e-9)/100
+        r.guard.observe(stamp,r.balance)
+        if stake<=0 or stake>r.balance:
+            r.skips['не хватает баланса']+=1;continue
+        study.attempted+=1
+        trade,reason=attempt(frames,stake,levels,verified)
+        if not trade:r.skips[reason]+=1;continue
+        if not guard.permits(stamp):r.skips[loss_guard5.REASON]+=1;continue
+        if not r.guard.permits(stake,r.balance):r.skips['дневной лимит потери/отдачи пика']+=1;continue
+        side,shares,entered_at=trade
+        if entered_at!=stamp:raise ValueError('wrong execution timestamp')
+        winner,known=w.winner,w.known
+        if not (winner in vol5.SIDES and type(known) is int and w.start+300000<=known*1000<=now*1000):winner=known=None
+        r.balance-=stake;r.opened=(side,shares,stake,winner,known,'smart')
+        entered.add((w.asset,w.start));study.opens[w.asset]+=1
+        study.trace.append((w.asset,w.start,stamp,side,stake,shares,i))
+    prev=len(r.closed);r.settle(now*1000)
+    if len(r.closed)>prev:
+        known,_,pnl,_=r.closed[-1];guard.settle(known,pnl)
+    r.prospective_loss_streak=guard
+    return study
+
+
+def rows_for(path,now):
+    groups={}
+    with closing(sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro',uri=True,timeout=3)) as db:
+        ceilings=db.execute('SELECT (SELECT COALESCE(MAX(rowid),0) FROM market_log_smart5),(SELECT COALESCE(MAX(rowid),0) FROM market_log_outcomes)').fetchone()
+        high=min(END+300,now+300)
+        for low in range(START+300,high,3600):
+            rows=db.execute('SELECT s.asset,s.slug,s.end_ts,s.slot,s.observed_ms,s.snapshot,o.winner,o.known_ts FROM market_log_smart5 s LEFT JOIN market_log_outcomes o ON o.slug=s.slug AND o.end_ts=s.end_ts AND o.rowid<=? WHERE s.rowid<=? AND s.end_ts>=? AND s.end_ts<? AND s.observed_ms<=? ORDER BY s.end_ts,s.slug,s.slot',(ceilings[1],ceilings[0],low,min(high,low+3600),now*1000)).fetchall()
+            for asset,slug,end,slot,stamp,raw,winner,known in rows:
+                start=(end-300)*1000
+                if asset not in ASSETS or slug!=f'{asset.lower()}-updown-5m-{end-300}' or not enrolled(end-300,asset):continue
+                if not (isinstance(slot,int) and 0<=slot<9 and slot_for(end-300,stamp/1000)==slot):continue
+                try:
+                    payload=json.loads(raw)
+                    if not isinstance(payload,dict) or payload.get('v')!=1:continue
+                except (TypeError,ValueError):continue
+                k=(asset,start)
+                if k not in groups:groups[k]=Window(asset,start,{},winner.lower() if isinstance(winner,str) else None,known)
+                groups[k].frames[slot]=(stamp,payload)
+    return list(groups.values())
+
+
+def diagnostic(windows,now):
+    out=[]
+    for asset in ASSETS:
+        counts=Counter();sums=Counter()
+        for w in windows:
+            if w.asset!=asset or 0 not in w.frames:continue
+            stamp,raw=w.frames[0];counts['frames']+=1
+            flow=raw.get('flow2') or {};counts['flow2:'+str(flow.get('status','none'))]+=1
+            if select_frame(raw,stamp,0,False) is None and select_frame(raw,stamp,0,True) is not None:counts['verified_rescue']+=1
+            p=raw.get('probabilities') or {};a,b,c=[p.get(k) for k in ('point','twap_proxy','book_mid')]
+            if not (w.winner in vol5.SIDES and type(w.known) is int and w.start+300000<=w.known*1000<=now*1000 and all(numeric(x) and 0<=x<=1 for x in (a,b,c))):continue
+            y=float(w.winner=='up');counts['matched']+=1
+            for k,x in zip(('point','twap','book'),(a,b,c)):sums[k]+=(x-y)**2
+        n=counts['matched'];brier='; '.join(f'{k}={sums[k]/n:.4f}' for k in ('point','twap','book')) if n else 'нет общих известных исходов'
+        out.append(f'{asset} наблюдения первой фазы: {counts["frames"]}; WS восстановил проверку {counts["verified_rescue"]}; flow2 полный/нейтр. {counts["flow2:ok"]+counts["flow2:neutral"]}; Brier n={n}: {brier}. Не сигналы для входа.')
+    return out
+
+
+def report(path,now):
+    title=['Smart Window 5m · только новый PAPER · BTC+ETH',f'{datetime.fromtimestamp(START,vol5.LOCAL):%d.%m %H:%M} – {datetime.fromtimestamp(END,vol5.LOCAL):%d.%m %H:%M} Челябинск; 4 отдельные $300, ставка 3%, одна позиция BTC или ETH на портфель, 6% и 5 убытков.', 'Три пары 75/81, 105/111, 135/141с, проверка после ≥250мс, комиссия +2¢, 27–70¢. Первый допущенный вход; повторного входа в рынок нет. Новое время исполнения только по записанному кадру; исходы только официальные.']
+    if now<START:return '\n'.join(title+['До начала теста.'])
+    if now>=START+13*86400:return '\n'.join(title+['Журнал мог быть очищен.'])
+    ws=rows_for(path,now);title.append(f'Рынков с новыми кадрами {len(ws)}; полных 9 кадров {sum(len(w.frames)==9 for w in ws)}; снимков {sum(len(w.frames) for w in ws)}.')
+    for name,pairs,levels,verified in VARIANTS:
+        st=replay(ws,now,pairs,levels,verified);r=st.result
+        title += [f'{name}: {adaptive5.summary(r.closed)} · входов {len(st.trace)} (BTC {st.opens["BTC"]}, ETH {st.opens["ETH"]}) · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}',f'  Проверено {st.attempted}; неполных/просроченных троек {st.missing}; отказы: '+(', '.join(f'{k}: {v}' for k,v in r.skips.most_common(5)) or 'нет')]
+    title += diagnostic(ws,now)
+    return '\n'.join(title+['Реальных ордеров нет. Портфели не складывать; прибыльность до завершения выборки неизвестна.'])

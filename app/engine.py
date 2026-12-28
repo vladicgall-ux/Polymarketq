@@ -9,7 +9,7 @@ import math
 import time
 from dataclasses import dataclass
 
-from . import protected_resume5, protection_fix5, adaptive5, chart5, config, eth_bounce5, risk, loss_guard5, vol5, fresh5, fast_chart5, bid_quality5, eth_chart_relax5, btc_fresh_reversal5, paired_chart5, proxy_chart5
+from . import protected_resume5, protection_fix5, adaptive5, chart5, config, eth_bounce5, risk, loss_guard5, vol5, fresh5, fast_chart5, bid_quality5, eth_chart_relax5, btc_fresh_reversal5, paired_chart5, proxy_chart5, smart_window5
 from .calibration import comparison_report
 from .execution import simulate_buy, valid_fee_schedule
 from .feeds import sigma_per_sec, window_open
@@ -78,6 +78,7 @@ class Engine:
         self._last_alert = 0.0
         self._next_log_cleanup = 0.0
         self._timing = TimingExperiment(db, strategy, self.confirmed)
+        self._smart5 = smart_window5.Sampler()
         self.kraken_shadow = None
         self.kraken_bbo = None
 
@@ -587,6 +588,42 @@ class Engine:
                     details["market_flow5"] = flow.snapshot(asset, observed)
                 except Exception:
                     log.exception("PAPER flow observation failed: %s", asset)
+        # Bounded forward-only slots, captured before any await. The existing
+        # entry logic and journal are not gated by this observational experiment.
+        smart_slot=smart_payload=None
+        if (hasattr(self.db,"log_smart5") and smart_window5.enrolled(epoch,asset)
+                and meta.get("resolution_source")==f"https://data.chain.link/streams/{asset.lower()}-usd-twap-60s-streams"
+                and getattr(self.feed,"uses_binance",lambda _:False)(asset)):
+            smart_slot=self._smart5.due(slug,asset,epoch,observed)
+            if smart_slot is not None:
+                try:
+                    legacy={"up_asks":up_asks[:10],"down_asks":dn_asks[:10],
+                            "book_seen_ms":{"up":up_seen,"down":dn_seen},
+                            "bid_snapshot":{"up":up_bid,"down":down_bid}}
+                    reader=getattr(self.md,"verified_smart_book",None)
+                    verified=reader(asset,up_tok,dn_tok,observed) if reader else None
+                    smart_payload={"v":1,"legacy":legacy,"verified":verified,"fee":cfg["fee_schedule"],
+                                   "features":smart_window5.first_minute_features(kl,epoch),
+                                   "probabilities":{"point":p_up,"twap_proxy":None,"book_mid":None}}
+                    stream=getattr(self.feed,"stream",None)
+                    kline=getattr(stream,"kline60",None)
+                    if kline is not None:
+                        k=kline.snapshot(asset,epoch,observed)
+                        if (k.get("status") in ("ok","neutral") and k["opening"].get("coverage")==60
+                                and k.get("decision",{}).get("coverage")==60):
+                            smart_payload["probabilities"]["twap_proxy"]=smart_window5.p_twap_proxy(
+                                kl[-1]["c"],k["opening"]["price"],sigma,epoch+300-observed)
+                    f=smart_window5.select_frame(smart_payload,int(observed*1000),0,True)
+                    if f is not None:
+                        up_mid=(f["up"][0][0][0]+f["up"][1][0][0])/2
+                        dn_mid=(f["down"][0][0][0]+f["down"][1][0][0])/2
+                        smart_payload["probabilities"]["book_mid"]=up_mid/(up_mid+dn_mid)
+                    flow=getattr(stream,"market_flow5",None)
+                    if flow is not None and hasattr(flow,"snapshot_contiguous"):
+                        smart_payload["flow2"]=flow.snapshot_contiguous(asset,observed)
+                except Exception:
+                    log.exception("Smart Window PAPER observation failed: %s",asset)
+                    smart_payload=None
         # Commit eligible PAPER entries before the research-only writes.
         if not blocked and book_pair_ok:
             await self.try_paper_entry(meta, snap, op, epoch, observed, cfg, previous_candidate,
@@ -626,6 +663,13 @@ class Engine:
         self._timing.observe(snap, cfg, {up_tok: up_asks, dn_tok: dn_asks}, epoch, observed,
                              (op, price, tuple(up_asks), tuple(dn_asks)), blocked, details,
                              execution_ready=book_pair_ok)
+        if smart_slot is not None and smart_payload is not None:
+            try:
+                self._smart5.record(self.db,slug,asset,epoch,smart_slot,observed,smart_payload)
+            except Exception:
+                # A research failure must not stop or change existing PAPER rules.
+                self._smart5.seen.add((slug,smart_slot))
+                log.exception("Smart Window PAPER journal failed: %s",asset)
         if self.eth_fast is not None and asset == "ETH":
             try:
                 self.eth_fast.observe(snap, cfg, epoch + config.WINDOW_SECONDS, observed, blocked, details)

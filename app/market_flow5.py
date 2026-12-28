@@ -80,6 +80,25 @@ class MarketFlow5:
                       notional=total)
         return result
 
+    def snapshot_contiguous(self, asset, observed):
+        """V2 observer only: contiguous IDs bracket quiet seconds, not fake trades."""
+        out=self.snapshot(asset,observed)
+        out["v"]=2
+        if out["status"]!="gap":
+            return out
+        end=out["end"]; start=end-10;last=self.last.get(asset)
+        if (last is None or self.first.get(asset,observed)>=start or last[1]<end
+                or not 0<=observed-last[1]<=2 or not 0<=observed-last[2]<=2):
+            return out
+        rows=[r for r in self.rows[asset] if start<=r[0]<end and r[4]<=observed]
+        sell=math.fsum(r[1] for r in rows); buy=math.fsum(r[2] for r in rows); total=sell+buy
+        if not math.isfinite(total) or total<0:
+            out["status"]="invalid";return out
+        out.update(status="ok" if total else "neutral",coverage=10,trade_seconds=len(rows),
+                   quiet_seconds=10-len(rows),imbalance=(buy-sell)/total if total else 0.,
+                   count=sum(r[3] for r in rows),notional=total)
+        return out
+
 
 def report(path, now):
     """First recorded 75–79s frame only, including rejected windows."""

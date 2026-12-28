@@ -462,6 +462,29 @@ class MarketData:
                              nsmallest(12, ((p, size) for p, size in levels.items() if 0 < p < 1 and size > 0)))
         return frames
 
+    def verified_smart_book(self, asset, up_token, down_token, observed):
+        """Independent PAPER-only evidence; never repairs or refreshes legacy quotes."""
+        stream = self._streams.get(asset.lower())
+        if stream is None or stream.task.done() or set(stream.tokens)!={up_token,down_token}:
+            return None
+        out = {"book_seen_ms": {}, "bid_snapshot": {}}
+        for side,token in (("up",up_token),("down",down_token)):
+            proof = getattr(stream,"verified_state",{}).get(token)
+            if not proof or token in stream.resync or proof[0]!=stream.sequence.get(token):
+                return None
+            _,source,received=proof
+            stamp=int(observed*1000)
+            if not (0<=stamp-source<=2000 and 0<=stamp-received<=2000):
+                return None
+            asks=stream.top_asks(token,10); bids=stream.top_bids(token)
+            if not asks or not bids or not 0<bids[0][0]<asks[0][0]<1:
+                return None
+            seen=min(source,received)
+            out[side+"_asks"]=asks
+            out["book_seen_ms"][side]=seen
+            out["bid_snapshot"][side]=(seen,bids)
+        return out
+
     def sequence_health(self):
         counts = self._sequence_totals.copy()
         active = 0
