@@ -198,3 +198,41 @@ def test_sampler_keeps_first_minute_features_after_rolling_buffer_and_never_cros
     assert s.due(a,'BTC',e,e+135.1)==6 and s.feature_for(a,e,late)==feature
     assert s.due(b,'ETH',e,e+135.1)==6 and s.feature_for(b,e,late) is None
     assert s.due(a,'BTC',e+300,e+375.1)==0 and s.feature_for(a,e+300,late) is None
+
+
+def test_ask_study_relaxes_only_growth_limit():
+    p=triple(); t,a=p[1]; a['legacy']=frame(t,.49,.52)
+    t,a=p[2]; a['legacy']=frame(t,.50,.51)
+    assert smart.attempt(p,9,10,True)[1]=='рост ask больше 2¢'
+    assert smart.attempt(p,9,10,True,max_ask_growth=.06)[0] is not None
+    a['legacy']['book_seen_ms']['up']=p[1][0]-1
+    assert smart.attempt(p,9,10,True,max_ask_growth=.06)[1]=='стакан после задержки не подтверждён'
+    p=triple(); t,a=p[1]; a['legacy']=frame(t,.53,.48)
+    assert smart.attempt(p,9,10,True,max_ask_growth=.06)[1]=='рост ask больше 6¢'
+    p=triple(); p[1][1]['fee']=None
+    assert smart.attempt(p,9,10,True,max_ask_growth=.06)[1]=='комиссия отсутствует/изменилась'
+    p=triple(); t,a=p[2]; a['legacy']=frame(t,.40,.61)
+    assert smart.attempt(p,9,10,True,max_ask_growth=.06)[0] is not None
+    p=triple(); t,a=p[1]; a['legacy']=frame(t,.44,.57)
+    assert smart.attempt(p,9,10,True,max_ask_growth=.06)[1]=='нет подтверждения стаканом'
+
+
+def test_ask_study_is_forward_only_and_does_not_change_old_replay():
+    e=smart.ASK_STUDY_START*1000
+    before=window(start=e-300000)
+    after=window(start=e)
+    end=window(start=smart.ASK_STUDY_END*1000)
+    for i in range(3):
+        t,a=after.frames[3*i+1]; a['legacy']=frame(t,.49,.52)
+        t,a=after.frames[3*i+2]; a['legacy']=frame(t,.50,.51)
+    now=smart.ASK_STUDY_START+400
+    original=smart.replay([before,after],now,3,10,True)
+    common,variants=smart.ask_study([before,after,end],now)
+    assert common==[after]
+    assert len(variants[0][1].trace)==0 and len(variants[1][1].trace)==1
+    assert len(variants[1][1].result.closed)==1
+    assert variants[0][1].result.balance==300
+    assert original.trace==smart.replay([before,after],now,3,10,True).trace
+    assert len(original.trace)==1 and original.trace[0][1]==before.start
+    assert 'Smart ASK ≤6¢: 1/1' in '\n'.join(smart.ask_study_report([before,after,end],now))
+    assert len(smart.ask_study([before,after],smart.ASK_STUDY_START-1)[1][1][1].trace)==0

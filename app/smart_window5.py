@@ -25,6 +25,9 @@ VARIANTS = (("Контроль: одна пара, 1 уровень",1,1,False),
             ("Три пары, 10 уровней",3,10,False),
             ("Три пары, 10 уровней + проверенный WS",3,10,True))
 SLIP=.02
+ASK_STUDY_START=int(datetime(2026,12,29,0,0,tzinfo=vol5.LOCAL).timestamp())
+ASK_STUDY_END=ASK_STUDY_START+48*3600
+ASK_STUDY_LIMITS=(.02,.06)
 
 
 def enrolled(epoch, asset):
@@ -99,8 +102,10 @@ def quote_cost(ask,fee):
     return price+fee_per_share(price,fee)
 
 
-def attempt(triple,stake,levels,verified):
+def attempt(triple,stake,levels,verified,*,max_ask_growth=.02):
     """A fixed triple's confirmed direction and post-delay simulated fill."""
+    if max_ask_growth not in ASK_STUDY_LIMITS:
+        raise ValueError("unsupported PAPER ask growth limit")
     try:
         (t,a),(u,b),(v,c)=triple
         if not (5000<=u-t<=12000 and 250<=v-u<=2750):return None,'интервал/повторная проверка'
@@ -117,7 +122,7 @@ def attempt(triple,stake,levels,verified):
         if not fb:return None,'второй стакан не подтверждён'
         if not fc:return None,'стакан после задержки не подтверждён'
         ap,bp,cp=[f[side][0][0][0] for f in (fa,fb,fc)]
-        if bp>ap+.020000001 or cp>bp+.020000001:return None,'рост ask больше 2¢'
+        if bp>ap+(max_ask_growth+1e-9) or cp>bp+(max_ask_growth+1e-9):return None,f'рост ask больше {max_ask_growth*100:.0f}¢'
         for f in (fa,fb,fc):
             price,size=f[side][0][0]
             if not in_band(price,quote_cost(price,fee),PAPER_BAND):return None,'цена вне диапазона'
@@ -180,7 +185,7 @@ class Study:
     missing:int=0
 
 
-def replay(windows,now,pairs,levels,verified):
+def replay(windows,now,pairs,levels,verified,*,max_ask_growth=.02):
     study=Study();r=study.result;guard=loss_guard5.LossGuard();attempts=[];entered=set();seen=set()
     for w in windows:
         key=(w.asset,w.start)
@@ -208,7 +213,7 @@ def replay(windows,now,pairs,levels,verified):
         if stake<=0 or stake>r.balance:
             r.skips['не хватает баланса']+=1;continue
         study.attempted+=1
-        trade,reason=attempt(frames,stake,levels,verified)
+        trade,reason=attempt(frames,stake,levels,verified,max_ask_growth=max_ask_growth)
         if not trade:r.skips[reason]+=1;continue
         if not guard.permits(stamp):r.skips[loss_guard5.REASON]+=1;continue
         if not r.guard.permits(stake,r.balance):r.skips['дневной лимит потери/отдачи пика']+=1;continue
@@ -265,6 +270,27 @@ def diagnostic(windows,now):
     return out
 
 
+def ask_study(windows,now):
+    """Independent, forward-only cohorts; old portfolios are never changed."""
+    common=[w for w in windows if ASK_STUDY_START*1000<=w.start<ASK_STUDY_END*1000]
+    return common,[(limit,replay(common,now,3,10,True,max_ask_growth=limit)) for limit in ASK_STUDY_LIMITS]
+
+
+def ask_study_report(windows,now):
+    common,variants=ask_study(windows,now)
+    lines=['Smart Window рост ask 2¢ vs 6¢ · отдельный PAPER BTC+ETH',
+           f'{datetime.fromtimestamp(ASK_STUDY_START,vol5.LOCAL):%d.%m %H:%M} – {datetime.fromtimestamp(ASK_STUDY_END,vol5.LOCAL):%d.%m %H:%M} Челябинск; 2 независимых $300; 3%, одна позиция, защита 6% и 5 убытков.',
+           'Те же три пары, 10 уровней и проверенный WS. Меняется только предел роста ask; +2¢ запас, комиссии, цена, подтверждение и глубина неизменны.',
+           f'Общих записанных рынков {len(common)}.']
+    for limit,st in variants:
+        r=st.result
+        lines.append(f'  Smart ASK ≤{limit*100:.0f}¢: {adaptive5.summary(r.closed)} · входов {len(st.trace)} (BTC {st.opens["BTC"]}, ETH {st.opens["ETH"]}) · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
+    a,b=[{(x[0],x[1]) for x in st.trace} for _,st in variants]
+    lines.append(f'Общих входов {len(a & b)}, только 2¢ {len(a-b)}, только 6¢ {len(b-a)}. Разница включает занятость позиции и защиту.')
+    lines.append('Реальных ордеров нет; прежние портфели неизменны.')
+    return lines
+
+
 def report(path,now):
     title=['Smart Window 5m · только новый PAPER · BTC+ETH',f'{datetime.fromtimestamp(START,vol5.LOCAL):%d.%m %H:%M} – {datetime.fromtimestamp(END,vol5.LOCAL):%d.%m %H:%M} Челябинск; 4 отдельные $300, ставка 3%, одна позиция BTC или ETH на портфель, 6% и 5 убытков.', 'Три пары 75/81, 105/111, 135/141с, проверка после ≥250мс, комиссия +2¢, 27–70¢. Первый допущенный вход; повторного входа в рынок нет. Новое время исполнения только по записанному кадру; исходы только официальные.']
     if now<START:return '\n'.join(title+['До начала теста.'])
@@ -274,4 +300,6 @@ def report(path,now):
         st=replay(ws,now,pairs,levels,verified);r=st.result
         title += [f'{name}: {adaptive5.summary(r.closed)} · входов {len(st.trace)} (BTC {st.opens["BTC"]}, ETH {st.opens["ETH"]}) · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}',f'  Проверено {st.attempted}; неполных/просроченных троек {st.missing}; отказы: '+(', '.join(f'{k}: {v}' for k,v in r.skips.most_common(5)) or 'нет')]
     title += diagnostic(ws,now)
+    if now>=ASK_STUDY_START:
+        title += [''] + ask_study_report(ws,now)
     return '\n'.join(title+['Реальных ордеров нет. Портфели не складывать; прибыльность до завершения выборки неизвестна.'])
