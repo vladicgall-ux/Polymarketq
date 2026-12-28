@@ -18,6 +18,7 @@ from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup, ReplyParameters,
 )
 
+from .api_check import ApiCheck
 from . import impulse15, impulse15_audit, late15_capacity, maker15, vol5, cal5, reverse5, reverse5_sessions, adaptive5, bounce5, calm5, calm5_audit, eth_bounce5, mirror5, mirror5wide, chart5, fill5audit, combined5, fresh5, reportall, diagnostics5, triple5
 from . import adaptive_eth, btc_band, btc_filters, calibration, config, cross15, edge, eth15_chainlink, eth15_exit, eth15_exit_fixed, eth15_forward, eth_depth, eth_fast, eth_models, eth_pace, eth_prices, eth_thresholds, groq_review, latency, paper_candidate, paper_combo, paper_signal, pair15, unified15
 from .research import timing_report
@@ -62,6 +63,7 @@ COMMANDS = [("status", "Состояние и рынки"), ("balance", "Бал�
             ("combined5", "BTC · единый портфель PAPER"),
             ("quality5", "BTC/ETH · качество исполнения PAPER"),
             ("reportall", "Все активные тесты BTC/ETH PAPER"),
+            ("apicheck", "Геофильтр и доступ к API Polymarket"),
             ("triple5", "BTC · три контроля · общий PAPER"),
             ("diagnostics5", "BTC/ETH · качество данных PAPER"),
             ("source5", "BTC/ETH · проверка источников данных PAPER"),
@@ -162,6 +164,7 @@ class TelegramUI:
         self.chainlink_feed = None
         self.twap_feed = None
         self.market_data = None
+        self.api_check = ApiCheck()
         self.kraken_shadow = None
         self.kraken_bbo = None
         self.binance_spot_stream = None
@@ -437,10 +440,12 @@ class TelegramUI:
         @d.message(Command("help"))
         @d.message(F.text == MENU_LABELS["help"])
         async def help_(m: Message):
-            await m.answer("\n".join(f"/{c} — {t}" for c, t in COMMANDS) +
+            help_text = ("\n".join(f"/{c} — {t}" for c, t in COMMANDS) +
                            "\n\n/set ключ значение — любая настройка (см. /settings)\n"
                            "/papertest 300 3 — задать PAPER-баланс и ставку\n"
-                           "/reset CONFIRM — обнулить paper-счёт", reply_markup=MAIN_MENU)
+                           "/reset CONFIRM — обнулить paper-счёт")
+            for part in reportall.split(help_text):
+                await m.answer(html.escape(part), reply_markup=MAIN_MENU)
 
         @d.message(Command("status"))
         @d.message(F.text == MENU_LABELS["status"])
@@ -935,6 +940,12 @@ class TelegramUI:
                     if accepted else "Этот тест не ждёт одобрения. Проверь /lab.")
             stopped = await asyncio.to_thread(self.lab.store.stop, ident)
             await m.answer(f"Тест #{ident} остановлен." if stopped else "Нет такого активного предложения или теста.")
+
+        @d.message(Command("apicheck"))
+        async def api_check_report(m: Message):
+            if m.forward_origin or m.via_bot:
+                return
+            await m.answer(html.escape(await self.api_check.report(self.market_data)))
 
         @d.message(Command("latency"))
         async def latency_report(m: Message):
