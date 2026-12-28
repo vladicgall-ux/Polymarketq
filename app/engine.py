@@ -53,6 +53,8 @@ class Engine:
         self.eth_fast = eth_fast
         self.eth_flow = eth_flow
         self._updates = asyncio.Event()
+        self._lane_wakes = {}
+        self._lane_errors = {}
         self._entry_messages = asyncio.Queue()
         self._report_ready = asyncio.Event()
         self._report_confirmed_at = {}
@@ -89,7 +91,11 @@ class Engine:
         else:
             pending.stamp = pending.latest_at = stamp
             pending.latest_source = source
-        self._updates.set()
+        wake = self._lane_wakes.get(asset)
+        if wake is not None:
+            wake.set()
+        else:
+            self._updates.set()
 
     def fast_spot_updated(self, asset):
         # Do not let the additional fast-trigger path turn missing order books
@@ -114,15 +120,15 @@ class Engine:
             if mapping:
                 self.latency.add_frame(asset, stamp, mapping)
 
-    def event_interval(self, now):
+    def event_interval(self, now, asset=None):
         """Use a shorter PAPER coalescing floor only near sampled entries.
 
-        Require all active assets to have warm spot and book paths: never
-        accelerate the periodic poll, or intentionally drive fallback REST.
+        Require the selected lane to have warm spot and book paths (all
+        assets in legacy shared mode). Never accelerate fallback REST.
         Freshness is still checked independently at actual dispatch.
         """
         phase = now - window_epoch(now)
-        assets = self._active_assets
+        assets = frozenset({asset}) if asset is not None else self._active_assets
         if (not config.PAPER_FAST_ENTRY_CADENCE or not assets
                 or not assets <= {"BTC", "ETH"}
                 or not ENTRY_WINDOW_START <= phase < ENTRY_WINDOW_END):
@@ -167,6 +173,89 @@ class Engine:
             try:
                 async with asyncio.timeout(max(0, next_full_cycle - time.monotonic())):
                     await self._updates.wait()
+            except TimeoutError:
+                pass
+
+    async def run_isolated(self):
+        """One bounded scheduler per active market; no cross-asset I/O barrier.
+
+        All workers remain on the same event loop/SQLite risk ledger. Each lane
+        executes at most one step at a time; removing an asset cancels its
+        in-flight reads. The ordinary periodic poll is retained per asset.
+        """
+        self._fast_mode = True
+        lanes = {}
+        try:
+            while True:
+                try:
+                    assets = tuple(self.settings.all()["assets"].split(","))
+                except sqlite3.Error:
+                    self.rt.blocked = "SQLite: входы остановлены до восстановления базы"
+                    await asyncio.sleep(.5)
+                    continue
+                self._active_assets = frozenset(assets)
+                for asset in tuple(lanes):
+                    if asset not in assets:
+                        task = lanes.pop(asset)
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                        self._lane_wakes.pop(asset, None)
+                        self._pending_updates.pop(asset, None)
+                        self._lane_errors.pop(asset, None)
+                        self._entry_candidates.pop(asset, None)
+                        self._comparison_candidates.pop(asset, None)
+                        self._last_market_event.pop(asset, None)
+                    elif lanes[asset].done():
+                        # Unexpected errors belong to the existing supervisor.
+                        lanes[asset].result()
+                        raise RuntimeError(f"PAPER lane stopped: {asset}")
+                for asset in assets:
+                    if asset not in lanes:
+                        wake = self._lane_wakes[asset] = asyncio.Event()
+                        lanes[asset] = asyncio.create_task(self._run_lane(asset, wake),
+                                                          name=f"paper-lane-{asset}")
+                await asyncio.sleep(.5)
+        finally:
+            for task in lanes.values():
+                task.cancel()
+            await asyncio.gather(*lanes.values(), return_exceptions=True)
+            self._lane_wakes.clear()
+
+    async def _run_lane(self, asset, wake):
+        next_full_cycle = 0.0
+        while True:
+            started = time.monotonic()
+            full_cycle = started >= next_full_cycle
+            event = self._pending_updates.pop(asset, None)
+            wake.clear()
+            updates = {asset: event} if event is not None else {}
+            if event is not None:
+                self._last_market_event[asset] = event.stamp
+            if full_cycle:
+                next_full_cycle = started + config.POLL_SECONDS
+            try:
+                cycle_wall, cycle_mono = time.time(), time.monotonic()
+                await self.step(cycle_wall, updates=updates, full_cycle=full_cycle,
+                                cycle_started=cycle_mono, only_asset=asset)
+            except asyncio.CancelledError:
+                raise
+            except sqlite3.Error as exc:
+                log.exception("Ошибка хранилища PAPER: %s", asset)
+                self.rt.blocked = "SQLite: входы остановлены до восстановления базы"
+                self.rt.last_error, self.rt.last_error_ts = str(exc), time.time()
+                if time.time() - self._last_alert > 300:
+                    self._last_alert = time.time()
+                    self._entry_messages.put_nowait(("⚠️ " + self.rt.blocked, None))
+            except Exception as exc:
+                log.exception("Ошибка PAPER-цикла: %s", asset)
+                self.rt.last_error = f"{asset}: {type(exc).__name__}: {exc}"
+                self.rt.last_error_ts = time.time()
+            self.latency.observe(asset, "lane_cycle", (time.monotonic()-started)*1000)
+            interval = self.event_interval(time.time(), asset)
+            await asyncio.sleep(max(0, interval - (time.monotonic() - started)))
+            try:
+                async with asyncio.timeout(max(0, next_full_cycle - time.monotonic())):
+                    await wake.wait()
             except TimeoutError:
                 pass
 
@@ -247,7 +336,7 @@ class Engine:
             except TimeoutError:
                 pass
 
-    async def step(self, now: float, *, updates=None, full_cycle=True, cycle_started=None):
+    async def step(self, now: float, *, updates=None, full_cycle=True, cycle_started=None, only_asset=None):
         cfg = self.settings.all()
         self.rt.last_cycle = now
         if full_cycle and not self._fast_mode:
@@ -255,7 +344,12 @@ class Engine:
             await self.flush_trade_reports(now)
             await self.daily_summary(now)
         assets = cfg["assets"].split(",")
-        self._active_assets = frozenset(assets)
+        if only_asset is None:
+            self._active_assets = frozenset(assets)
+        else:
+            if only_asset not in assets:
+                return
+            assets = [only_asset]
         if not full_cycle:
             assets = [asset for asset in assets if asset in updates]
         epoch, errors = window_epoch(now), []
@@ -266,7 +360,9 @@ class Engine:
             self._comparison_epoch = epoch
             self._comparison_entered.clear()
         self.rt.blocked = ""
+        attempted = False
         async def analyze(asset):
+            nonlocal attempted
             event = (updates or {}).get(asset)
             # Float is accepted for offline deterministic Engine.step callers.
             received = event.stamp if isinstance(event, PendingUpdate) else event
@@ -286,6 +382,7 @@ class Engine:
                 if window_epoch(actual_now) != epoch:
                     self.rt.skip[asset] = "окно сменилось до начала обработки"
                     return
+            attempted = True
             previous = self._entry_candidates.pop(asset, None)
             comparison_previous = self._comparison_candidates.pop(asset, None)
             try:
@@ -308,6 +405,27 @@ class Engine:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+        if only_asset is not None:
+            # Use completion time, not the timestamp before possibly slow I/O.
+            checked_at = time.time()
+            if errors:
+                self._lane_errors[only_asset] = (checked_at, errors[0])
+                self.rt.last_error, self.rt.last_error_ts = errors[0][:300], checked_at
+            elif attempted:
+                self._lane_errors.pop(only_asset, None)
+            failed = [self._lane_errors.get(a) for a in self._active_assets or ()]
+            if failed and all(x is not None and 0 <= checked_at-x[0] <= max(15, 3*config.POLL_SECONDS)
+                              for x in failed):
+                self.rt.last_error = "; ".join(x[1] for x in failed)[:300]
+                self.rt.last_error_ts = checked_at
+                self._err_since = self._err_since or checked_at
+                if checked_at-self._err_since > 180 and checked_at-self._last_alert > 1800:
+                    self._last_alert = checked_at
+                    self._entry_messages.put_nowait(("⚠️ <b>Нет данных больше 3 минут</b>\n" +
+                                                    html.escape(self.rt.last_error), None))
+            else:
+                self._err_since = 0.0
+            return
         if full_cycle and errors and len(errors) == len(assets):
             self.rt.last_error, self.rt.last_error_ts = "; ".join(errors)[:300], now
             self._err_since = self._err_since or now
@@ -461,6 +579,14 @@ class Engine:
                 except Exception:
                     proxy.reject(asset,"snapshot_error")
                     log.exception("Binance Proxy60 snapshot failed: %s",asset)
+        if (asset in ("BTC", "ETH") and 75 <= observed-epoch < 80
+                and (slug,15) not in self._timing.samples):
+            flow = getattr(getattr(self.feed,"stream",None),"market_flow5",None)
+            if flow is not None:
+                try:
+                    details["market_flow5"] = flow.snapshot(asset, observed)
+                except Exception:
+                    log.exception("PAPER flow observation failed: %s", asset)
         # Commit eligible PAPER entries before the research-only writes.
         if not blocked and book_pair_ok:
             await self.try_paper_entry(meta, snap, op, epoch, observed, cfg, previous_candidate,

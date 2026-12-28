@@ -133,6 +133,7 @@ def report(rows, metrics, assets):
               "queue_first_entry_window": "первое событие → обработка (окно 70–95с)",
               "queue_latest_entry_window": "последнее событие → обработка (окно 70–95с)",
               "cycle_dispatch": "старт цикла → обработка актива", "data": "данные",
+              "lane_cycle": "цикл независимого актива (включая ожидание данных)",
               "market_meta": "рынок/метаданные (Gamma или кэш)", "spot_candles": "свечи/спот",
               "spot_candles_agg": "свечи/спот · aggTrade",
               "spot_candles_kline": "свечи/спот · kline (включая REST)",

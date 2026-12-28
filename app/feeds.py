@@ -15,6 +15,7 @@ from websockets.exceptions import WebSocketException
 
 from .price_math import sigma_for_closed
 from .binance_proxy60 import Proxy60
+from .market_flow5 import MarketFlow5
 from .binance_kline60 import Kline60, ASSETS as KLINE_ASSETS
 
 SYMBOLS = {"BTC": ("BTCUSDT", "BTC-USD"), "ETH": ("ETHUSDT", "ETH-USD"), "SOL": ("SOLUSDT", "SOL-USD"),
@@ -31,6 +32,7 @@ class BinanceCandles:
     def __init__(self, on_update=None, *, proxy60_enabled=False):
         self.proxy60 = Proxy60() if proxy60_enabled else None
         self.kline60 = Kline60() if proxy60_enabled else None
+        self.market_flow5 = MarketFlow5()
         self.candles = {}
         self.last_trade = {}
         # Last trade, signed base volume and total per second, independent of tick rate.
@@ -186,6 +188,15 @@ class BinanceCandles:
             return
         self._agg_id[asset] = index
         self.last_trade[asset] = (stamp, price)
+        try:
+            self.market_flow5.ingest(asset, stamp, now, price, qty, event["m"], index)
+        except Exception:
+            # This independent research observer must never interrupt the
+            # primary spot stream or block existing PAPER entries.
+            self.market_flow5.reset(asset)
+            self.market_flow5.errors[asset] += 1
+            if self.market_flow5.errors[asset] % 1000 == 1:
+                log.exception("PAPER flow observer failed: %s", asset)
         if self.proxy60 is not None and asset in self.proxy60.rows:
             try:
                 self.proxy60.ingest(asset,stamp,now,price,index)
@@ -226,6 +237,7 @@ class BinanceCandles:
         if self.proxy60 is not None:
             self.proxy60.reset(reason="stream_reset")
         self.last_trade.clear()
+        self.market_flow5.reset()
         self._agg_id.clear()
         for rows in self._flow.values():
             rows.clear()

@@ -1109,3 +1109,80 @@ def test_warm_entry_burst_stays_bounded_and_full_poll_runs(tmp_path, monkeypatch
         finally:
             task.cancel(); await asyncio.gather(task,return_exceptions=True)
     asyncio.run(run())
+
+
+def test_isolated_lanes_do_not_wait_for_other_market(tmp_path, monkeypatch):
+    from app.engine import EVENT_INTERVAL, ENTRY_EVENT_INTERVAL
+    import time
+    async def go():
+        db=DB(tmp_path/"lanes.db",300)
+        settings=Settings(db)
+        settings.set("assets","BTC,ETH")
+        eng=Engine(db,settings,FakeMD(),FakeFeed(),AdaptiveStrategy(),Notes(),Runtime())
+        ready={"BTC":True,"ETH":False}
+        eng.md.fast_path_ready=lambda a: ready[a]
+        eng.feed.fast_path_ready=lambda a,n: ready[a]
+        monkeypatch.setattr(config,"PAPER_FAST_ENTRY_CADENCE",True)
+        assert eng.event_interval(EPOCH+75,"BTC")==ENTRY_EVENT_INTERVAL
+        assert eng.event_interval(EPOCH+75,"ETH")==EVENT_INTERVAL
+        # Freeze only cadence phase, keep real elapsed scheduling.
+        old_interval=eng.event_interval
+        eng.event_interval=lambda now,a=None: old_interval(EPOCH+75,a)
+        eth_started=asyncio.Event()
+        eth_cancelled=asyncio.Event()
+        calls=[]
+        eth_count=0
+        async def sample(asset,*args):
+            nonlocal eth_count
+            if asset=="ETH":
+                eth_count+=1
+                eth_started.set()
+                try:
+                    await asyncio.sleep(10)
+                finally:
+                    eth_cancelled.set()
+            else:
+                calls.append(time.monotonic())
+        eng.process_asset=sample
+        worker=asyncio.create_task(eng.run_isolated())
+        try:
+            await asyncio.wait_for(eth_started.wait(),1)
+            for _ in range(40):
+                for i in range(80):
+                    eng.market_updated("BTC","book")
+                    eng.market_updated("ETH","book")
+                await asyncio.sleep(.01)
+            assert eth_count==1 and not eth_cancelled.is_set()
+            assert 5<=len(calls)<=12
+            assert all(b-a>=ENTRY_EVENT_INTERVAL-.008 for a,b in zip(calls,calls[1:]))
+            assert len(eng._pending_updates)<=2
+            settings.set("assets","BTC")
+            await asyncio.wait_for(eth_cancelled.wait(),1.5)
+            await asyncio.sleep(.02)
+            assert "ETH" not in eng._lane_wakes
+            assert eng._active_assets==frozenset({"BTC"})
+            eng.market_updated("ETH")
+            assert "ETH" not in eng._pending_updates
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker,return_exceptions=True)
+        assert not eng._lane_wakes
+    asyncio.run(go())
+
+
+def test_isolated_step_preserves_shared_one_position_guard(tmp_path):
+    async def go():
+        db=DB(tmp_path/"risklanes.db",1000)
+        settings=Settings(db)
+        settings.set("assets","BTC,ETH")
+        settings.set("max_open_trades",1)
+        settings.set("entry_confirm",0)
+        eng=Engine(db,settings,FakeMD(),FakeFeed(),AdaptiveStrategy(),Notes(),Runtime())
+        eng._fast_mode=True
+        eng._active_assets=frozenset({"BTC","ETH"})
+        await asyncio.gather(*(eng.step(EPOCH+150,only_asset=a) for a in ("BTC","ETH")))
+        trades=db.open_trades()
+        assert len(trades)==1
+        await asyncio.gather(*(eng.step(EPOCH+155,only_asset=a) for a in ("BTC","ETH")))
+        assert len(db.open_trades())==1
+    asyncio.run(go())

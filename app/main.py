@@ -129,7 +129,8 @@ async def main():
     ui.chainlink_feed = chainlink
     ui.twap_feed = twap
     ui.market_data = md
-    critical = [asyncio.create_task(engine.run(), name="paper-engine"),
+    logging.info("PAPER scheduler: %s", "isolated lanes" if config.PAPER_ISOLATED_LANES else "shared cycle")
+    critical = [asyncio.create_task(engine.run_isolated() if config.PAPER_ISOLATED_LANES else engine.run(), name="paper-engine"),
                 asyncio.create_task(engine.run_reports(), name="paper-research-settlement"),
                 asyncio.create_task(engine.run_fast_settlement(), name="paper-open-settlement"),
                 asyncio.create_task(engine.run_trade_outbox(), name="paper-report-outbox")]
