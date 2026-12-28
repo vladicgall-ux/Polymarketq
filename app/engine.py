@@ -603,7 +603,7 @@ class Engine:
                     reader=getattr(self.md,"verified_smart_book",None)
                     verified=reader(asset,up_tok,dn_tok,observed) if reader else None
                     smart_payload={"v":1,"legacy":legacy,"verified":verified,"fee":cfg["fee_schedule"],
-                                   "features":smart_window5.first_minute_features(kl,epoch),
+                                   "features":self._smart5.feature_for(slug,epoch,kl),
                                    "probabilities":{"point":p_up,"twap_proxy":None,"book_mid":None}}
                     stream=getattr(self.feed,"stream",None)
                     kline=getattr(stream,"kline60",None)

@@ -134,15 +134,25 @@ def attempt(triple,stake,levels,verified):
 
 class Sampler:
     def __init__(self):
-        self.epoch=None;self.seen=set()
+        self.epoch=None;self.seen=set();self.features={}
 
     def due(self,slug,asset,epoch,observed):
         if not enrolled(epoch,asset):return None
         if epoch!=self.epoch:
-            self.epoch=epoch;self.seen.clear()
+            self.epoch=epoch;self.seen.clear();self.features.clear()
         slot=slot_for(epoch,observed)
         if slot is not None and (slug,slot) not in self.seen:return slot
         return None
+
+    def feature_for(self,slug,epoch,bars):
+        # The exchange's rolling minute buffer drops older bars at +120s.
+        # Cache only the already-closed first-minute feature, per market,
+        # from a prior causal observation. Never backfill or reuse another asset.
+        if self.epoch!=epoch:return None
+        if slug not in self.features:
+            feature=first_minute_features(bars,epoch)
+            if feature is not None:self.features[slug]=feature
+        return self.features.get(slug)
 
     def record(self,db,slug,asset,epoch,slot,observed,payload):
         if not enrolled(epoch,asset) or slot!=slot_for(epoch,observed):return

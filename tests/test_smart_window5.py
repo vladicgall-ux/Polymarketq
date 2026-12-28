@@ -158,6 +158,7 @@ def test_engine_records_all_fixed_phases_and_legacy_balance_untouched(tmp_path,m
         async def klines(self,asset):
             value=bars(e)
             if clock[0]>=e+120:
+                value=value[1:] # exchange drops oldest bar at next closed minute
                 value.append({'t':e+120,'o':value[-1]['c'],'c':value[-1]['c']})
             return value
         def uses_binance(self,asset):return True
@@ -185,3 +186,15 @@ def test_engine_records_all_fixed_phases_and_legacy_balance_untouched(tmp_path,m
     assert all(json.loads(raw)['probabilities']['book_mid'] is not None for _,_,raw in rows)
     assert db.state()['balance']==300 and not db.open_trades()
     assert len(smart.rows_for(db.path,e+160))==2
+
+
+def test_sampler_keeps_first_minute_features_after_rolling_buffer_and_never_crosses_markets():
+    from test_adaptive5 import bars
+    e=smart.START;s=smart.Sampler();a=f'btc-updown-5m-{e}';b=f'eth-updown-5m-{e}'
+    raw=bars(e);late=raw[1:]+[{'t':e+120,'o':raw[-1]['c'],'c':raw[-1]['c']}]
+    assert smart.first_minute_features(late,e) is None
+    assert s.due(a,'BTC',e,e+75.1)==0
+    feature=s.feature_for(a,e,raw);assert feature is not None
+    assert s.due(a,'BTC',e,e+135.1)==6 and s.feature_for(a,e,late)==feature
+    assert s.due(b,'ETH',e,e+135.1)==6 and s.feature_for(b,e,late) is None
+    assert s.due(a,'BTC',e+300,e+375.1)==0 and s.feature_for(a,e+300,late) is None
