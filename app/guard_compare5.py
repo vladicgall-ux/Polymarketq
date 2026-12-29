@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 from . import adaptive5, chart5, smart_window5 as smart, vol5
 
-START = int(datetime(2026,12,29,16,0,tzinfo=vol5.LOCAL).timestamp())
+START = int(datetime(2026,12,29,17,0,tzinfo=vol5.LOCAL).timestamp())
 END = int(datetime(2026,12,31,12,0,tzinfo=vol5.LOCAL).timestamp())
 CAP_REJECTION = 'дневной лимит потери/отдачи пика'
 
