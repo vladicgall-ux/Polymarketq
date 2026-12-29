@@ -199,7 +199,7 @@ def replay(windows,now,pairs,levels,verified,*,max_ask_growth=.02,paper_epoch=Fa
     return old
 
 
-def _replay(windows,now,pairs,levels,verified,*,max_ask_growth=.02,stake_percent=3,disable_risk_pauses=False,not_before_ms=0):
+def _replay(windows,now,pairs,levels,verified,*,max_ask_growth=.02,stake_percent=3,disable_risk_pauses=False,not_before_ms=0,disable_loss_streak=False):
     study=Study();r=study.result;guard=loss_guard5.LossGuard();attempts=[];entered=set();seen=set()
     for w in windows:
         key=(w.asset,w.start)
@@ -230,7 +230,7 @@ def _replay(windows,now,pairs,levels,verified,*,max_ask_growth=.02,stake_percent
         study.attempted+=1
         trade,reason=attempt(frames,stake,levels,verified,max_ask_growth=max_ask_growth)
         if not trade:r.skips[reason]+=1;continue
-        if not disable_risk_pauses and not guard.permits(stamp):r.skips[loss_guard5.REASON]+=1;continue
+        if not disable_risk_pauses and not disable_loss_streak and not guard.permits(stamp):r.skips[loss_guard5.REASON]+=1;continue
         if not disable_risk_pauses and not r.guard.permits(stake,r.balance):r.skips['дневной лимит потери/отдачи пика']+=1;continue
         side,shares,entered_at=trade
         if entered_at!=stamp:raise ValueError('wrong execution timestamp')
