@@ -11,7 +11,7 @@ from itertools import groupby
 from pathlib import Path
 import sqlite3
 
-from . import adaptive5, bounce5, fast_chart5, vol5, dense5read
+from . import paper_epoch5, adaptive5, bounce5, fast_chart5, vol5, dense5read
 
 START=int(datetime(2026,12,27,18,20,tzinfo=vol5.LOCAL).timestamp())
 END=START+48*3600
@@ -72,7 +72,7 @@ def compare(sparse,dense,now):
     for name,i in (('BTC защищённый: редкие снимки',0),('BTC защищённый: свежая пара',1)):
         rows=[p[i] for p in pairs]
         r=adaptive5.replay(rows,now,adaptive=True,dynamic=True,protected=True,
-            start_at=START,end_at=END,market_asset='BTC',
+            start_at=START,end_at=END,paper_epoch=True,market_asset='BTC',
             adaptive_entry=bounce5.protected_reverse,collect_events=True)
         variants.append((name,r))
     return len(old),len(new),len(pairs),counts,variants
@@ -92,6 +92,7 @@ def report(path,now):
     for name,r in variants:
         lines += [f'  {name}: {adaptive5.summary(r.closed)} · входов {sum(r.modes.values())} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}',
                   '    Отказы: '+(', '.join(f'{k}: {v}' for k,v in r.skips.most_common()) or 'нет')]
+        lines.extend(paper_epoch5.row(r,name,adaptive5.summary))
     lines += ['Новые окна завершены.' if now>=END else 'Принимаются новые окна.',
               'Виртуальные результаты; реально исполненные сделки не измерены. Реальных ордеров нет.']
     return '\n'.join(lines)

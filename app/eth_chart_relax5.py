@@ -11,7 +11,7 @@ import math
 from pathlib import Path
 import sqlite3
 
-from . import adaptive5, chart5, vol5
+from . import paper_epoch5, adaptive5, chart5, vol5
 
 START = int(datetime(2026, 12, 27, 18, 20, tzinfo=vol5.LOCAL).timestamp())
 END = START + 48*3600
@@ -59,7 +59,7 @@ def compare(rows,now):
     for label, fn in (('ETH: две свечи (контроль)',chart5.entry),
                       ('ETH: одна сильная свеча',entry)):
         r=adaptive5.replay(common,now,adaptive=True,dynamic=True,protected=True,
-            start_at=START,end_at=END,market_asset='ETH',adaptive_entry=fn,
+            start_at=START,end_at=END,paper_epoch=True,market_asset='ETH',adaptive_entry=fn,
             collect_events=True)
         variants.append((label,r))
     # Eligibility only: count the incremental signal before execution/risk,
@@ -87,6 +87,7 @@ def report(path,now):
     for label,r in variants:
         lines += [f'  {label}: {adaptive5.summary(r.closed)} · входов {sum(r.modes.values())} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}',
                   '    Отказы: '+(', '.join(f'{k}: {v}' for k,v in r.skips.most_common()) or 'нет')]
+        lines.extend(paper_epoch5.row(r,label,adaptive5.summary))
     lines += ['Новые окна завершены.' if now>=END else 'Принимаются новые окна.',
               'Только виртуальные результаты; увеличение сигналов не доказывает рост ROI. Реальных ордеров нет.']
     return '\n'.join(lines)

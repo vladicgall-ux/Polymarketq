@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 import sqlite3
-from . import adaptive5, chart5, vol5
+from . import adaptive5, chart5, vol5, paper_epoch5
 
 START = int(datetime(2026,12,28,14,20,tzinfo=vol5.LOCAL).timestamp())
 END = START + 48*3600
@@ -18,7 +18,7 @@ def compare(rows, now, asset):
     for growth in LIMITS:
         audit = {}
         r = adaptive5.replay(common,now,adaptive=True,dynamic=True,protected=True,
-            start_at=START,end_at=END,market_asset=asset,collect_events=True,audit=audit,
+            start_at=START,end_at=END,paper_epoch=True,market_asset=asset,collect_events=True,audit=audit,
             adaptive_entry=lambda s,w,k:chart5.control(s,w,k,max_ask_growth=growth))
         result.append((growth,r,audit))
     return common,result
@@ -77,7 +77,8 @@ def report(path,now):
         for growth,r,audit in variants:
             entries=sum(v is None for v in audit.values())
             lines.append(f'  {asset} рост ≤{growth*100:.0f}¢: {adaptive5.summary(r.closed)} · входов {entries} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
+            lines.extend(paper_epoch5.row(r,f'{asset} рост ≤{growth*100:.0f}¢',adaptive5.summary))
         a,b=[{k for k,v in audit.items() if v is None} for _,_,audit in variants]
         lines.append(f'  Общих входов {len(a & b)}, только 2¢ {len(a-b)}, только 6¢ {len(b-a)}. Разница включает занятость позиции и защиту.')
-        lines.extend(portfolio_audit_lines(common,variants,now))
+        lines.extend(portfolio_audit_lines([r for r in common if r[1]<paper_epoch5.START*1000] if now>=paper_epoch5.START else common,variants,now))
     return '\n'.join(lines+['Будущие окна принимаются.' if now<END else 'Новые окна завершены; ожидание официальных исходов.','Реальных ордеров нет; прежние портфели не меняются.'])

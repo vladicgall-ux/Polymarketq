@@ -10,7 +10,7 @@ import logging
 from .report_decode import report_cache
 from datetime import datetime
 
-from . import stake_compare5, ask_growth5, market_flow5, adaptive5, bounce5, chart5, chart5_price, combined5, diagnostics5, eth_bounce5, fill5audit, fresh5, mirror5, mirror5wide, protected_resume5, triple5, vol5, fast_chart5, bid_quality5, eth_chart_relax5, btc_fresh_reversal5, entry_health5, paired_chart5, loss_guard5, proxy_chart5, smart_window5
+from . import paper_epoch5, stake_compare5, ask_growth5, market_flow5, adaptive5, bounce5, chart5, chart5_price, combined5, diagnostics5, eth_bounce5, fill5audit, fresh5, mirror5, mirror5wide, protected_resume5, triple5, vol5, fast_chart5, bid_quality5, eth_chart_relax5, btc_fresh_reversal5, entry_health5, paired_chart5, loss_guard5, proxy_chart5, smart_window5
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +51,8 @@ def _collect(path, now):
                     log.exception("PAPER protected resume report failed")
                     body += "\n\nПовтор защищённого разворота недоступен: ошибка расчёта."
             if name == "chart5":
+                if now >= paper_epoch5.START:
+                    body = "\n".join(paper_epoch5.header(now)) + "\n\n" + body
                 try:
                     body += "\n\n" + fast_chart5.report(path, now)
                 except Exception:
@@ -117,7 +119,7 @@ def _collect(path, now):
                     body += "\n\nPAPER сравнение размеров ставки недоступно: ошибка расчёта."
             if not isinstance(body, str) or not body.strip():
                 raise ValueError("empty report")
-            if now >= loss_guard5.START and name == "chart5":
+            if now >= loss_guard5.START and name == "chart5" and now < paper_epoch5.START:
                 body += ("\n\nЕдиная защита PAPER с " + loss_guard5.STAMP + ": все действующие отдельные 5m-портфели "
                          "дополнительно приостанавливаются до следующего местного дня после 5 подряд отрицательных закрытых результатов. "
                          "Нулевой результат прерывает серию; открытые/нерассчитанные не считаются. "

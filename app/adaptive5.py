@@ -14,7 +14,7 @@ import math
 from pathlib import Path
 import sqlite3
 
-from . import reverse5, vol5, loss_guard5
+from . import reverse5, vol5, loss_guard5, paper_epoch5
 from . import paper_retirement as retirement
 from .reverse5_sessions import Event
 from .execution import PAPER_BAND, simulate_buy
@@ -203,7 +203,35 @@ class Result:
 def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
            start_at=START, end_at=END, adaptive_entry=entry,
            market_asset="BTC", collect_events=False, audit=None, pair_selector=None,
-           wait_pair=None, exact_pair=False, loss_streak=False, paper_stake_percent=3):
+           wait_pair=None, exact_pair=False, loss_streak=False, paper_stake_percent=3,
+           paper_epoch=False, epoch_alias=False, epoch_entry=None):
+    kwargs=dict(adaptive=adaptive,dynamic=dynamic,protected=protected,cooldown=cooldown,
+                start_at=start_at,end_at=end_at,adaptive_entry=adaptive_entry,
+                market_asset=market_asset,collect_events=collect_events,audit=audit,
+                pair_selector=pair_selector,wait_pair=wait_pair,exact_pair=exact_pair,
+                loss_streak=loss_streak,paper_stake_percent=paper_stake_percent)
+    if not paper_epoch or not paper_epoch5.splitting(now,start_at,end_at):
+        return _replay(rows,now,**kwargs)
+    rows=list(rows)
+    old=_replay(rows,now,**{**kwargs,'end_at':paper_epoch5.START})
+    old.epoch_split=True
+    old.epoch_result=None
+    old.epoch_alias=epoch_alias
+    earliest=paper_epoch5.earliest(old)
+    if earliest is not None and not epoch_alias:
+        old.epoch_result=_replay(rows,now,**{**kwargs,'start_at':paper_epoch5.START,
+            'dynamic':True,'protected':False,'cooldown':False,
+            'loss_streak':False,'paper_stake_percent':1,'audit':None,
+            'adaptive_entry':epoch_entry if epoch_entry is not None else adaptive_entry,
+            'disable_loss_streak':True,'not_before_ms':earliest})
+    return old
+
+
+def _replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
+           start_at=START, end_at=END, adaptive_entry=entry,
+           market_asset="BTC", collect_events=False, audit=None, pair_selector=None,
+           wait_pair=None, exact_pair=False, loss_streak=False, paper_stake_percent=3,
+           disable_loss_streak=False,not_before_ms=0):
     if type(paper_stake_percent) is not int or paper_stake_percent not in (1, 2, 3):
         raise ValueError("unsupported PAPER stake percentage")
     if not dynamic and paper_stake_percent != 3:
@@ -239,6 +267,10 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
         stamp = start+pair[1]
         if stamp > now*1000:
             continue
+        if stamp < not_before_ms:
+            r.skips[paper_epoch5.WAIT_REASON] += 1
+            record(start, paper_epoch5.WAIT_REASON)
+            continue
         settle(stamp)
         if r.opened is not None and wait_pair is not None:
             # Only select at/after the recorded receipt of the actual outcome,
@@ -271,7 +303,7 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
             r.recovery.reject()
             continue
         side,shares,_,mode = trade
-        if not streak.permits(stamp):
+        if not disable_loss_streak and not streak.permits(stamp):
             r.skips['пауза после 5 убытков подряд'] += 1
             record(start, 'пауза после 5 убытков подряд')
             r.recovery.reject()

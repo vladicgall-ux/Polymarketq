@@ -7,7 +7,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 import sqlite3
-from . import adaptive5, chart5, vol5, loss_guard5
+from . import adaptive5, chart5, vol5, loss_guard5, paper_epoch5
 
 START = int(datetime(2026, 12, 29, 10, 30, tzinfo=vol5.LOCAL).timestamp())
 END = START + 48*3600
@@ -25,7 +25,7 @@ def compare(rows, now, asset):
     for pct in PERCENTAGES:
         audit = {}
         result = adaptive5.replay(common, now, adaptive=True, dynamic=True, protected=True,
-            start_at=START, end_at=END, market_asset=asset, collect_events=True, audit=audit,
+            start_at=START, end_at=END, paper_epoch=True, epoch_alias=pct!=1, market_asset=asset, collect_events=True, audit=audit,
             paper_stake_percent=pct, adaptive_entry=lambda s,w,k:chart5.control(s,w,k,max_ask_growth=.06))
         variants.append((pct,result,audit))
     return common, variants
@@ -50,6 +50,7 @@ def report(path, now):
             c = Counter(v for v in audit.values() if v is not None)
             lines.append(f'  {asset} ставка {pct}%: {adaptive5.summary(r.closed)} · входов {entries} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
             lines.append(f'    Отказы: лимит 6% {c[DAILY_REASON]}, 5 убытков {c[loss_guard5.REASON]}, занятость {c["предыдущая позиция не рассчитана"]}; прочие {sum(c.values())-c[DAILY_REASON]-c[loss_guard5.REASON]-c["предыдущая позиция не рассчитана"]}.')
+            lines.extend(paper_epoch5.row(r,f'{asset} историческая ставка {pct}%',adaptive5.summary))
         sets = [{s for s,v in a.items() if v is None} for _,_,a in variants]
         lines.append(f'  Входы: общих для трёх {len(set.intersection(*sets))}; 1% против 3%: только 1% {len(sets[0]-sets[2])}, только 3% {len(sets[2]-sets[0])}; 2% против 3%: только 2% {len(sets[1]-sets[2])}, только 3% {len(sets[2]-sets[1])}.')
     return '\n'.join(lines+['Новые окна принимаются.' if now<END else 'Новые окна завершены; открытые ждут официальных исходов.', 'Никаких реальных ордеров; виртуальные результаты не складывать; прежние портфели не меняются.'])

@@ -5,7 +5,7 @@ from datetime import datetime
 import math
 from pathlib import Path
 import sqlite3
-from . import adaptive5, chart5, vol5, loss_guard5
+from . import adaptive5, chart5, vol5, loss_guard5, paper_epoch5
 from .report_decode import decode as decode_snapshot
 from .binance_proxy60 import VERSION
 from .binance_kline60 import VERSION as KLINE_VERSION, SOURCE as KLINE_SOURCE
@@ -108,10 +108,11 @@ def report(path,now):
             lines.append(f'  Направление (не сделки): Proxy60 {acc["proxy"]}/{acc["n"]}, spot {acc["spot"]}/{acc["n"]}, согласие {acc["agree_win"]}/{acc["agree"]}; только официальный известный итог.')
         else:lines.append('  Направление: нет общей закрытой выборки.')
         for name,fn in [('Контроль',chart5.control),('Контроль + Proxy60',candidate)]:
-            audit={};r=adaptive5.replay(matched,now,adaptive=True,dynamic=True,protected=True,start_at=START,end_at=END,
+            audit={};r=adaptive5.replay(matched,now,adaptive=True,dynamic=True,protected=True,start_at=START,end_at=END,paper_epoch=True,
                    adaptive_entry=fn,market_asset=asset,collect_events=True,audit=audit)
             lines.append(f'  {asset} {name}: {adaptive5.summary(r.closed)} · входов {sum(v is None for v in audit.values())} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
             lines.append('    Отказы: '+fmt(r.skips))
+            lines.extend(paper_epoch5.row(r,f'{asset} {name}',adaptive5.summary))
     if now>=KLINE_START:
         lines.extend(['', 'Binance Kline60 · отдельная проверка восстановления, BTC/ETH PAPER',
                       '27.12 22:45 – 03.01 22:25 Челябинск; 4 новых независимых $300; прежние комиссии, цены и защиты.',
@@ -123,10 +124,11 @@ def report(path,now):
             if acc['n']:
                 lines.append(f'  Направление: Kline60 {acc["proxy"]}/{acc["n"]}, spot {acc["spot"]}/{acc["n"]}; не winrate сделок.')
             for name,fn in [('Контроль Kline60',chart5.control),('Контроль + Kline60',lambda s,f,stake:candidate(s,f,stake,kline=True))]:
-                audit={};r=adaptive5.replay(matched,now,adaptive=True,dynamic=True,protected=True,start_at=KLINE_START,end_at=KLINE_END,
+                audit={};r=adaptive5.replay(matched,now,adaptive=True,dynamic=True,protected=True,start_at=KLINE_START,end_at=KLINE_END,paper_epoch=True,
                        adaptive_entry=fn,market_asset=asset,collect_events=True,audit=audit)
                 lines.append(f'  {asset} {name}: {adaptive5.summary(r.closed)} · входов {sum(v is None for v in audit.values())} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
                 lines.append('    Отказы: '+fmt(r.skips))
+                lines.extend(paper_epoch5.row(r,f'{asset} {name}',adaptive5.summary))
     lines.append('Окна принимаются.' if now<END else 'Новые окна завершены; открытые ждут официального итога.')
     lines.append('Реальных ордеров нет; независимые портфели не складывать.')
     return '\n'.join(lines)

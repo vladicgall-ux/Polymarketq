@@ -12,7 +12,7 @@ import math
 from pathlib import Path
 import sqlite3
 
-from . import adaptive5, chart5, loss_guard5, vol5
+from . import adaptive5, chart5, loss_guard5, vol5, paper_epoch5
 from .execution import PAPER_BAND, fee_per_share, in_band, simulate_buy, valid_fee_schedule
 from .strategy import norm_cdf
 
@@ -185,7 +185,21 @@ class Study:
     missing:int=0
 
 
-def replay(windows,now,pairs,levels,verified,*,max_ask_growth=.02):
+def replay(windows,now,pairs,levels,verified,*,max_ask_growth=.02,paper_epoch=False,period_start=START,period_end=END):
+    if not paper_epoch or not paper_epoch5.splitting(now,period_start,period_end):
+        return _replay(windows,now,pairs,levels,verified,max_ask_growth=max_ask_growth)
+    windows=list(windows)
+    old=_replay([w for w in windows if w.start<paper_epoch5.START*1000],now,pairs,levels,verified,max_ask_growth=max_ask_growth)
+    r=old.result;r.epoch_split=True;r.epoch_result=None
+    earliest=paper_epoch5.earliest(r)
+    if earliest is not None:
+        new=_replay([w for w in windows if w.start>=paper_epoch5.START*1000],now,pairs,levels,verified,max_ask_growth=max_ask_growth,
+                    stake_percent=1,disable_risk_pauses=True,not_before_ms=earliest)
+        r.epoch_result=new.result
+    return old
+
+
+def _replay(windows,now,pairs,levels,verified,*,max_ask_growth=.02,stake_percent=3,disable_risk_pauses=False,not_before_ms=0):
     study=Study();r=study.result;guard=loss_guard5.LossGuard();attempts=[];entered=set();seen=set()
     for w in windows:
         key=(w.asset,w.start)
@@ -202,21 +216,22 @@ def replay(windows,now,pairs,levels,verified,*,max_ask_growth=.02):
             attempts.append((frames[-1][0],ASSETS.index(w.asset),w.start,i,w,frames))
     for stamp,_,__,i,w,frames in sorted(attempts,key=lambda x:x[:4]):
         if (w.asset,w.start) in entered:continue
+        if stamp<not_before_ms:r.skips[paper_epoch5.WAIT_REASON]+=1;continue
         prev=len(r.closed);r.settle(stamp)
         if len(r.closed)>prev:
             known,_,pnl,_=r.closed[-1];guard.settle(known,pnl)
         guard.observe(stamp)
         if r.opened is not None:
             r.skips['предыдущая позиция не рассчитана']+=1;continue
-        stake=math.floor(r.balance*3+1e-9)/100
+        stake=math.floor(r.balance*stake_percent+1e-9)/100
         r.guard.observe(stamp,r.balance)
         if stake<=0 or stake>r.balance:
             r.skips['не хватает баланса']+=1;continue
         study.attempted+=1
         trade,reason=attempt(frames,stake,levels,verified,max_ask_growth=max_ask_growth)
         if not trade:r.skips[reason]+=1;continue
-        if not guard.permits(stamp):r.skips[loss_guard5.REASON]+=1;continue
-        if not r.guard.permits(stake,r.balance):r.skips['дневной лимит потери/отдачи пика']+=1;continue
+        if not disable_risk_pauses and not guard.permits(stamp):r.skips[loss_guard5.REASON]+=1;continue
+        if not disable_risk_pauses and not r.guard.permits(stake,r.balance):r.skips['дневной лимит потери/отдачи пика']+=1;continue
         side,shares,entered_at=trade
         if entered_at!=stamp:raise ValueError('wrong execution timestamp')
         winner,known=w.winner,w.known
@@ -270,10 +285,54 @@ def diagnostic(windows,now):
     return out
 
 
+def flow_quality(windows, now):
+    """Paired observational accuracy, never an entry rule or portfolio.
+
+    Compare exactly one fixed first-phase frame per resolved market. Require
+    valid closed flow2 evidence, a non-neutral market midpoint and an existing
+    reversal direction. Outcomes are read only after their recorded receipt.
+    """
+    lines=['PAPER · независимая оценка направления flow2 на общих известных исходах (не сделки)']
+    for asset in ASSETS:
+        c=Counter();seen=set()
+        for w in windows:
+            if w.asset!=asset or 0 not in w.frames:continue
+            if w.start in seen:raise ValueError('duplicate flow2 observation')
+            seen.add(w.start); c['frames']+=1
+            stamp,raw=w.frames[0]
+            if not (w.start<=stamp<=now*1000 and slot_for(w.start//1000,stamp/1000)==0):
+                c['bad_frame']+=1;continue
+            if not (w.winner in vol5.SIDES and type(w.known) is int and w.start+300000<=w.known*1000<=now*1000):
+                c['unknown']+=1;continue
+            f=raw.get('flow2') or {}; x=f.get('imbalance'); observed=f.get('observed_ms');end=f.get('end')
+            if not (f.get('v')==2 and f.get('status') in ('ok','neutral') and f.get('coverage')==10
+                    and numeric(x) and -1<=x<=1 and type(observed) is int and observed==stamp
+                    and type(end) is int and end==observed//1000-1):
+                c['bad_flow']+=1;continue
+            if x==0 or f.get('status')=='neutral':c['neutral']+=1;continue
+            base,_=chart5.control_signal(raw.get('features') or {})
+            pm=(raw.get('probabilities') or {}).get('book_mid')
+            if base not in vol5.SIDES or not numeric(pm) or not 0<=pm<=1 or pm==.5:
+                c['no_comparator']+=1;continue
+            flow='up' if x>0 else 'down'; market='up' if pm>.5 else 'down'
+            c['matched']+=1
+            for name,side in (('flow',flow),('base',base),('book',market)):
+                c[name]+=int(side==w.winner)
+            if flow==base:
+                c['agree']+=1;c['agree_correct']+=int(flow==w.winner)
+            else:
+                c['disagree']+=1;c['disagree_flow']+=int(flow==w.winner);c['disagree_base']+=int(base==w.winner)
+        n=c['matched']
+        lines.append(f'{asset}: общих известных {n}/{c["frames"]}; направление flow2 {c["flow"]}/{n}, разворот {c["base"]}/{n}, mid стакана {c["book"]}/{n}.')
+        lines.append(f'  Flow2 и разворот согласны {c["agree"]}, верны {c["agree_correct"]}; расходятся {c["disagree"]}, flow2 верен {c["disagree_flow"]}, разворот верен {c["disagree_base"]}.')
+        lines.append(f'  Исключено: нет известного исхода {c["unknown"]}, неполный/некорректный flow2 {c["bad_flow"]}, нейтральный flow2 {c["neutral"]}, отсутствует однозначное сравнение {c["no_comparator"]}, неверная фаза {c["bad_frame"]}.')
+    return lines
+
+
 def ask_study(windows,now):
     """Independent, forward-only cohorts; old portfolios are never changed."""
     common=[w for w in windows if ASK_STUDY_START*1000<=w.start<ASK_STUDY_END*1000]
-    return common,[(limit,replay(common,now,3,10,True,max_ask_growth=limit)) for limit in ASK_STUDY_LIMITS]
+    return common,[(limit,replay(common,now,3,10,True,max_ask_growth=limit,paper_epoch=True,period_start=ASK_STUDY_START,period_end=ASK_STUDY_END)) for limit in ASK_STUDY_LIMITS]
 
 
 def ask_study_report(windows,now):
@@ -285,6 +344,7 @@ def ask_study_report(windows,now):
     for limit,st in variants:
         r=st.result
         lines.append(f'  Smart ASK ≤{limit*100:.0f}¢: {adaptive5.summary(r.closed)} · входов {len(st.trace)} (BTC {st.opens["BTC"]}, ETH {st.opens["ETH"]}) · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
+        lines.extend(paper_epoch5.row(r,f'Smart ASK ≤{limit*100:.0f}¢',adaptive5.summary))
     a,b=[{(x[0],x[1]) for x in st.trace} for _,st in variants]
     lines.append(f'Общих входов {len(a & b)}, только 2¢ {len(a-b)}, только 6¢ {len(b-a)}. Разница включает занятость позиции и защиту.')
     lines.append('Реальных ордеров нет; прежние портфели неизменны.')
@@ -297,9 +357,11 @@ def report(path,now):
     if now>=START+13*86400:return '\n'.join(title+['Журнал мог быть очищен.'])
     ws=rows_for(path,now);title.append(f'Рынков с новыми кадрами {len(ws)}; полных 9 кадров {sum(len(w.frames)==9 for w in ws)}; снимков {sum(len(w.frames) for w in ws)}.')
     for name,pairs,levels,verified in VARIANTS:
-        st=replay(ws,now,pairs,levels,verified);r=st.result
+        st=replay(ws,now,pairs,levels,verified,paper_epoch=True);r=st.result
         title += [f'{name}: {adaptive5.summary(r.closed)} · входов {len(st.trace)} (BTC {st.opens["BTC"]}, ETH {st.opens["ETH"]}) · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}',f'  Проверено {st.attempted}; неполных/просроченных троек {st.missing}; отказы: '+(', '.join(f'{k}: {v}' for k,v in r.skips.most_common(5)) or 'нет')]
+        title.extend(paper_epoch5.row(r,name,adaptive5.summary))
     title += diagnostic(ws,now)
+    title += flow_quality(ws,now)
     if now>=ASK_STUDY_START:
         title += [''] + ask_study_report(ws,now)
     return '\n'.join(title+['Реальных ордеров нет. Портфели не складывать; прибыльность до завершения выборки неизвестна.'])

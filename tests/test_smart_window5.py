@@ -236,3 +236,22 @@ def test_ask_study_is_forward_only_and_does_not_change_old_replay():
     assert len(original.trace)==1 and original.trace[0][1]==before.start
     assert 'Smart ASK ≤6¢: 1/1' in '\n'.join(smart.ask_study_report([before,after,end],now))
     assert len(smart.ask_study([before,after],smart.ASK_STUDY_START-1)[1][1][1].trace)==0
+
+
+def test_paired_flow_quality_same_causal_observations():
+    ws=[]
+    for i,(imbalance,pm,winner) in enumerate(((.3,.6,'up'),(-.3,.6,'down'),(-.2,.4,'up'),(0,.6,'up'),(.3,.5,'up'),(.3,.6,'up'))):
+        w=window(start=START+i*300000,winner=winner,known=smart.START+i*300+(10000 if i==5 else 310))
+        t,p=w.frames[0];p['probabilities']['book_mid']=pm
+        p['flow2']={'v':2,'status':'ok' if imbalance else 'neutral','imbalance':imbalance,'coverage':10,'observed_ms':t,'end':t//1000-1}
+        ws.append(w)
+    results='\n'.join(smart.flow_quality(ws,smart.START+2000))
+    assert 'BTC: общих известных 3/6; направление flow2 2/3, разворот 2/3, mid стакана 1/3' in results
+    assert 'согласны 1, верны 1; расходятся 2, flow2 верен 1, разворот верен 1' in results
+    assert 'нет известного исхода 1' in results and 'нейтральный flow2 1' in results
+    assert 'отсутствует однозначное сравнение 1' in results
+    # Future timestamps and the same window twice cannot inflate accuracy.
+    t,p=ws[0].frames[0];p['flow2']['observed_ms']=t+1
+    assert 'общих известных 2/6' in '\n'.join(smart.flow_quality(ws,smart.START+2000))
+    import pytest
+    with pytest.raises(ValueError): smart.flow_quality(ws+[ws[0]],smart.START+2000)

@@ -248,3 +248,19 @@ def test_engine_captures_paired_features_after_previous_trials_end(tmp_path, mon
     assert [a for a,_ in samples]==['BTC','ETH']
     assert all(json.loads(value)['chart5']['v']==chart5.VERSION for _,value in samples)
     assert db.state()['balance']==300 and not db.open_trades()
+
+
+def test_stress_paired_repricing_cannot_improve_roi_by_excluding_losses():
+    t=pair.START
+    rows=[row(t,'BTC',winner='up'),row(t+300,'ETH',price=.65,winner='down')]
+    items=pair.decisions(rows,t+700)
+    study=pair.replay(items,t+700)
+    scores=pair.stress_on_closed(study,items,t+700)
+    assert len(study.result.closed)==2
+    assert scores[2].matched_baseline_pnl == scores[2].pnl
+    for c in (6,8):
+        x=scores[c]
+        assert x.feasible==1 and x.rejected_losses==1 and x.rejected_wins==0
+        assert x.matched_baseline_pnl == study.result.closed[0][2]
+        assert x.pnl < x.matched_baseline_pnl
+    assert 'исключены 0 побед и 1 убытков' in scores[8].matched_line(8)

@@ -13,7 +13,7 @@ import math
 from pathlib import Path
 import sqlite3
 
-from . import adaptive5, chart5, vol5, loss_guard5
+from . import adaptive5, chart5, vol5, loss_guard5, paper_epoch5
 from .execution import PAPER_BAND, simulate_buy
 from .report_decode import decode as decode_snapshot
 
@@ -73,8 +73,23 @@ def decisions(rows, now):
     return sorted(items,key=lambda d:(d.stamp,ASSETS.index(d.asset),d.start))
 
 
-def replay(items, now, assets=ASSETS):
-    """One fixed ledger, same entry math and risk order as adaptive5.replay."""
+def replay(items, now, assets=ASSETS, *, paper_epoch=False):
+    if not paper_epoch or not paper_epoch5.splitting(now,START,END):
+        return _replay(items,now,assets)
+    items=list(items)
+    old=_replay([d for d in items if d.start<paper_epoch5.START*1000],now,assets)
+    r=old.result;r.epoch_split=True;r.epoch_result=None
+    earliest=paper_epoch5.earliest(r)
+    if earliest is not None:
+        new=_replay([d for d in items if d.start>=paper_epoch5.START*1000],now,assets,
+                    stake_percent=1,disable_risk_pauses=True,not_before_ms=earliest)
+        r.epoch_result=new.result
+        old.epoch_study=new
+    return old
+
+
+def _replay(items, now, assets=ASSETS, *, stake_percent=3,disable_risk_pauses=False,not_before_ms=0):
+    """One fixed PAPER ledger; chronological earliest permitted decision."""
     study = Study()
     r = study.result
     guard = loss_guard5.LossGuard()
@@ -88,12 +103,15 @@ def replay(items, now, assets=ASSETS):
     for d in items:
         if d.asset not in assets or d.stamp > now*1000:
             continue
+        if d.stamp < not_before_ms:
+            r.skips[paper_epoch5.WAIT_REASON] += 1
+            continue
         settle(d.stamp)
         if r.opened is not None:
             r.skips['предыдущая позиция не рассчитана'] += 1
             continue
         r.guard.observe(d.stamp,r.balance)
-        stake = math.floor(r.balance*3+1e-9)/100  # existing dynamic 3%
+        stake = math.floor(r.balance*stake_percent+1e-9)/100
         if stake <= 0 or stake > r.balance:
             r.skips['не хватает баланса'] += 1
             continue
@@ -104,10 +122,10 @@ def replay(items, now, assets=ASSETS):
         side,shares,stamp,mode = trade
         if stamp != d.stamp:
             raise ValueError('control decision timestamp mismatch')
-        if not guard.permits(d.stamp):
+        if not disable_risk_pauses and not guard.permits(d.stamp):
             r.skips[loss_guard5.REASON] += 1
             continue
-        if not r.guard.permits(stake,r.balance):
+        if not disable_risk_pauses and not r.guard.permits(stake,r.balance):
             r.skips['дневной лимит потери/отдачи пика'] += 1
             continue
         r.balance -= stake
@@ -127,6 +145,18 @@ class Stress:
     wins: int = 0
     stake: float = 0.
     pnl: float = 0.
+    matched_baseline_pnl: float = 0.
+    rejected_wins: int = 0
+    rejected_losses: int = 0
+
+    def matched_line(self, cents):
+        if self.stake:
+            base = self.matched_baseline_pnl/self.stake
+            stress = self.pnl/self.stake
+            result = f"база {base:+.2%}, стресс {stress:+.2%}, разница {(stress-base)*100:+.2f} п.п."
+        else:
+            result = "нет общих исполнений"
+        return f"+{cents}¢: {self.feasible} общих, {result}; исключены {self.rejected_wins} побед и {self.rejected_losses} убытков базы"
 
     def line(self, cents):
         metrics = f'{self.wins}/{self.feasible} побед · ${self.pnl:+.2f} · ROI {self.pnl/self.stake:+.2%}' if self.feasible else '0 расчётов · ROI не измерен'
@@ -143,7 +173,7 @@ def stress_on_closed(study, items, now):
     """
     by_window={(d.asset,d.start):d for d in items}
     scores={c:Stress() for c in (2,6,8)}
-    for stamp,asset,start,stake,side,_ in study.trace:
+    for stamp,asset,start,stake,side,baseline_shares in study.trace:
         d=by_window[asset,start]
         if d.winner not in vol5.SIDES or d.known is None or d.known*1000>now*1000:
             continue
@@ -162,12 +192,15 @@ def stress_on_closed(study, items, now):
                    for frame in (a,b)] if ok else []
             if not fills or not all(fills) or stake/fills[1]['shares'] < chart5.MIN_COST-1e-12:
                 score.rejected+=1
+                score.rejected_wins += int(side==d.winner)
+                score.rejected_losses += int(side!=d.winner)
                 continue
             score.feasible+=1
             score.stake+=stake
             won=side==d.winner
             score.wins+=int(won)
             score.pnl+=(fills[1]['shares'] if won else 0.)-stake
+            score.matched_baseline_pnl += (baseline_shares if won else 0.)-stake
     return scores
 
 
@@ -190,13 +223,19 @@ def report(path, now):
                  f'{observed["BTC"]}/{observed["ETH"]}, пригодных решений '
                  f'{common["BTC"]}/{common["ETH"]}. Отсутствие другого актива не исключает решение.')
     for label, assets in [('BTC только',('BTC',)),('ETH только',('ETH',)),('BTC+ETH общий',ASSETS)]:
-        study=replay(items,now,assets)
+        study=replay(items,now,assets,paper_epoch=True)
         r=study.result
         lines.append(f'{label}: {adaptive5.summary(r.closed)} · входов {sum(study.entries.values())} '
                      f'(BTC {study.entries["BTC"]}, ETH {study.entries["ETH"]}) · открыто {int(r.opened is not None)} '
                      f'· свободно ${r.balance:.2f} · просадка ${r.dd:.2f}')
+        lines.extend(paper_epoch5.row(r,label,adaptive5.summary))
         scores=stress_on_closed(study,items,now)
         lines.append('  Стресс: '+'; '.join(score.line(cents) for cents,score in scores.items()))
+        lines.append('  Сравнение на одинаковых исполнимых базовых входах: '+'; '.join(scores[cents].matched_line(cents) for cents in (6,8)))
+        if getattr(study,'epoch_study',None) is not None:
+            new_scores=stress_on_closed(study.epoch_study,items,now)
+            lines.append('  Стресс нового PAPER (те же входы): '+'; '.join(score.line(cents) for cents,score in new_scores.items()))
+            lines.append('  Новая выборка, одинаковые исполнимые базовые входы: '+'; '.join(new_scores[cents].matched_line(cents) for cents in (6,8)))
         if r.skips:
             lines.append('  Отказы: '+', '.join(f'{reason}: {n}' for reason,n in r.skips.most_common(5)))
     lines += ['Новые окна принимаются.' if now<END else 'Новые окна завершены; открытые позиции ждут официальный исход.',

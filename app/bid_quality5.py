@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 import sqlite3
 
-from . import adaptive5, fast_chart5, vol5, dense5read
+from . import paper_epoch5, adaptive5, fast_chart5, vol5, dense5read
 from .report_decode import decode as decode_snapshot
 
 START = int(datetime(2026, 12, 27, 16, 40, tzinfo=vol5.LOCAL).timestamp())
@@ -84,7 +84,7 @@ def compare(rows,now):
     variants=[]
     for label,flag in (("Контроль ask",False),("Качество bid+spread",True)):
         r=adaptive5.replay(visible,now,adaptive=True,dynamic=True,protected=True,
-            start_at=START,end_at=END,market_asset="BTC",
+            start_at=START,end_at=END,paper_epoch=True,market_asset="BTC",
             adaptive_entry=lambda s,w,k:entry(s,w,k,quality=flag),
             pair_selector=pair,exact_pair=True,collect_events=True)
         variants.append((label,r))
@@ -104,5 +104,6 @@ def report(path,now):
     for label,r in variants:
         lines += [f'  {label}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}',
                   '    Отказы: '+(', '.join(f'{k}: {v}' for k,v in r.skips.most_common(5)) or 'нет')]
+        lines.extend(paper_epoch5.row(r,label,adaptive5.summary))
     lines.append('Только виртуальные результаты; не доказательство улучшения ROI.')
     return '\n'.join(lines)
