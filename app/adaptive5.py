@@ -203,7 +203,11 @@ class Result:
 def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
            start_at=START, end_at=END, adaptive_entry=entry,
            market_asset="BTC", collect_events=False, audit=None, pair_selector=None,
-           wait_pair=None, exact_pair=False, loss_streak=False):
+           wait_pair=None, exact_pair=False, loss_streak=False, paper_stake_percent=3):
+    if type(paper_stake_percent) is not int or paper_stake_percent not in (1, 2, 3):
+        raise ValueError("unsupported PAPER stake percentage")
+    if not dynamic and paper_stake_percent != 3:
+        raise ValueError("variable PAPER percentage requires dynamic sizing")
     r = Result()
     if loss_streak and protected:
         raise ValueError("use one independent protection rule")
@@ -250,7 +254,7 @@ def replay(rows, now, *, adaptive, dynamic, protected=False, cooldown=False,
             record(start, 'предыдущая позиция не рассчитана')
             continue
         r.guard.observe(stamp,r.balance)
-        stake = math.floor(r.balance*3+1e-9)/100 if dynamic else reverse5.STAKE
+        stake = math.floor(r.balance*paper_stake_percent+1e-9)/100 if dynamic else reverse5.STAKE
         if stake <= 0 or stake > r.balance:
             r.skips['не хватает баланса'] += 1
             record(start, 'не хватает баланса')
