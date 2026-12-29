@@ -7,7 +7,7 @@ import sqlite3
 
 from . import (bid_quality5, bounce5, btc_fresh_reversal5, chart5,
                eth_chart_relax5, fast_chart5, fill5audit, mirror5, mirror5wide,
-               protected_resume5, protection_fix5, stress5, vol5)
+               protected_resume5, protection_fix5, rejection_audit5, stress5, vol5)
 
 STAKE=9.
 SPAN=7200
@@ -87,4 +87,4 @@ def report(path,now):
     c,rs=compare_pairs(sparse,dense,now)
     lines.append(f'BTC контроль: общие пары; оба {c["both"]}, только плотная {c["dense"]}, только обычная {c["sparse"]}, ни один {c["neither"]}, нет пары {c["missing"]}.')
     if rs:lines.append('  Из-за чего обычная пара отказала при допуске свежей: '+', '.join(f'{k} {v}' for k,v in rs.most_common()))
-    return '\n'.join(lines+['Только наблюдение. Реальных ордеров нет.'])
+    return '\n'.join(lines+['Только наблюдение. Реальных ордеров нет.', '', rejection_audit5.report(sparse, now)])
