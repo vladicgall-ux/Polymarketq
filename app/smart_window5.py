@@ -12,12 +12,14 @@ import math
 from pathlib import Path
 import sqlite3
 
-from . import adaptive5, chart5, loss_guard5, vol5, paper_epoch5
+from . import paper_roi_audit, adaptive5, chart5, loss_guard5, vol5, paper_epoch5
 from .execution import PAPER_BAND, fee_per_share, in_band, simulate_buy, valid_fee_schedule
 from .strategy import norm_cdf
 
 START = int(datetime(2026,12,28,12,15,tzinfo=vol5.LOCAL).timestamp())
 END = START + 72*3600
+# Extend one first-phase observation per market only; frozen portfolio END remains unchanged.
+OBS_END = int(datetime(2027,1,10,12,0,tzinfo=vol5.LOCAL).timestamp())
 ASSETS = ('BTC','ETH')
 PHASES = (75,105,135)
 VARIANTS = (("Контроль: одна пара, 1 уровень",1,1,False),
@@ -32,6 +34,16 @@ ASK_STUDY_LIMITS=(.02,.06)
 
 def enrolled(epoch, asset):
     return asset in ASSETS and START <= epoch < END
+
+
+def observation_enrolled(epoch, asset):
+    return asset in ASSETS and START <= epoch < OBS_END
+
+
+def capture_slot(epoch, observed, asset):
+    if not observation_enrolled(epoch,asset):return None
+    slot=slot_for(epoch,observed)
+    return slot if epoch < END or slot == 0 else None
 
 
 def slot_for(epoch, observed):
@@ -142,10 +154,10 @@ class Sampler:
         self.epoch=None;self.seen=set();self.features={}
 
     def due(self,slug,asset,epoch,observed):
-        if not enrolled(epoch,asset):return None
+        if not observation_enrolled(epoch,asset):return None
         if epoch!=self.epoch:
             self.epoch=epoch;self.seen.clear();self.features.clear()
-        slot=slot_for(epoch,observed)
+        slot=capture_slot(epoch,observed,asset)
         if slot is not None and (slug,slot) not in self.seen:return slot
         return None
 
@@ -160,7 +172,7 @@ class Sampler:
         return self.features.get(slug)
 
     def record(self,db,slug,asset,epoch,slot,observed,payload):
-        if not enrolled(epoch,asset) or slot!=slot_for(epoch,observed):return
+        if not observation_enrolled(epoch,asset) or slot!=capture_slot(epoch,observed,asset):return
         key=(slug,slot)
         if key in self.seen:return
         db.log_smart5(slug,asset,epoch+300,slot,int(observed*1000),json.dumps(payload,separators=(',',':'),allow_nan=False))
@@ -246,16 +258,19 @@ def _replay(windows,now,pairs,levels,verified,*,max_ask_growth=.02,stake_percent
     return study
 
 
-def rows_for(path,now):
+def rows_for(path,now,*,observer_only=False):
     groups={}
+    begin=END if observer_only else START
+    finish=OBS_END if observer_only else END
     with closing(sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro',uri=True,timeout=3)) as db:
         ceilings=db.execute('SELECT (SELECT COALESCE(MAX(rowid),0) FROM market_log_smart5),(SELECT COALESCE(MAX(rowid),0) FROM market_log_outcomes)').fetchone()
-        high=min(END+300,now+300)
-        for low in range(START+300,high,3600):
+        high=min(finish+300,now+300)
+        for low in range(begin+300,high,3600):
             rows=db.execute('SELECT s.asset,s.slug,s.end_ts,s.slot,s.observed_ms,s.snapshot,o.winner,o.known_ts FROM market_log_smart5 s LEFT JOIN market_log_outcomes o ON o.slug=s.slug AND o.end_ts=s.end_ts AND o.rowid<=? WHERE s.rowid<=? AND s.end_ts>=? AND s.end_ts<? AND s.observed_ms<=? ORDER BY s.end_ts,s.slug,s.slot',(ceilings[1],ceilings[0],low,min(high,low+3600),now*1000)).fetchall()
             for asset,slug,end,slot,stamp,raw,winner,known in rows:
                 start=(end-300)*1000
-                if asset not in ASSETS or slug!=f'{asset.lower()}-updown-5m-{end-300}' or not enrolled(end-300,asset):continue
+                if asset not in ASSETS or slug!=f'{asset.lower()}-updown-5m-{end-300}' or not (observation_enrolled(end-300,asset) and END<=end-300 if observer_only else enrolled(end-300,asset)):continue
+                if observer_only and slot!=0:continue
                 if not (isinstance(slot,int) and 0<=slot<9 and slot_for(end-300,stamp/1000)==slot):continue
                 try:
                     payload=json.loads(raw)
@@ -362,6 +377,10 @@ def report(path,now):
         title.extend(paper_epoch5.row(r,name,adaptive5.summary))
     title += diagnostic(ws,now)
     title += flow_quality(ws,now)
+    title += paper_roi_audit.direction_observations(ws,now,slot_for,chart5.control_signal,ASSETS)
+    if now>=END:
+        title += ['Продолжение наблюдений: одна первая фаза каждого рынка до 10.01 12:00; старые Smart портфели не продолжаются.']
+        title += paper_roi_audit.direction_observations(rows_for(path,now,observer_only=True),now,slot_for,chart5.control_signal,ASSETS,since=END)
     if now>=ASK_STUDY_START:
         title += [''] + ask_study_report(ws,now)
     return '\n'.join(title+['Реальных ордеров нет. Портфели не складывать; прибыльность до завершения выборки неизвестна.'])

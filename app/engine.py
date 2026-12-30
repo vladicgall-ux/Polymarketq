@@ -591,7 +591,7 @@ class Engine:
         # Bounded forward-only slots, captured before any await. The existing
         # entry logic and journal are not gated by this observational experiment.
         smart_slot=smart_payload=None
-        if (hasattr(self.db,"log_smart5") and smart_window5.enrolled(epoch,asset)
+        if (hasattr(self.db,"log_smart5") and smart_window5.observation_enrolled(epoch,asset)
                 and meta.get("resolution_source")==f"https://data.chain.link/streams/{asset.lower()}-usd-twap-60s-streams"
                 and getattr(self.feed,"uses_binance",lambda _:False)(asset)):
             smart_slot=self._smart5.due(slug,asset,epoch,observed)

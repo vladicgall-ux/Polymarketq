@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 import sqlite3
 
-from . import adaptive5, chart5, vol5
+from . import paper_roi_audit, adaptive5, chart5, vol5
 
 START = int(datetime(2026, 12, 30, 10, 30, tzinfo=vol5.LOCAL).timestamp())
 END = int(datetime(2027, 1, 10, 12, 0, tzinfo=vol5.LOCAL).timestamp())
@@ -54,5 +54,6 @@ def report(path, now):
     for name,r in variants:
         lines.extend([f'  Новый PAPER · {name}: {adaptive5.summary(r.closed)} · входов {len(r.closed)+int(r.opened is not None)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}',
             '    Отказы: '+(', '.join(f'{k}: {v}' for k,v in r.skips.most_common()) or 'нет')])
+        lines.append(paper_roi_audit.summarize_result(r))
     return '\n'.join(lines+['Новые окна принимаются.' if now<END else 'Новые окна завершены; ожидание официальных исходов.',
         'Раздельные портфели, не складывать; реальные ордера отсутствуют.'])
