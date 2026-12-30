@@ -14,20 +14,20 @@ def make(t, winner='down', asset='BTC', state='normal', **kwargs):
     return asset,start,frames,w,k
 
 
-def test_original_and_current_risk_rules_exactly_preserved():
+def test_both_one_percent_guard_and_shadow_exactly_preserved():
     rows=[make(T-300)]+[make(T+i*300, winner='up' if i<6 else 'down') for i in range(10)]
     rows += [make(T+3000,stale=True),make(T+3300,state='high'),make(T+3600,asset='ETH'),make(c.END)]
     now=T+4000
     raw,common,arms=c.compare(rows,now)
     assert (raw,common)==(12,12)
     opts=dict(adaptive=True,dynamic=True,start_at=T,end_at=c.END,adaptive_entry=chart5.control,market_asset='BTC',collect_events=True)
-    orig=adaptive5.replay(rows,now,protected=True,**opts)
+    orig=adaptive5._replay(rows,now,protected=True,paper_stake_percent=1,disable_loss_streak=False,**opts)
     current=adaptive5._replay(rows,now,protected=False,paper_stake_percent=1,disable_loss_streak=True,**opts)
     assert arms[0][1].closed==orig.closed and arms[0][1].balance==orig.balance
-    assert arms[0][1].skips==orig.skips and orig.skips['дневной лимит потери/отдачи пика']
+    assert arms[0][1].skips==orig.skips and orig.skips['пауза после 5 убытков подряд']
     assert arms[1][1].closed==current.closed and arms[1][1].balance==current.balance
     assert not current.skips['дневной лимит потери/отдачи пика'] and not current.skips['пауза после 5 убытков подряд']
-    assert [orig.closed[0][1],current.closed[0][1]]==[9.,3.]
+    assert [orig.closed[0][1],current.closed[0][1]]==[3.,3.]
     assert all(r.opened is None for _,r in arms)
     assert btc_fresh_resume5.START <= T < c.END <= btc_fresh_resume5.END
     assert c.enrolled(T,'BTC') and not c.enrolled(T,'ETH') and not c.enrolled(c.END,'BTC')

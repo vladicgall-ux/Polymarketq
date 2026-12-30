@@ -1,8 +1,8 @@
 """Forward-only continuation of the historical BTC chart5 control.
 
 Every entry uses the exact archived chart5.control and sparse journal.
-Two independent virtual balances isolate original financial controls from the
-current 1% unprotected research cohort; no trading or journal writes.
+Two independent virtual balances both stake 1%; compare financial protection
+against an unprotected cohort. No trading or journal writes.
 """
 from contextlib import closing
 from datetime import datetime
@@ -23,8 +23,8 @@ def enrolled(epoch, asset):
 def compare(rows, now):
     raw = [r for r in rows if enrolled(r[1]//1000, r[0]) and r[1] <= now*1000]
     common = [r for r in raw if chart5.feature_for(r[2], r[1], now) is not None]
-    options = [('BTC контроль 3% + защита (исходные правила)', 3, True),
-               ('BTC контроль 1% (новая когорта)', 1, False)]
+    options = [('BTC контроль 1% + защита 6%', 1, True),
+               ('BTC контроль 1% без финансовой паузы', 1, False)]
     variants = []
     for label, stake, protected in options:
         result = adaptive5._replay(common, now, adaptive=True, dynamic=True,
@@ -40,7 +40,7 @@ def report(path, now):
     lines = [LABEL,
         f'{stamp(START)} – {stamp(END)} UTC+5. Отдельные $300, одна позиция на портфель. История не переносится.',
         'Исходный фильтр chart5.control: противоположно закрытой первой минуте, без высокой волатильности; редкие снимки 5–12с, рост ASK ≤2¢, свежесть, полная глубина, комиссия, +2¢, итоговая цена 27–70¢.',
-        'Контроль 3%: дневная защита 6% и пауза после 5 подряд убытков. Когорта 1%: без финансовой паузы; технические фильтры идентичны.']
+        'Обе ставки 1%. Контроль: дневная защита 6% и пауза после 5 подряд убытков. Второй портфель: без финансовой паузы; технические фильтры идентичны.']
     if now < START:
         return '\n'.join(lines+['До начала теста.'])
     if now >= START+13*86400:
