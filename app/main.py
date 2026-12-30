@@ -168,6 +168,10 @@ async def main():
     if chainlink:
         chainlink.on_update = lambda asset: engine.market_updated(asset, "chainlink")
         tasks.append(asyncio.create_task(chainlink.run()))
+    # Optional isolated report API; never changes the trading workers or Telegram poller.
+    if os.getenv("PAPER_MCP_ENABLED", "0") == "1":
+        from . import paper_mcp
+        tasks.append(asyncio.create_task(paper_mcp.run(ui), name="paper2-mcp-read-only"))
     ui.health = Health()
     tasks.append(asyncio.create_task(ui.health.run()))
     for task in tasks:
