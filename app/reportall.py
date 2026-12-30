@@ -10,7 +10,7 @@ import logging
 from .report_decode import report_cache
 from datetime import datetime
 
-from . import eth_fresh_reversal5, guard_compare5, paper_epoch5, stake_compare5, ask_growth5, market_flow5, adaptive5, bounce5, chart5, chart5_price, combined5, diagnostics5, eth_bounce5, fill5audit, fresh5, mirror5, mirror5wide, protected_resume5, triple5, vol5, fast_chart5, bid_quality5, eth_chart_relax5, btc_fresh_reversal5, entry_health5, paired_chart5, loss_guard5, proxy_chart5, smart_window5
+from . import btc_fresh_resume5, eth_fresh_reversal5, guard_compare5, paper_epoch5, stake_compare5, ask_growth5, market_flow5, adaptive5, bounce5, chart5, chart5_price, combined5, diagnostics5, eth_bounce5, fill5audit, fresh5, mirror5, mirror5wide, protected_resume5, triple5, vol5, fast_chart5, bid_quality5, eth_chart_relax5, btc_fresh_reversal5, entry_health5, paired_chart5, loss_guard5, proxy_chart5, smart_window5
 
 log = logging.getLogger(__name__)
 
@@ -129,6 +129,12 @@ def _collect(path, now):
                 except Exception:
                     log.exception("PAPER ETH fresh reversal comparison failed")
                     body += "\n\nНовые ETH PAPER тесты недоступны: ошибка расчёта."
+            if name == "chart5" and now >= btc_fresh_resume5.START:
+                try:
+                    body += "\n\n" + btc_fresh_resume5.report(path,now)
+                except Exception:
+                    log.exception("PAPER BTC continuation report failed")
+                    body += "\n\nПродолжение BTC PAPER недоступно: ошибка расчёта."
             if not isinstance(body, str) or not body.strip():
                 raise ValueError("empty report")
             if now >= loss_guard5.START and name == "chart5" and now < paper_epoch5.START:

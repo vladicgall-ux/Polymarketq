@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from app import adaptive5, config, eth_fresh_reversal5 as e, vol5, research, reportall
+from app import adaptive5, config, eth_fresh_reversal5 as e, btc_fresh_resume5 as b, vol5, research, reportall
 from app.bot import TelegramUI
 from app.db import DB
 from app.runtime import Runtime
@@ -95,14 +95,16 @@ def test_dense_capture_and_reportall_user_entrypoint(tmp_path,monkeypatch):
             exp.observe(snap,cfg,{},t,stamp,(),True,details)
         db.finalize_market_log(snap.slug,t+300,t+310,'down')
     with sqlite3.connect(db.path) as c:
-        assert c.execute("SELECT asset,end_ts,COUNT(*) FROM market_log_fresh5 GROUP BY asset,end_ts").fetchall()==[('ETH',T+300,2),('ETH',T+600,2)]
+        assert c.execute("SELECT asset,end_ts,COUNT(*) FROM market_log_fresh5 GROUP BY asset,end_ts").fetchall()==[('BTC',T+300,2),('ETH',T+300,2),('ETH',T+600,2)]
     before=hashlib.sha256(Path(db.path).read_bytes()).hexdigest()
     now=T+1000
     full=reportall.collect(db.path,now)
     body=dict(full)['chart5']
     at=body.index('\n\n'+e.LABEL)
-    assert body[at:].count('Новый ETH PAPER 1% · ')==2
-    assert body[at:].count('2/2 побед')==2
+    end=body.index('\n\n'+b.LABEL,at)
+    assert body[at:end].count('Новый ETH PAPER 1% · ')==2
+    assert body[at:end].count('2/2 побед')==2
+    assert body[end:].count('Новый BTC PAPER 1% · ')==2
     assert not 'ошибка расчёта' in body[at:].lower()
     assert all(len(s.encode('utf-16-le'))//2<4096 for s in reportall.messages(full,now))
     # Exercise the actual user-facing Telegram handler, locally with mock delivery.
@@ -121,6 +123,6 @@ def test_dense_capture_and_reportall_user_entrypoint(tmp_path,monkeypatch):
             await ui.bot.session.close()
     asyncio.run(simulate())
     monkeypatch.setattr(e,'START',now+300)
-    assert [(k,body[:at] if k=='chart5' else v) for k,v in full]==reportall.collect(db.path,now)
+    assert [(k,body[:at]+body[end:] if k=='chart5' else v) for k,v in full]==reportall.collect(db.path,now)
     assert hashlib.sha256(Path(db.path).read_bytes()).hexdigest()==before
     assert db.state()['paused'] and not db.open_trades()

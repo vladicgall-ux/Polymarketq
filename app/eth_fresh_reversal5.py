@@ -14,7 +14,7 @@ import sqlite3
 
 from . import adaptive5, bounce5, btc_fresh_reversal5 as btc, dense5read, vol5
 
-START = int(datetime(2026,12,29,22,0,tzinfo=vol5.LOCAL).timestamp())
+START = int(datetime(2026,12,30,8,0,tzinfo=vol5.LOCAL).timestamp())
 END = int(datetime(2026,12,31,12,0,tzinfo=vol5.LOCAL).timestamp())
 LABEL = 'ETH 5m · редкие снимки / свежий поток · независимый PAPER'
 
