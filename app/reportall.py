@@ -8,6 +8,7 @@ from __future__ import annotations
 import html
 import logging
 from .report_decode import report_cache
+from . import filtered_forward
 from datetime import datetime
 
 from . import btc_control_resume5, btc_fresh_resume5, eth_fresh_reversal5, guard_compare5, paper_epoch5, stake_compare5, ask_growth5, market_flow5, adaptive5, bounce5, chart5, chart5_price, combined5, diagnostics5, eth_bounce5, fill5audit, fresh5, mirror5, mirror5wide, protected_resume5, triple5, vol5, fast_chart5, bid_quality5, eth_chart_relax5, btc_fresh_reversal5, entry_health5, paired_chart5, loss_guard5, proxy_chart5, smart_window5
@@ -152,6 +153,12 @@ def _collect(path, now):
             log.exception("PAPER report section failed: %s", name)
             body = "Раздел недоступен: ошибка расчёта. Результаты не подставлены."
         sections.append((name, body))
+    if now >= filtered_forward.START:
+        try:
+            sections.append(("filtered_forward", filtered_forward.report(path,now)))
+        except Exception:
+            log.exception("PAPER filtered forward report failed")
+            sections.append(("filtered_forward", "Раздел недоступен: ошибка расчёта."))
     return sections
 
 

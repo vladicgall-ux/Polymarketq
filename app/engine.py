@@ -309,7 +309,7 @@ class Engine:
             if win:
                 known=math.ceil(checked_at)
                 self.db.finalize_market_log(t["slug"],t["end_ts"],known,win)
-                self.db.settle_comparison(t["slug"],win)
+                self.db.settle_comparison(t["slug"],win,known)
                 self.db.settle_probes(t["slug"],1 if win.lower()=="up" else 0)
                 await self._close(t, win, checked_at, cfg)
             elif checked_at > t["end_ts"] + VOID_AFTER:
@@ -731,7 +731,7 @@ class Engine:
                 continue
             end = epoch + config.WINDOW_SECONDS
             added = self.db.record_comparison(snap.slug, variant, snap.asset, end,
-                                             decision.side, fill["shares"], 10.0)
+                                             decision.side, fill["shares"], 10.0, forward=(now, decision, asks, cfg) if variant == "filtered" else None)
             self._comparison_entered.add(key)
             if variant == "filtered" and added and groq_context is not None:
                 seen = getattr(self.md, "book_seen_ms", lambda _token: None)(decision.token)
@@ -862,7 +862,7 @@ class Engine:
                 checked_at = max(now, time.time())
                 known = math.ceil(checked_at)
                 self.db.finalize_market_log(slug,end,known,win)
-                self.db.settle_comparison(slug,win)
+                self.db.settle_comparison(slug,win,known)
                 self.db.settle_probes(slug,1 if win.lower()=="up" else 0)
                 if not background:
                     for t in [t for t in active_trades if t["slug"]==slug]:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from . import filtered_forward
 import math
 import time
 from contextlib import closing, contextmanager
@@ -39,6 +40,7 @@ class DB:
                       "slug TEXT NOT NULL, variant TEXT NOT NULL, asset TEXT NOT NULL, end_ts INTEGER NOT NULL, "
                       "side TEXT NOT NULL, shares REAL NOT NULL, stake REAL NOT NULL, pnl REAL, "
                       "PRIMARY KEY(slug, variant))")
+            c.execute(filtered_forward.SQL)
             c.execute("CREATE TABLE IF NOT EXISTS groq_reviews ("
                       "slug TEXT NOT NULL, version TEXT NOT NULL, model TEXT NOT NULL, "
                       "decision TEXT NOT NULL, regime TEXT NOT NULL, reason_code TEXT NOT NULL, reason TEXT NOT NULL, "
@@ -186,10 +188,22 @@ class DB:
         with self._tx() as c:
             c.execute("DELETE FROM trade_reports WHERE trade_id=?", (trade_id,))
 
-    def record_comparison(self, slug, variant, asset, end_ts, side, shares, stake):
+    def record_comparison(self, slug, variant, asset, end_ts, side, shares, stake, *, forward=None):
         with self._tx() as c:
-            return c.execute("INSERT OR IGNORE INTO paper_comparison VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+            added = c.execute("INSERT OR IGNORE INTO paper_comparison VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
                              (slug, variant, asset, end_ts, side, shares, stake)).rowcount == 1
+            if added and variant == 'filtered' and forward is not None:
+                c.execute('SAVEPOINT paper_forward')
+                try:
+                    filtered_forward.record(c, slug, asset, end_ts, forward[0], side, *forward[1:])
+                except Exception:
+                    c.execute('ROLLBACK TO paper_forward')
+                    # Research ledger failure must not change the original comparison.
+                    import logging
+                    logging.getLogger(__name__).exception('PAPER filtered forward failed')
+                finally:
+                    c.execute('RELEASE paper_forward')
+            return added
 
     def record_groq_review(self, *values, replay=None):
         with self._tx() as c:
@@ -214,10 +228,12 @@ class DB:
             return c.execute("SELECT slug, end_ts FROM paper_comparison WHERE pnl IS NULL "
                              "AND end_ts BETWEEN ? AND ? GROUP BY slug", (now - max_age, now)).fetchall()
 
-    def settle_comparison(self, slug, winner):
+    def settle_comparison(self, slug, winner, known=None):
         with self._tx() as c:
             c.execute("UPDATE paper_comparison SET pnl=(CASE WHEN lower(side)=lower(?) THEN shares ELSE 0 END)-stake "
                       "WHERE slug=? AND pnl IS NULL", (winner, slug))
+            if known is not None:
+                filtered_forward.settle(c, slug, winner, known)
 
     def comparison_rows(self, start, end):
         with self._ro() as c:
