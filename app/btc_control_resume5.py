@@ -8,8 +8,9 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 import sqlite3
+import logging
 
-from . import paper_roi_audit, adaptive5, chart5, vol5
+from . import paper_roi_audit, adaptive5, btc_turn5, chart5, vol5
 
 START = int(datetime(2026, 12, 30, 10, 30, tzinfo=vol5.LOCAL).timestamp())
 END = int(datetime(2027, 1, 10, 12, 0, tzinfo=vol5.LOCAL).timestamp())
@@ -46,8 +47,17 @@ def report(path, now):
     if now >= START+13*86400:
         return '\n'.join(lines+['Журнал мог быть очищен; итоги недоступны.'])
     with closing(sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro', uri=True, timeout=3)) as db:
+        comparison_start = btc_turn5.trial_epoch(db, START, END)
         rows = list(vol5._windows(db, now, since=START+300,
                 until=min(END+1,now+301), include_known=True))
+        turn_lines = []
+        if comparison_start is not None:
+            try:
+                turn_lines = btc_turn5.lines(rows,now,comparison_start,END,
+                                             audit_start=START,lookup=btc_turn5.next_book(db))
+            except Exception:
+                logging.getLogger(__name__).exception("PAPER delayed BTC comparison failed")
+                turn_lines = ["Раздел недоступен: ошибка расчёта BTC bid."]
     raw, common, variants = compare(rows, now)
     elapsed = max(0,(min(now,END)-START)//300)
     lines.append(f'Полных календарных окон {elapsed}; записано {raw}; общих с признаками {common}.')
@@ -55,5 +65,6 @@ def report(path, now):
         lines.extend([f'  Новый PAPER · {name}: {adaptive5.summary(r.closed)} · входов {len(r.closed)+int(r.opened is not None)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}',
             '    Отказы: '+(', '.join(f'{k}: {v}' for k,v in r.skips.most_common()) or 'нет')])
         lines.append(paper_roi_audit.summarize_result(r))
+    lines.extend(turn_lines)
     return '\n'.join(lines+['Новые окна принимаются.' if now<END else 'Новые окна завершены; ожидание официальных исходов.',
         'Раздельные портфели, не складывать; реальные ордера отсутствуют.'])
