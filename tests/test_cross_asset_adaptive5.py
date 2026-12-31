@@ -1,0 +1,158 @@
+from dataclasses import replace
+import json
+from app import cross_asset_adaptive5 as s, regime_forward5 as base, reportall
+from app.db import DB
+
+
+def fixture(epoch,asset='BTC',p=.80,winner='up',known=None,state='calm',
+            trend=False,body=.8,missing=None):
+    slug=f'{asset.lower()}-updown-5m-{epoch}'
+    out=[]
+    for sec in (76,85,87):
+        if sec==missing:
+            continue
+        stamp=(epoch+sec)*1000+100
+        f={'book_seen_ms':{'up':stamp-100,'down':stamp-100},
+           'bid_snapshot':{'up':[stamp-100,[[.399,50]]],'down':[stamp-100,[[.589,50]]]},
+           'up_asks':[[.41,50]],'down_asks':[[.60,50]],'fee_schedule':[.05,1],
+           'spot_guard':False,'adaptive5':{'v':1,'state':state,'z5':2 if trend else .2,
+                          'z15':2 if trend else .2,'e5':.7,'e15':.5,'body':body}}
+        out.append({'slug':slug,'asset':asset,'end_ts':epoch+300,'observed_ms':stamp,
+                    'snapshot':json.dumps(f),'p_up':p,'winner':winner,
+                    'known_ts':epoch+301 if known is None else known})
+    return out
+
+
+def obs(epoch,**kw):
+    r=fixture(epoch,**kw)
+    return s.window(r[0]['asset'],epoch,r[:1],r[1:],epoch+10000)
+
+
+def train(asset='BTC',n=40,**kw):
+    return [obs(s.START-300*(i+2),asset=asset,**kw) for i in reversed(range(n))]
+
+
+def test_common_selection_and_no_outcome_leak():
+    a=obs(s.START,p=.70);b=obs(s.START,asset='ETH',p=.85,winner='down')
+    h=train()+train('ETH')
+    now=s.START+600
+    for result in s.evaluate(h+[a,b],now).values():
+        assert len(result.trace)==1 and result.trace[0][2]=='ETH'
+        assert result.trace[0][6]==3 and result.trace[0][1]>result.trace[0][0]
+        assert result.result.balance==297
+    # Change an outcome already present in report, or a quote after the decision:
+    # neither changes the recorded decision or selected direction.
+    x=s.evaluate(h+[a,b],now)['adaptive']
+    y=s.evaluate(h+[a,replace(b,winner='up')],now)['adaptive']
+    assert x.trace==y.trace
+    assert y.result.balance>300
+
+
+def test_no_fallback_when_winning_candidate_unexecutable():
+    a=obs(s.START,p=.70);b=obs(s.START,asset='ETH',p=.85,missing=87)
+    for result in s.evaluate(train()+train('ETH')+[a,b],s.START+600).values():
+        assert not result.trace and result.decisions['кандидаты 2']==1
+        assert result.decisions['исполнение отклонено']==1
+        assert result.rejections['ETH','исполнение: нет свежего исполнения 87с']==1
+
+
+def test_single_global_position_with_delayed_outcome():
+    a=obs(s.START,known=s.START+1000);b=obs(s.START+300,asset='ETH')
+    c=obs(s.START+600)
+    for x in s.evaluate(train()+train('ETH')+[a,b,c],s.START+1100).values():
+        assert len(x.trace)==1 and len(x.result.closed)==1
+        assert x.decisions['занятость']>=2
+
+
+def test_no_future_or_same_second_training_and_independent_regimes():
+    a=obs(s.START)
+    h=train()
+    late=replace(h[0],known=s.START+86)
+    a2=s.evaluate([late,*h[1:],a],s.START+600)['adaptive']
+    assert not a2.trace and a2.rejections['BTC','недостаточно прошлых исходов']==1
+    assert not s.evaluate(h+[obs(s.START,trend=True)],s.START+600)['adaptive'].trace
+    assert not s.evaluate(h+[obs(s.START,asset='ETH')],s.START+600)['adaptive'].trace
+    assert s.evaluate(h+[a],s.START+600)['adaptive'].trace
+
+
+def test_regimes_high_gate_and_reversal():
+    for kwargs,wanted in (({},'calm'),({'trend':True},'trend'),
+                            ({'trend':True,'body':-.8},'reversal'),
+                            ({'state':'normal'},'mixed'),({'state':'high'},'high')):
+        assert obs(s.START,**kwargs).regime==wanted
+    high=obs(s.START,state='high',p=.85)
+    assert not s.evaluate(train(n=59,state='high')+[high],s.START+600)['adaptive'].trace
+    assert s.evaluate(train(n=60,state='high')+[high],s.START+600)['adaptive'].trace
+    poor=obs(s.START,state='high',p=.85)
+    f=json.loads(json.dumps(poor.compare['f']))
+    f['up_asks'][0][0]=.417
+    raw={'snapshot':json.dumps(f),'observed_ms':poor.compare['stamp']}
+    poor=replace(poor,compare=s.quote(raw))
+    result=s.evaluate(train(n=60,state='high')+[poor],s.START+600)['adaptive']
+    assert not result.trace
+    assert result.rejections['BTC','спред']==1
+
+
+def test_invalid_first_comparison_never_substituted_and_same_second_pending():
+    rr=fixture(s.START);first=rr[1]
+    f=json.loads(first['snapshot']);f['book_seen_ms']['up']-=3000
+    broken={**first,'snapshot':json.dumps(f)}
+    valid_later={**first,'observed_ms':first['observed_ms']+300}
+    o=s.window('BTC',s.START,rr[:1],[broken,valid_later,rr[2]],s.START+600)
+    assert o.compare is None
+    h=train()
+    assert not s.evaluate(h+[obs(s.START)],s.START+87)['adaptive'].trace
+    assert s.evaluate(h+[obs(s.START)],s.START+88)['adaptive'].trace
+
+
+def test_guard_and_stake_actual_cap():
+    h=train()
+    losses=[obs(s.START+i*300,winner='down') for i in range(12)]
+    # Static forecast remains fixed; adaptive eventually abstains on deterioration.
+    r=s.evaluate(h+losses,s.START+13*300)['static']
+    assert r.result.balance>=282.-1e-8
+    assert r.decisions['дневная защита 6%']>0
+    assert all(0.<v[6]<=3. for v in r.trace)
+
+
+def test_native_db_report_read_only_and_reportall_section(tmp_path):
+    path=tmp_path/'paper.sqlite';db=DB(path,300)
+    for ep in [s.START-600,s.START]:
+        rows=fixture(ep)
+        r=rows[0]
+        db.log_market(r['slug'],'BTC',r['end_ts'],15,r['observed_ms'],r['p_up'],r['snapshot'])
+        for sec,v in zip((85,87),rows[1:]):
+            db.log_fresh5(v['slug'],'BTC',v['end_ts'],sec,v['observed_ms'],v['snapshot'])
+        db.finalize_market_log(r['slug'],r['end_ts'],r['known_ts'],r['winner'].title())
+    before=path.read_bytes()
+    assert 'Контроль модели (общий): 1/1' in s.report(path,s.START+600)
+    assert 'Адаптивный (общий): 0 закрытий' in s.report(path,s.START+600)
+    assert 'cross_asset_adaptive5' in dict(reportall.collect(path,s.START+600))
+    assert path.read_bytes()==before and db.state()['balance']==300
+
+
+def test_real_selector_switches_assets_and_deterministic_tie():
+    h=train()+train('ETH')
+    first=[obs(s.START,p=.80),obs(s.START,asset='ETH',p=.80)]
+    later=[obs(s.START+300,p=.69),obs(s.START+300,asset='ETH',p=.90)]
+    for x in s.evaluate(h+first+later,s.START+700).values():
+        assert [row[2] for row in x.trace]==['BTC','ETH']
+        assert len(x.result.closed)==2
+
+
+def test_reversal_expert_trained_separately_and_market_can_win():
+    kwargs=dict(trend=True,body=-.8,p=.20,winner='up')
+    h=train(**kwargs)
+    w=obs(s.START,**kwargs)
+    results=s.evaluate(h+[w],s.START+600)
+    assert results['adaptive'].trace[0][3:6]==('reversal','reversal','up')
+    assert results['static'].trace[0][5]=='down' and results['static'].result.balance==297
+    # Probability matches market exactly, while outcomes are balanced:
+    # penalized expert selection must not invent superiority.
+    hh=train()
+    for i,x in enumerate(hh):
+        m=.5
+        hh[i]=replace(x,probs=(m,m,m,m+.12,m-.12),winner='up' if i%2==0 else 'down')
+    result=s.evaluate(hh+[obs(s.START)],s.START+600)['adaptive']
+    assert not result.trace
+    assert result.rejections['BTC','рынок прогнозирует не хуже']==1
