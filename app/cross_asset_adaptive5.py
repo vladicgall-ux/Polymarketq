@@ -94,7 +94,77 @@ def window(asset,epoch,sparse,dense,now):
     return Window(asset,epoch,classify(q),probs,q,frame(85),frame(87),winner,known)
 
 
-def load(path, now):
+def _diagnostic_row(row, *, forecast=False):
+    """Report-only primary classification; never determines window acceptance."""
+    if row is None:
+        return 'нет записи'
+    try:
+        q=quote(row)
+        if q is not None:
+            return 'признаки/вероятность' if forecast and base._forecast(row) is None else 'пригоден'
+        f=base.decode_snapshot(row['snapshot'])
+        stamp=row['observed_ms']
+        if not isinstance(f,dict):
+            return 'некорректный снимок'
+        if not base.valid_fee_schedule(f.get('fee_schedule')):
+            return 'комиссия отсутствует/некорректна'
+        if f.get('spot_guard') is not False:
+            return 'защита источника/нет метки'
+        for side in vol5.SIDES:
+            seen=f['book_seen_ms'][side]
+            bseen,bids=f['bid_snapshot'][side]
+            if not all(smart_window5.numeric(t) and t>=0 for t in (seen,bseen)):
+                return 'некорректная метка стакана'
+            if not all(t<=stamp and stamp-t<=2000 for t in (seen,bseen)):
+                return 'устаревший/будущий стакан'
+            asks=f[side+'_asks']
+            if not asks or not bids:
+                return 'пустые уровни'
+            if len(asks)>10 or len(bids)>10:
+                return 'некорректная глубина уровней'
+            if any(not (smart_window5.numeric(p) and smart_window5.numeric(v) and 0<p<1 and v>0)
+                   for p,v in [*asks,*bids]):
+                return 'некорректные уровни'
+            if max(p for p,v in bids)>=min(p for p,v in asks):
+                return 'пересечённый стакан'
+        if smart_window5.frame(f,stamp) is None or base._read(row) is None:
+            return 'несогласованные уровни/котировки'
+        return 'несовпадение лучших уровней'
+    except (ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError,ZeroDivisionError):
+        return 'некорректный/неполный снимок'
+
+
+def _record_diagnostics(audit, groups, after, now):
+    """Only recorded frames in completed forward windows; independent of ledger gates."""
+    for asset,slug,end in sorted(groups.keys() | after.keys()):
+        epoch=end-300
+        if slug!=f'{asset.lower()}-updown-5m-{epoch}' or not START<=epoch<min(END,now-COMPLETE_SEC+1):
+            continue
+        def choose(rows,start,end):
+            return next((r for r in sorted(rows,key=lambda r:r['observed_ms'])
+                         if start<=r['observed_ms']-epoch*1000<end and r['observed_ms']<=now*1000),None)
+        for label,row,is_first in (
+            ('75–80с',choose(groups.get((asset,slug,end),[]),75000,80000),True),
+            ('85с',choose(after.get((asset,slug,end),[]),85000,86000),False),
+            ('87с',choose(after.get((asset,slug,end),[]),87000,88000),False)):
+            audit[asset,label,_diagnostic_row(row,forecast=is_first)]+=1
+
+
+def _diagnostic_lines(audit,now):
+    total=len(range(START,min(END,now-COMPLETE_SEC+1),300))
+    lines=['  Диагностика фиксированных кадров (все полные окна, независимо от портфельных фильтров):']
+    for asset in ASSETS:
+        for slot in ('75–80с','85с','87с'):
+            counts=Counter({why:n for (a,k,why),n in audit.items() if a==asset and k==slot})
+            counts['нет записи']+=total-sum(counts.values())
+            raw=total-counts['нет записи']
+            rejected=', '.join(f'{why} {n}' for why,n in counts.most_common() if why!='пригоден' and n)
+            lines.append(f'  {asset} {slot}: запись {raw}/{total}, пригоден {counts["пригоден"]}/{total}; отказы: {rejected or "нет"}')
+    lines.append('  Пригодность 85/87с — исходный снимок; дополнительные проверки интервала/выбора и исполнения остаются в воронке.')
+    return lines
+
+
+def load(path, now, *, audit=None):
     """Read journal only, bounded by hour and append-only ceilings."""
     with closing(sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro', uri=True,timeout=3)) as db:
         db.row_factory=sqlite3.Row
@@ -120,6 +190,8 @@ def load(path, now):
                 d=dict(row);groups[d['asset'],d['slug'],d['end_ts']].append(d)
             for row in dense:
                 d=dict(row);after[d['asset'],d['slug'],d['end_ts']].append(d)
+            if audit is not None:
+                _record_diagnostics(audit,groups,after,now)
             for (asset,slug,end),rows in groups.items():
                 if slug!=f'{asset.lower()}-updown-5m-{end-300}':
                     continue
@@ -341,7 +413,8 @@ def report(path,now):
         return '\n'.join(t+['Ожидает первых полностью наблюдённых новых окон.'])
     if now>=TRAIN_FROM+14*86400:
         return '\n'.join(t+['Журнал мог выйти за срок хранения; целостный итог не подтверждён.'])
-    arms=evaluate(list(load(path,now)),now)
+    audit=Counter()
+    arms=evaluate(list(load(path,now,audit=audit)),now)
     for arm,title in [('static','Контроль модели (общий)'),('adaptive','Адаптивный (общий)')]:
         s=arms[arm];r=s.result
         t.append(f'{title}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
@@ -353,4 +426,5 @@ def report(path,now):
                 selections=dict((k[2],n) for k,n in s.picks.items() if k[:2]==(asset,regime))
                 if selections:
                     t.append(f'    {regime}: '+', '.join(f'{k} {n}' for k,n in selections.items()))
+    t.extend(_diagnostic_lines(audit,now))
     return '\n'.join(t+['PAPER-replay по сохранённым котировкам, не реальные ордера. Положительный ROI не гарантирован; прежние тесты неизменны.'])

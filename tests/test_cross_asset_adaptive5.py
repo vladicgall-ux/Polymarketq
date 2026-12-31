@@ -156,3 +156,62 @@ def test_reversal_expert_trained_separately_and_market_can_win():
     result=s.evaluate(hh+[obs(s.START)],s.START+600)['adaptive']
     assert not result.trace
     assert result.rejections['BTC','рынок прогнозирует не хуже']==1
+
+
+def test_first_frame_diagnostic_reasons_are_read_only():
+    from collections import Counter
+    rows=fixture(s.START); raw=rows[0]
+    def mutate(fn):
+        f=json.loads(raw['snapshot']);fn(f)
+        return {**raw,'snapshot':json.dumps(f)}
+    cases=[
+        (None,'нет записи'),
+        (raw,'пригоден'),
+        (mutate(lambda f:f.pop('fee_schedule')),'комиссия отсутствует/некорректна'),
+        (mutate(lambda f:f.update(spot_guard=True)),'защита источника/нет метки'),
+        (mutate(lambda f:f['book_seen_ms'].update(up=raw['observed_ms']-3000)),'устаревший/будущий стакан'),
+        (mutate(lambda f:f['adaptive5'].update(v=-1)),'признаки/вероятность'),
+        (mutate(lambda f:f.update(up_asks=[])),'пустые уровни'),
+        (mutate(lambda f:f['bid_snapshot']['up'][1][0].__setitem__(0,.42)),'пересечённый стакан'),
+        ({**raw,'snapshot':'{oops'},'некорректный/неполный снимок'),
+    ]
+    for row,reason in cases:
+        assert s._diagnostic_row(row,forecast=True)==reason
+        if row is not None:
+            assert (s.window('BTC',s.START,[row],rows[1:],s.START+88) is not None)==(reason=='пригоден')
+    assert s._diagnostic_row(rows[1])=='пригоден'
+
+
+def test_report_coverage_includes_dense_without_sparse_and_first_not_replaced(tmp_path):
+    from collections import Counter
+    path=tmp_path/'paper.sqlite';db=DB(path,300)
+    # First BTC frame is stale; later valid data must not replace it.
+    rows=fixture(s.START)
+    first,compare,execution=rows
+    f=json.loads(first['snapshot']);f['book_seen_ms']['up']-=3000
+    db.log_market(first['slug'],'BTC',first['end_ts'],15,first['observed_ms'],first['p_up'],json.dumps(f))
+    for sec,row in ((85,compare),(87,execution)):
+        db.log_fresh5(row['slug'],'BTC',row['end_ts'],sec,row['observed_ms'],row['snapshot'])
+    # ETH has compare raw but no first or execution slot.
+    rows=fixture(s.START,asset='ETH')
+    db.log_fresh5(rows[1]['slug'],'ETH',rows[1]['end_ts'],85,rows[1]['observed_ms'],rows[1]['snapshot'])
+    # A fully good next BTC window.
+    rows=fixture(s.START+300)
+    first=rows[0]
+    db.log_market(first['slug'],'BTC',first['end_ts'],15,first['observed_ms'],first['p_up'],first['snapshot'])
+    for sec,row in zip((85,87),rows[1:]):
+        db.log_fresh5(row['slug'],'BTC',row['end_ts'],sec,row['observed_ms'],row['snapshot'])
+    cutoff=s.START+388
+    before=path.read_bytes()
+    plain=list(s.load(path,cutoff))
+    audit=Counter()
+    audited=list(s.load(path,cutoff,audit=audit))
+    assert plain==audited
+    assert len(plain)==1
+    assert s.evaluate(plain,cutoff)==s.evaluate(audited,cutoff)
+    report=s.report(path,cutoff)
+    assert 'BTC 75–80с: запись 2/2, пригоден 1/2; отказы: устаревший/будущий стакан 1' in report
+    assert 'ETH 75–80с: запись 0/2, пригоден 0/2; отказы: нет записи 2' in report
+    assert 'ETH 85с: запись 1/2, пригоден 1/2; отказы: нет записи 1' in report
+    assert 'ETH 87с: запись 0/2, пригоден 0/2; отказы: нет записи 2' in report
+    assert path.read_bytes()==before
