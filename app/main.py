@@ -8,7 +8,7 @@ from .kraken_shadow import KrakenShadow
 from .kraken_bbo import KrakenBBOShadow
 from .health import Health, worker_finished, supervise_critical
 
-from . import alt15, config, eth_bounce5, reverse5_alerts, triple5
+from . import alt15, config, cross_asset_adaptive5, eth_bounce5, reverse5_alerts, triple5
 from .bot import BINANCE_WARNING, TelegramUI
 from .adaptive_eth import AdaptiveEth
 from .db import DB
@@ -63,6 +63,7 @@ async def main():
     logging.getLogger("httpx").setLevel(logging.WARNING)  # не светим URL-ы в логах
     logging.info("SQLite: %s", Path(config.DB_PATH).resolve())
     db = DB(config.DB_PATH, config.START_BALANCE)
+    cross_asset_adaptive5.register_trial(db)
     settings, rt = Settings(db), Runtime()
     md = MarketData()
     ui = TelegramUI(db, settings, rt)

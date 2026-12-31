@@ -128,23 +128,30 @@ def load(path, now):
 
 
 def choose(history):
+    return selection(history)[0]
+
+
+def selection(history, threshold=MIN_IMPROVEMENT):
     """Choose on previous resolved forecasts in the same regime; penalize complexity.
     Exponential weighting forgets old regimes. Abstain when market baseline wins.
     """
     sample=history[-TRAIN_LIMIT:]
-    if len(sample)<MIN_TRAIN:return None
+    if len(sample)<MIN_TRAIN:return None, "недостаточно прошлых исходов"
     totals=[0.]*len(EXPERTS);weight=0.
     for i,o in enumerate(sample):
         w=.985**(len(sample)-1-i); y=float(o.winner=='up');weight+=w
         for j,p in enumerate(o.probs):totals[j]+=w*(p-y)**2
     means=[x/weight for x in totals]
     best=min(range(1,len(EXPERTS)),key=lambda j:(means[j],j))
-    if means[0]-means[best] < MIN_IMPROVEMENT:
-        return 0
+    gain=means[0]-means[best]
+    if gain <= 0:
+        return 0, "рынок прогнозирует не хуже"
+    if gain < threshold:
+        return 0, f"выигрыш Brier ниже {threshold:g}"
     # Reject if the chosen expert is already deteriorating in the newest segment.
     tail=sample[-20:]
     delta=sum((o.probs[0]-float(o.winner=='up'))**2-(o.probs[best]-float(o.winner=='up'))**2 for o in tail)/len(tail)
-    return best if delta>0 else 0
+    return (best, None) if delta>0 else (0, "нет улучшения за 20 исходов")
 
 
 def forecasts(observations,now):

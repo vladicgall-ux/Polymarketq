@@ -10,9 +10,12 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
+from heapq import heappop, heappush
+from itertools import groupby
 import math
 from pathlib import Path
 import sqlite3
+import time
 
 from . import adaptive5, bid_quality5, regime_forward5 as base, smart_window5, vol5
 from .execution import PAPER_BAND, simulate_buy
@@ -20,7 +23,10 @@ from .execution import PAPER_BAND, simulate_buy
 START = int(datetime(2026, 12, 31, 15, 20, tzinfo=vol5.LOCAL).timestamp())
 END = int(datetime(2027, 1, 10, 12, 0, tzinfo=vol5.LOCAL).timestamp())
 TRAIN_FROM = START - 3*86400
-CHALLENGER_START = int(datetime(2026, 12, 31, 21, 50, tzinfo=vol5.LOCAL).timestamp())
+TRIAL_KEY = '_v3_pool_flex_start_v1'
+FLEX_GAIN = .0025
+# Timestamp of the 76-window report used to design the hypotheses.
+AUDIT_END = int(datetime(2026, 12, 31, 21, 41, 12, tzinfo=vol5.LOCAL).timestamp())
 POOL_MIN = 60
 ASSETS = ('BTC', 'ETH')
 DECISION_MS = 86000
@@ -28,6 +34,28 @@ COMPLETE_SEC = 88
 MIN_EDGE = .06
 HIGH_EDGE = .10
 REGIMES = ('calm', 'trend', 'mixed', 'reversal', 'high')
+
+
+def register_trial(db):
+    """Persist the next full window once on PAPER boot, never on report reads."""
+    now = int(time.time())
+    start = max(START, (now // 300 + 1) * 300)
+    if start < END and db.get_setting(TRIAL_KEY) is None:
+        with db._tx() as conn:
+            conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)",
+                         (TRIAL_KEY, str(start)))
+
+
+def trial_epoch(path):
+    with closing(sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro', uri=True, timeout=3)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").fetchone():
+            return None
+        row = db.execute("SELECT value FROM settings WHERE key=?", (TRIAL_KEY,)).fetchone()
+        if row and isinstance(row[0], str) and row[0].isascii() and row[0].isdigit() and len(row[0]) == 10:
+            stamp = int(row[0])
+            if START <= stamp < END and stamp % 300 == 0:
+                return stamp
+    return None
 
 
 @dataclass(frozen=True)
@@ -110,8 +138,10 @@ def _diagnostic_row(row, *, forecast=False):
             return 'некорректный снимок'
         if not base.valid_fee_schedule(f.get('fee_schedule')):
             return 'комиссия отсутствует/некорректна'
+        if f.get('spot_guard') is True:
+            return 'защита источника'
         if f.get('spot_guard') is not False:
-            return 'защита источника/нет метки'
+            return 'нет корректной метки spot_guard'
         for side in vol5.SIDES:
             seen=f['book_seen_ms'][side]
             bseen,bids=f['bid_snapshot'][side]
@@ -202,31 +232,38 @@ def load(path, now, *, audit=None):
                     yield w
 
 
-def pick(history,regime):
-    """Adaptive expert selection from prior resolved outcomes, not past trades."""
-    if regime!='high':
-        return base.choose(history)
-    # High volatility is not simply disabled; require more and better evidence.
-    sample=history[-base.TRAIN_LIMIT:]
-    if len(sample)<60:
-        return None
-    choice=base.choose(sample)
-    if choice is None or choice==0:
-        return choice
+def selection(history, regime, *, flex=False):
+    """A weaker Brier margin is tested only outside high volatility."""
+    sample = history[-base.TRAIN_LIMIT:]
+    if regime != 'high':
+        return base.selection(sample, FLEX_GAIN if flex else base.MIN_IMPROVEMENT)
+    if len(sample) < 60:
+        return None, 'недостаточно прошлых исходов'
+    choice, why = base.selection(sample)
+    if not choice:
+        return choice, why
+
     def improvement(rows):
         return sum((r.probs[0]-float(r.winner=='up'))**2-
                    (r.probs[choice]-float(r.winner=='up'))**2 for r in rows)/len(rows)
-    return choice if improvement(sample)>=.01 and improvement(sample[-20:])>=.005 else 0
+    if improvement(sample) < .01 or improvement(sample[-20:]) < .005:
+        return 0, 'high: недостаточное улучшение Brier'
+    return choice, None
+
+
+def pick(history, regime):
+    return selection(history, regime)[0]
+
+
+def pool_allowed(selected, regime, asset_history):
+    return selected is None and regime != 'high' and len(asset_history) >= POOL_MIN
 
 
 def pooled_pick(regime_history, asset_history, regime):
-    """Exploratory independent PAPER arm: fallback only on insufficient data.
-    Never override a same-regime market veto or relax high volatility.
-    """
-    selected=pick(regime_history,regime)
-    if selected is not None or regime=='high' or len(asset_history)<POOL_MIN:
-        return selected,False
-    return base.choose(asset_history),True
+    selected = pick(regime_history, regime)
+    if pool_allowed(selected, regime, asset_history):
+        return base.choose(asset_history), True
+    return selected, False
 
 
 def fresh(q,stamp,earliest=0):
@@ -270,7 +307,7 @@ def permitted_pair(a,b,side,high):
     return None
 
 
-def candidate(w,i,stake,decision):
+def candidate(w,i,stake,decision,*,wait_for_bid=False):
     """Ranking never touches execution or outcomes from this window."""
     a,b=w.first,w.compare
     high=w.regime=='high'
@@ -289,6 +326,10 @@ def candidate(w,i,stake,decision):
         if chance-b['levels'][side][0][0][0]<edge:
             reasons.append('нет преимущества цены');continue
         reason=permitted_pair(a,b,side,high)
+        # Isolated comparison only. The 87s fill must STILL pass both
+        # first-to-final and 85s-to-final bid checks, even after a dip.
+        if wait_for_bid and not high and reason == 'bid ухудшился':
+            reason = None
         if reason:
             reasons.append(reason);continue
         x,reason=side_fill(a,side,stake,high)
@@ -340,44 +381,71 @@ def settle(r,stamp):
         r.settle(stamp)
 
 
-def evaluate(items,now,*,include_challenger=False,shadow=None):
-    """Independent $300 ledgers: shared static vs shared adaptive.
+@dataclass(frozen=True)
+class Resolved:
+    probs: tuple
+    winner: str
 
-    Exactly one asset and one global position per ledger. The two arms have
-    equal timing, cost, risk and strict volatility execution requirements.
-    """
-    group=defaultdict(dict)
-    valid=[]
-    for w in items:
-        if w.asset not in ASSETS or not TRAIN_FROM<=w.epoch<END or w.first['stamp']>now*1000:
-            continue
-        if w.asset in group[w.epoch]:
-            raise ValueError('duplicate asset/epoch in PAPER journal')
-        group[w.epoch][w.asset]=w
-        if w.winner in vol5.SIDES and isinstance(w.known,int) and w.epoch+300<=w.known<=now:
-            valid.append(w)
-    valid.sort(key=lambda w:(w.known,w.epoch,w.asset))
-    history=defaultdict(list);pooled=defaultdict(list);cursor=0
+
+def _timeline(items, now, ordered):
+    # load() is ordered by end_ts. Retain at most one epoch of full quotes
+    # plus a small pending label per unresolved training example.
+    source = (w for w in items if w.asset in ASSETS and TRAIN_FROM <= w.epoch < END
+              and w.first['stamp'] <= now*1000)
+    if not ordered:
+        source = sorted(source, key=lambda w: w.epoch)
+    groups = groupby(source, key=lambda w: w.epoch)
+    stamp, rows = next(groups, (END, ()))
+    pending = []
+    previous = TRAIN_FROM - 1
+    for epoch in range(START, min(END, now-COMPLETE_SEC+1), 300):
+        current = {}
+        while stamp <= epoch:
+            if stamp <= previous:
+                raise ValueError('unordered PAPER journal')
+            previous = stamp
+            seen = set()
+            for w in rows:
+                if w.asset in seen:
+                    raise ValueError('duplicate asset/epoch in PAPER journal')
+                seen.add(w.asset)
+                if stamp == epoch:
+                    current[w.asset] = w
+                if w.winner in vol5.SIDES and isinstance(w.known,int) and stamp+300 <= w.known <= now:
+                    heappush(pending, (w.known, stamp, w.asset, w.regime, Resolved(w.probs,w.winner)))
+            stamp, rows = next(groups, (END, ()))
+        yield epoch, current, pending
+
+
+def evaluate(items, now, *, trial_start=None, shadow=None, ordered=False, audit_cutoff=None):
+    """Separate ledgers. Only outcome labels already known at decision time train a choice."""
+    history=defaultdict(list)
+    pooled=defaultdict(list)
     arms={arm:Study() for arm in ('static','adaptive')}
-    if include_challenger:
-        arms['pooled']=Study()
-    for epoch in range(START,min(END,now-COMPLETE_SEC+1),300):
+    comparisons = ('reference', 'pooled', 'flex', 'model_reference', 'recovery')
+    if trial_start is not None:
+        if type(trial_start) is not int or trial_start % 300 or not START <= trial_start < END:
+            raise ValueError('invalid trial start')
+        arms.update({arm:Study() for arm in comparisons})
+    # The earlier in-sample comparison has independent cash, positions and
+    # settlement cutoff. Reuse the same stream and chronological training.
+    if audit_cutoff is not None and now >= audit_cutoff:
+        arms.update({'audit_'+arm:Study() for arm in comparisons})
+    for epoch, group, pending in _timeline(items, now, ordered):
         decision=epoch*1000+DECISION_MS
-        while cursor<len(valid) and (valid[cursor].known+1)*1000<=decision:
-            item=valid[cursor];cursor+=1
-            if item.epoch<epoch:
-                h=history[item.asset,item.regime];h.append(item)
-                if len(h)>base.TRAIN_LIMIT:
-                    del h[0]
-                ah=pooled[item.asset]
-                # Do not train fallback on high volatility observations.
-                if item.regime!='high':
-                    ah.append(item)
-                    if len(ah)>base.TRAIN_LIMIT:
-                        del ah[0]
+        while pending and (pending[0][0]+1)*1000<=decision:
+            _, _, asset, regime, item=heappop(pending)
+            h=history[asset,regime]
+            h.append(item)
+            del h[:-base.TRAIN_LIMIT]
+            if regime!='high':
+                ah=pooled[asset]
+                ah.append(item)
+                del ah[:-base.TRAIN_LIMIT]
+        choices={a:selection(history[a,w.regime],w.regime) for a,w in group.items()}
         if shadow is not None:
-            for asset,w in group.get(epoch,{}).items():
-                selected=pick(history[asset,w.regime],w.regime)
+            for asset,w in group.items():
+                selected=choices[asset][0]
                 if selected not in (0,None):
                     continue
                 gate='рынок' if selected==0 else 'мало истории'
@@ -394,8 +462,12 @@ def evaluate(items,now,*,include_challenger=False,shadow=None):
                         executable+=1
                 shadow[asset,gate,'есть кандидат']+=bool(eligible)
                 shadow[asset,gate,'есть исполнение']+=bool(executable)
-        for arm,s in arms.items():
-            if arm=='pooled' and epoch<CHALLENGER_START:
+        for key,s in arms.items():
+            arm=key.removeprefix('audit_')
+            if key != arm:
+                if epoch + COMPLETE_SEC > audit_cutoff:
+                    continue
+            elif arm in comparisons and epoch < trial_start:
                 continue
             r=s.result; settle(r,decision)
             s.decisions['общих окон']+=1
@@ -412,17 +484,29 @@ def evaluate(items,now,*,include_challenger=False,shadow=None):
                 continue
             candidates=[]
             for asset in ASSETS:
-                w=group.get(epoch,{}).get(asset)
+                w=group.get(asset)
                 if not w:
-                    s.rejections[asset,'нет первого кадра']+=1;continue
-                if arm=='pooled':
-                    i,used_pool=pooled_pick(history[asset,w.regime],pooled[asset],w.regime)
-                    if used_pool:
-                        s.decisions['резервная выборка']+=1
-                else:
-                    i=1 if arm=='static' else pick(history[asset,w.regime],w.regime)
+                    s.rejections[asset,'нет пригодного первого кадра']+=1;continue
+                i, veto = choices[asset]
+                if arm in ('static', 'model_reference', 'recovery'):
+                    i, veto = 1, None
+                elif arm == 'pooled' and pool_allowed(i, w.regime, pooled[asset]):
+                    i, veto = base.selection(pooled[asset])
+                    s.decisions['резервная выборка'] += 1
+                elif arm == 'flex' and i == 0 and w.regime != 'high':
+                    i, veto = selection(history[asset,w.regime], w.regime, flex=True)
                 s.picks[asset,w.regime,'мало данных' if i is None else base.EXPERTS[i]]+=1
-                c,reason=candidate(w,i,stake,decision)
+                if veto:
+                    s.rejections[asset,veto] += 1
+                    continue
+                c,reason=candidate(w,i,stake,decision,wait_for_bid=arm=='recovery')
+                if shadow is not None and arm=='static' and reason=='bid ухудшился':
+                    shadow[asset,'bid','проверено'] += 1
+                    alt,_ = candidate(w,i,stake,decision,wait_for_bid=True)
+                    if alt is not None:
+                        shadow[asset,'bid','есть кандидат'] += 1
+                        if execute_virtual(alt,stake,decision)[0] is not None:
+                            shadow[asset,'bid','есть исполнение'] += 1
                 if c:
                     candidates.append(c)
                 else:
@@ -445,8 +529,9 @@ def evaluate(items,now,*,include_challenger=False,shadow=None):
             r.balance-=stake;r.opened=(c.side,fill['shares'],stake,w.winner,w.known,w.regime)
             s.trace.append((decision,stamp,w.asset,w.regime,base.EXPERTS[c.choice],c.side,stake,fill['shares'],c.score))
             s.decisions['вход']+=1
-    for s in arms.values():
-        settle(s.result,now*1000)
+    for key,s in arms.items():
+        cutoff = audit_cutoff if key.startswith('audit_') else now
+        settle(s.result,cutoff*1000)
     return arms
 
 
@@ -461,7 +546,9 @@ def report(path,now):
         return '\n'.join(t+['Журнал мог выйти за срок хранения; целостный итог не подтверждён.'])
     audit=Counter()
     shadow=Counter()
-    arms=evaluate(list(load(path,now,audit=audit)),now,include_challenger=True,shadow=shadow)
+    start=trial_epoch(path)
+    arms=evaluate(load(path,now,audit=audit),now,trial_start=start,shadow=shadow,
+                  ordered=True,audit_cutoff=AUDIT_END)
     for arm,title in [('static','Контроль модели (общий)'),('adaptive','Адаптивный (общий)')]:
         s=arms[arm];r=s.result
         t.append(f'{title}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
@@ -478,8 +565,36 @@ def report(path,now):
     for asset in ASSETS:
         for gate in ('рынок','мало истории'):
             t.append(f'  {asset} {gate}: {shadow[asset,gate,"проверено"]} окон; альтернативный кандидат {shadow[asset,gate,"есть кандидат"]}; исполнение {shadow[asset,gate,"есть исполнение"]}.')
-    s=arms['pooled'];r=s.result
-    t.append('Отдельный PAPER V3-Pool (с 31.12 21:50 Челябинск, $300, 1%, защита 6%): только при недостатке данных режима используется ≥60 прежних исходов того же актива, без high; рыночный запрет и исполнение не ослаблены.')
-    t.append(f'  {adaptive5.summary(r.closed)} · входов {s.decisions["вход"]} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f} · резервная выборка {s.decisions["резервная выборка"]}.')
-    t.append('  Отказы: '+(', '.join(f'{a} {why}: {n}' for (a,why),n in s.rejections.most_common()) or 'нет'))
+        t.append(f'  {asset} контроль · снижение bid на 85с {shadow[asset,"bid","проверено"]}, '
+                 f'остальные условия выбора прошли {shadow[asset,"bid","есть кандидат"]}, '
+                 f'восстановление и все условия на 87с {shadow[asset,"bid","есть исполнение"]}.')
+    comparisons=[('reference','V3'), ('pooled','V3-Pool'), ('flex','V3-Flex'),
+                 ('model_reference','Контроль'), ('recovery','Bid')]
+    if 'audit_reference' in arms:
+        t.append('Ретроспектива 31.12 до 21:41:12 · 76 окон по текущему журналу. '
+                 'На них выбраны гипотезы, результат не является независимой проверкой.')
+        for name,title in comparisons:
+            r=arms['audit_'+name].result
+            t.append(f'  {title} · {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f}')
+    if start is None:
+        t.append('Новые варианты не запущены. Нет подтверждённой даты старта.')
+    else:
+        local=datetime.fromtimestamp(start,vol5.LOCAL).strftime('%d.%m %H:%M')
+        t.append(f'Сравнение с {local} Челябинск · отдельные $300, ставка 1%, защита 6%.')
+        t.append('Pool использует ≥60 исходов актива только при нехватке истории режима. '
+                 'Flex меняет только порог Brier с 0,005 на 0,0025. Оба сохраняют защиту high.')
+        t.append('Контроль и Bid используют исходную модель. Bid допускает временное снижение bid '
+                 'на 85с вне high и требует восстановления до допуска на 87с.')
+        for name, title in comparisons:
+            study=arms[name]
+            result=study.result
+            t.append(f'{title} · окон {study.decisions["общих окон"]} · {adaptive5.summary(result.closed)}'
+                     f' · открыто {int(result.opened is not None)} · просадка ${result.dd:.2f}')
+            if name not in ('reference','model_reference'):
+                baseline, label = ('model_reference','контролю') if name=='recovery' else ('reference','V3')
+                ref={x[0] for x in arms[baseline].trace}
+                other={x[0] for x in study.trace}
+                t.append(f'  Окна к {label} · добавлено {len(other-ref)}, пропущено {len(ref-other)}.')
+                if name=='pooled':
+                    t.append(f'  Резервных выборок {study.decisions["резервная выборка"]}.')
     return '\n'.join(t+['PAPER-replay по сохранённым котировкам, не реальные ордера. Положительный ROI не гарантирован; прежние тесты неизменны.'])

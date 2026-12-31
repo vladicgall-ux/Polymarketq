@@ -168,7 +168,8 @@ def test_first_frame_diagnostic_reasons_are_read_only():
         (None,'нет записи'),
         (raw,'пригоден'),
         (mutate(lambda f:f.pop('fee_schedule')),'комиссия отсутствует/некорректна'),
-        (mutate(lambda f:f.update(spot_guard=True)),'защита источника/нет метки'),
+        (mutate(lambda f:f.update(spot_guard=True)),'защита источника'),
+        (mutate(lambda f:f.pop('spot_guard')),'нет корректной метки spot_guard'),
         (mutate(lambda f:f['book_seen_ms'].update(up=raw['observed_ms']-3000)),'устаревший/будущий стакан'),
         (mutate(lambda f:f['adaptive5'].update(v=-1)),'признаки/вероятность'),
         (mutate(lambda f:f.update(up_asks=[])),'пустые уровни'),
@@ -219,12 +220,12 @@ def test_report_coverage_includes_dense_without_sparse_and_first_not_replaced(tm
 
 def test_pooled_challenger_starts_separately_and_never_overrides_market():
     from collections import Counter
-    e=s.CHALLENGER_START
+    e=s.START+78*300
     hist=[obs(e-300*(i+2)) for i in reversed(range(60))]
     w=obs(e,trend=True)
     old=s.evaluate(hist+[w],e+600)
     shadow=Counter()
-    new=s.evaluate(hist+[w],e+600,include_challenger=True,shadow=shadow)
+    new=s.evaluate(hist+[w],e+600,trial_start=e,shadow=shadow)
     assert old['static']==new['static'] and old['adaptive']==new['adaptive']
     assert not any(x[0]>=e*1000 for x in old['adaptive'].trace) and len(new['pooled'].trace)==1
     assert new['pooled'].trace[0][6]==3 and new['pooled'].trace[0][0]>=e*1000
@@ -235,4 +236,112 @@ def test_pooled_challenger_starts_separately_and_never_overrides_market():
     assert s.pooled_pick(balanced,hist,'calm')==(0,False)
     # Forecast whose outcome becomes known in the decision second cannot train.
     late=replace(hist[-1],known=e+86)
-    assert not s.evaluate(hist[:-1]+[late,w],e+600,include_challenger=True)['pooled'].trace
+    assert not s.evaluate(hist[:-1]+[late,w],e+600,trial_start=e)['pooled'].trace
+
+
+def test_margin_tail_and_equal_window_experiments():
+    def rows(wins):
+        return [replace(x, winner='up' if (i+1)*wins//40 > i*wins//40 else 'down')
+                for i,x in enumerate(train())]
+    borderline=rows(19)
+    assert s.selection(borderline,'calm')==(0,'выигрыш Brier ниже 0.005')
+    assert s.selection(borderline,'calm',flex=True)==(3,None)
+    assert s.selection(borderline,'high',flex=True)[0] is None
+    assert s.selection(rows(18),'calm',flex=True)==(0,'рынок прогнозирует не хуже')
+    deteriorating=[replace(x,winner='up' if i%20<(13 if i<20 else 9) else 'down')
+                   for i,x in enumerate(train())]
+    assert s.selection(deteriorating,'calm',flex=True)==(0,'нет улучшения за 20 исходов')
+    w=obs(s.START)
+    arms=s.evaluate(borderline+[w],s.START+400,trial_start=s.START)
+    assert not arms['reference'].trace and not arms['pooled'].trace
+    assert arms['flex'].trace[0][4]=='momentum'
+    assert arms['flex'].trace[0][6]==3
+    assert arms['flex'].result.closed[0][2]>0
+    late=s.evaluate(borderline+[replace(w,winner='down')],s.START+400,trial_start=s.START)
+    assert late['flex'].trace==arms['flex'].trace
+    assert late['flex'].result.closed[0][2]==-3
+    assert s.evaluate(borderline+[w],s.START+400,trial_start=s.START+300)['flex'].trace==[]
+
+
+def test_recovery_requires_final_bid_and_preserves_static_and_high():
+    from collections import Counter
+    def changed(state='calm',last=.399,ask=.41,stamp_shift=0):
+        rows=fixture(s.START,state=state)
+        for i,bid in ((1,.38),(2,last)):
+            row=rows[i]
+            raw=json.loads(row['snapshot'])
+            raw['bid_snapshot']['up'][1][0][0]=bid
+            if i==2:
+                raw['up_asks'][0][0]=ask
+                raw['bid_snapshot']['down'][0]-=stamp_shift
+            row['snapshot']=json.dumps(raw)
+        return s.window('BTC',s.START,rows[:1],rows[1:],s.START+600)
+    def replay(w, shadow=None):
+        return s.evaluate([w],s.START+400,trial_start=s.START,shadow=shadow)
+    shadow=Counter()
+    result=replay(changed(),shadow)
+    assert result['recovery'].decisions['вход']==1 and not result['model_reference'].trace
+    assert result['static'].rejections['BTC','bid ухудшился']==1
+    assert shadow['BTC','bid','есть исполнение']==1
+    for bad in [changed(last=.38),changed(state='high'),changed(ask=.44),
+                changed(stamp_shift=1000),replace(changed(),execution=None)]:
+        assert not replay(bad)['recovery'].trace
+    # Another asset must not replace the ranked leader after a failed fill.
+    eth=obs(s.START,asset='ETH',p=.70)
+    rejected=s.evaluate([changed(last=.38),eth],s.START+400,trial_start=s.START)
+    assert rejected['model_reference'].trace[0][2]=='ETH'
+    assert not rejected['recovery'].trace
+
+
+def test_trial_registration_is_forward_only_and_report_read_only(tmp_path,monkeypatch):
+    path=tmp_path/'paper.sqlite'
+    db=DB(path,300)
+    assert s.trial_epoch(path) is None
+    monkeypatch.setattr(s.time,'time',lambda:s.START+90)
+    s.register_trial(db)
+    monkeypatch.setattr(s.time,'time',lambda:s.START+600)
+    s.register_trial(db)
+    assert s.trial_epoch(path)==s.START+300
+    for ep in (s.START,s.START+300):
+        rows=fixture(ep)
+        r=rows[0]
+        db.log_market(r['slug'],'BTC',r['end_ts'],15,r['observed_ms'],r['p_up'],r['snapshot'])
+        for sec,v in zip((85,87),rows[1:]):
+            db.log_fresh5(v['slug'],'BTC',v['end_ts'],sec,v['observed_ms'],v['snapshot'])
+        db.finalize_market_log(r['slug'],r['end_ts'],r['known_ts'],r['winner'].title())
+    before=path.read_bytes()
+    text=dict(reportall.collect(path,s.START+670))['cross_asset_adaptive5']
+    assert 'Контроль модели (общий): 2/2' in text
+    assert 'Контроль · окон 1 · 1/1' in text
+    assert 'V3-Flex · окон 1 · 0 закрытий' in text and 'V3-Pool · окон 1' in text
+    assert 'Bid · окон 1 · 1/1' in text
+    assert before==path.read_bytes() and db.state()['balance']==300
+    db.put_setting(s.TRIAL_KEY,'bad')
+    assert s.trial_epoch(path) is None
+
+
+def test_chronological_stream_matches_unordered_and_never_uses_late_labels():
+    h=train()+train('ETH')
+    h[-1]=replace(h[-1],known=s.START+86)
+    windows=[obs(s.START),obs(s.START,asset='ETH',p=.85),
+             obs(s.START+300,asset='ETH',p=.85)]
+    ordered=sorted(h+windows,key=lambda w:w.epoch)
+    a=s.evaluate(iter(ordered),s.START+700,trial_start=s.START,ordered=True)
+    b=s.evaluate(reversed(ordered),s.START+700,trial_start=s.START)
+    assert a==b
+    assert a['adaptive'].trace[0][2]=='BTC'
+    assert a['reference'].trace[1][2]=='ETH'
+
+
+def test_retrospective_uses_its_own_settlement_cutoff_and_portfolio():
+    h=train()
+    early=replace(obs(s.START),known=s.AUDIT_END)
+    late=obs(s.START+78*300,winner='down')
+    result=s.evaluate(h+[early,late],late.epoch+400,trial_start=late.epoch,audit_cutoff=s.AUDIT_END)
+    audit=result['audit_reference']
+    assert audit.decisions['общих окон']==76
+    assert len(audit.trace)==1 and audit.result.opened and not audit.result.closed
+    assert result['reference'].result.closed[0][2]==-3
+    assert result['reference'].trace[0][6]==3
+    assert len(result['adaptive'].result.closed)==2
+    assert 'audit_reference' not in s.evaluate(h+[early],s.AUDIT_END-1,audit_cutoff=s.AUDIT_END)
