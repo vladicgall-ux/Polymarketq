@@ -215,3 +215,24 @@ def test_report_coverage_includes_dense_without_sparse_and_first_not_replaced(tm
     assert 'ETH 85с: запись 1/2, пригоден 1/2; отказы: нет записи 1' in report
     assert 'ETH 87с: запись 0/2, пригоден 0/2; отказы: нет записи 2' in report
     assert path.read_bytes()==before
+
+
+def test_pooled_challenger_starts_separately_and_never_overrides_market():
+    from collections import Counter
+    e=s.CHALLENGER_START
+    hist=[obs(e-300*(i+2)) for i in reversed(range(60))]
+    w=obs(e,trend=True)
+    old=s.evaluate(hist+[w],e+600)
+    shadow=Counter()
+    new=s.evaluate(hist+[w],e+600,include_challenger=True,shadow=shadow)
+    assert old['static']==new['static'] and old['adaptive']==new['adaptive']
+    assert not any(x[0]>=e*1000 for x in old['adaptive'].trace) and len(new['pooled'].trace)==1
+    assert new['pooled'].trace[0][6]==3 and new['pooled'].trace[0][0]>=e*1000
+    assert shadow['BTC','мало истории','есть исполнение']==41
+    assert s.pooled_pick([],hist[:-1],'trend')==(None,False)
+    assert s.pooled_pick([],hist,'high')==(None,False)
+    balanced=[replace(x,probs=(.5,.5,.5,.62,.38),winner='up' if i%2 else 'down') for i,x in enumerate(hist[-40:])]
+    assert s.pooled_pick(balanced,hist,'calm')==(0,False)
+    # Forecast whose outcome becomes known in the decision second cannot train.
+    late=replace(hist[-1],known=e+86)
+    assert not s.evaluate(hist[:-1]+[late,w],e+600,include_challenger=True)['pooled'].trace

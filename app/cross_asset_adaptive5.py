@@ -20,6 +20,8 @@ from .execution import PAPER_BAND, simulate_buy
 START = int(datetime(2026, 12, 31, 15, 20, tzinfo=vol5.LOCAL).timestamp())
 END = int(datetime(2027, 1, 10, 12, 0, tzinfo=vol5.LOCAL).timestamp())
 TRAIN_FROM = START - 3*86400
+CHALLENGER_START = int(datetime(2026, 12, 31, 21, 50, tzinfo=vol5.LOCAL).timestamp())
+POOL_MIN = 60
 ASSETS = ('BTC', 'ETH')
 DECISION_MS = 86000
 COMPLETE_SEC = 88
@@ -217,6 +219,16 @@ def pick(history,regime):
     return choice if improvement(sample)>=.01 and improvement(sample[-20:])>=.005 else 0
 
 
+def pooled_pick(regime_history, asset_history, regime):
+    """Exploratory independent PAPER arm: fallback only on insufficient data.
+    Never override a same-regime market veto or relax high volatility.
+    """
+    selected=pick(regime_history,regime)
+    if selected is not None or regime=='high' or len(asset_history)<POOL_MIN:
+        return selected,False
+    return base.choose(asset_history),True
+
+
 def fresh(q,stamp,earliest=0):
     return q is not None and q['stamp']<=stamp and smart_window5.frame(q['f'],stamp,earliest) is not None
 
@@ -328,7 +340,7 @@ def settle(r,stamp):
         r.settle(stamp)
 
 
-def evaluate(items,now):
+def evaluate(items,now,*,include_challenger=False,shadow=None):
     """Independent $300 ledgers: shared static vs shared adaptive.
 
     Exactly one asset and one global position per ledger. The two arms have
@@ -345,8 +357,10 @@ def evaluate(items,now):
         if w.winner in vol5.SIDES and isinstance(w.known,int) and w.epoch+300<=w.known<=now:
             valid.append(w)
     valid.sort(key=lambda w:(w.known,w.epoch,w.asset))
-    history=defaultdict(list);cursor=0
+    history=defaultdict(list);pooled=defaultdict(list);cursor=0
     arms={arm:Study() for arm in ('static','adaptive')}
+    if include_challenger:
+        arms['pooled']=Study()
     for epoch in range(START,min(END,now-COMPLETE_SEC+1),300):
         decision=epoch*1000+DECISION_MS
         while cursor<len(valid) and (valid[cursor].known+1)*1000<=decision:
@@ -355,7 +369,34 @@ def evaluate(items,now):
                 h=history[item.asset,item.regime];h.append(item)
                 if len(h)>base.TRAIN_LIMIT:
                     del h[0]
+                ah=pooled[item.asset]
+                # Do not train fallback on high volatility observations.
+                if item.regime!='high':
+                    ah.append(item)
+                    if len(ah)>base.TRAIN_LIMIT:
+                        del ah[0]
+        if shadow is not None:
+            for asset,w in group.get(epoch,{}).items():
+                selected=pick(history[asset,w.regime],w.regime)
+                if selected not in (0,None):
+                    continue
+                gate='рынок' if selected==0 else 'мало истории'
+                shadow[asset,gate,'проверено']+=1
+                eligible=0
+                executable=0
+                for i in range(1,len(base.EXPERTS)):
+                    c,_=candidate(w,i,3.,decision)
+                    if c is None:
+                        continue
+                    eligible+=1
+                    fill,_=execute_virtual(c,3.,decision)
+                    if fill is not None:
+                        executable+=1
+                shadow[asset,gate,'есть кандидат']+=bool(eligible)
+                shadow[asset,gate,'есть исполнение']+=bool(executable)
         for arm,s in arms.items():
+            if arm=='pooled' and epoch<CHALLENGER_START:
+                continue
             r=s.result; settle(r,decision)
             s.decisions['общих окон']+=1
             if r.opened:
@@ -374,7 +415,12 @@ def evaluate(items,now):
                 w=group.get(epoch,{}).get(asset)
                 if not w:
                     s.rejections[asset,'нет первого кадра']+=1;continue
-                i=1 if arm=='static' else pick(history[asset,w.regime],w.regime)
+                if arm=='pooled':
+                    i,used_pool=pooled_pick(history[asset,w.regime],pooled[asset],w.regime)
+                    if used_pool:
+                        s.decisions['резервная выборка']+=1
+                else:
+                    i=1 if arm=='static' else pick(history[asset,w.regime],w.regime)
                 s.picks[asset,w.regime,'мало данных' if i is None else base.EXPERTS[i]]+=1
                 c,reason=candidate(w,i,stake,decision)
                 if c:
@@ -414,7 +460,8 @@ def report(path,now):
     if now>=TRAIN_FROM+14*86400:
         return '\n'.join(t+['Журнал мог выйти за срок хранения; целостный итог не подтверждён.'])
     audit=Counter()
-    arms=evaluate(list(load(path,now,audit=audit)),now)
+    shadow=Counter()
+    arms=evaluate(list(load(path,now,audit=audit)),now,include_challenger=True,shadow=shadow)
     for arm,title in [('static','Контроль модели (общий)'),('adaptive','Адаптивный (общий)')]:
         s=arms[arm];r=s.result
         t.append(f'{title}: {adaptive5.summary(r.closed)} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f}')
@@ -427,4 +474,12 @@ def report(path,now):
                 if selections:
                     t.append(f'    {regime}: '+', '.join(f'{k} {n}' for k,n in selections.items()))
     t.extend(_diagnostic_lines(audit,now))
+    t.append('  Диагностика запрета выбора модели: фикс. $3, перебор альтернатив только для диагностики, НЕ сделки и НЕ стратегия.')
+    for asset in ASSETS:
+        for gate in ('рынок','мало истории'):
+            t.append(f'  {asset} {gate}: {shadow[asset,gate,"проверено"]} окон; альтернативный кандидат {shadow[asset,gate,"есть кандидат"]}; исполнение {shadow[asset,gate,"есть исполнение"]}.')
+    s=arms['pooled'];r=s.result
+    t.append('Отдельный PAPER V3-Pool (с 31.12 21:50 Челябинск, $300, 1%, защита 6%): только при недостатке данных режима используется ≥60 прежних исходов того же актива, без high; рыночный запрет и исполнение не ослаблены.')
+    t.append(f'  {adaptive5.summary(r.closed)} · входов {s.decisions["вход"]} · открыто {int(r.opened is not None)} · просадка ${r.dd:.2f} · свободно ${r.balance:.2f} · резервная выборка {s.decisions["резервная выборка"]}.')
+    t.append('  Отказы: '+(', '.join(f'{a} {why}: {n}' for (a,why),n in s.rejections.most_common()) or 'нет'))
     return '\n'.join(t+['PAPER-replay по сохранённым котировкам, не реальные ордера. Положительный ROI не гарантирован; прежние тесты неизменны.'])
