@@ -73,11 +73,15 @@ def read_window(db, epoch, as_of):
     end = epoch + SPAN
     markets = defaultdict(list)
     first_min = {}
-    for asset, slug, bucket, observed, probability, payload in db.execute(
-        "SELECT asset,slug,bucket,observed_ms,p_up,snapshot FROM market_log "
-        "WHERE end_ts=? AND observed_ms>=? AND observed_ms<? AND asset IN ('ETH','BTC') "
-        "ORDER BY observed_ms", (end // 1000, epoch, min(end, as_of))
-    ):
+    recorded = {}
+    rows = db.execute(
+        "SELECT m.asset,m.slug,m.bucket,m.observed_ms,m.p_up,m.snapshot,"
+        " t.entry_sec,t.side,t.threshold_sec FROM market_log AS m LEFT JOIN timing_entries AS t"
+        " ON t.slug=m.slug AND t.variant='standard' AND t.asset=m.asset AND t.end_ts=m.end_ts"
+        " WHERE m.end_ts=? AND m.observed_ms>=? AND m.observed_ms<? AND m.asset IN ('ETH','BTC')"
+        " ORDER BY m.observed_ms", (end // 1000, epoch, min(end, as_of))
+    ).fetchall()
+    for asset, slug, bucket, observed, probability, payload, elapsed, side, threshold in rows:
         if slug != f"{asset.lower()}-updown-5m-{epoch // 1000}":
             continue
         try:
@@ -86,16 +90,14 @@ def read_window(db, epoch, as_of):
             data = {}
         quote = Quote(observed, probability, data if isinstance(data, dict) else {})
         markets[asset].append(quote)
+        if elapsed is not None:
+            recorded[asset] = (elapsed, side, threshold)
         if bucket == 15:
             first_min.setdefault(asset, quote)
     signals = []
     for asset, frames in markets.items():
         slug = f"{asset.lower()}-updown-5m-{epoch // 1000}"
-        row = db.execute(
-            "SELECT entry_sec,side,threshold_sec FROM timing_entries "
-            "WHERE slug=? AND asset=? AND variant='standard' AND end_ts=?",
-            (slug, asset, end // 1000),
-        ).fetchone()
+        row = recorded.get(asset)
         if row:
             elapsed, side, threshold = row
             if threshold == 60 and numeric(elapsed) and 60 <= elapsed < 300 and side in ("Up", "Down"):
@@ -240,7 +242,7 @@ class Portfolio:
         return rendered
 
 
-def run(db, start, end, as_of, *, ledger=False):
+def run(db, start, end, as_of, *, ledger=False, deadline=None):
     horizon = min(as_of, end + SETTLEMENT_GRACE)
     warm = start - WARMUP
     outcomes = {}
@@ -248,7 +250,7 @@ def run(db, start, end, as_of, *, ledger=False):
         "SELECT slug,end_ts,known_ts,winner FROM market_log_outcomes "
         "WHERE end_ts>? AND end_ts<=? AND known_ts>=end_ts AND known_ts<?",
         (warm // 1000, end // 1000, horizon // 1000),
-    ):
+    ).fetchall():
         if winner in ("Up", "Down") and slug in {f"{a.lower()}-updown-5m-{ends-300}" for a in ASSETS}:
             outcomes[slug] = ((known + 1) * 1000, winner.lower())
     portfolios = [Portfolio(name) for name in PLANS] + [Portfolio("ETH-revalidate", delay=10000)]
@@ -258,6 +260,8 @@ def run(db, start, end, as_of, *, ledger=False):
     sources = Counter()
     current_epochs = 0
     for epoch in range(warm, min(end, horizon), SPAN):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("PAPER adaptive report budget")
         signals, minute, assets = read_window(db, epoch, horizon)
         for route in ROUTES:
             shadows[route] = [row for row in shadows[route] if row[0] >= epoch - WARMUP]
@@ -330,6 +334,74 @@ def parse_time(value):
 
 def render_time(stamp):
     return datetime.fromtimestamp(stamp / 1000, vol5.LOCAL).isoformat()
+
+
+REPORT_SECONDS = 8
+REPORT_NAMES = {
+    "ETH-revalidate": "ETH · повторная проверка",
+    "BTC-ETH-rotation": "BTC/ETH · переключение",
+    "ETH-volatility": "ETH · фильтр волатильности",
+    "ETH-standard": "ETH · стандарт",
+}
+REASONS = {
+    "decision_book": "первый стакан, источник или комиссия",
+    "decision_spread": "широкий спред на сигнале",
+    "decision_price_depth": "цена или глубина на сигнале",
+    "position_or_waiting": "уже есть позиция или ожидание",
+    "execution_missing": "нет кадра в интервале",
+    "execution_book_source_fee": "стакан, источник или комиссия на входе",
+    "execution_spread_jump": "спред или рост ask",
+    "execution_price_depth": "цена или глубина на входе",
+    "probability": "повторная проверка вероятности",
+    "risk_stop": "пауза или лимит потерь",
+    "volatility": "волатильность или мало истории",
+}
+
+
+def report(path, now):
+    """Render one report section without a long read transaction on BotHost."""
+    start, end = parse_time(TRIAL_START), parse_time(TRIAL_END)
+    header = ["Адаптивные BTC/ETH 5m · PAPER · 1% свободного баланса",
+              "01.01–04.01 05:30 Челябинск · $300 на вариант · цена с расходами до 70¢."]
+    if now * 1000 <= start:
+        return "\n".join([*header, "Окно ещё не началось."])
+    deadline = time.monotonic() + REPORT_SECONDS
+    try:
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=.08, isolation_level=None)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA temp_store=MEMORY")
+            db.set_progress_handler(lambda: time.monotonic() >= deadline, 10_000)
+            result = run(db, start, end, now * 1000, deadline=deadline)
+    except TimeoutError:
+        return "\n".join([*header, "Превышен лимит времени расчёта. Итог недоступен."])
+    except sqlite3.OperationalError as exc:
+        if (getattr(exc, "sqlite_errorcode", 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return "\n".join([*header, "Журнал занят. Итог недоступен."])
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+            return "\n".join([*header, "Превышен лимит времени расчёта. Итог недоступен."])
+        raise
+    expected = result["elapsed_windows"]
+    coverage = result["windows_with_snapshots"]
+    phase = "Окно идёт" if now * 1000 < end else (
+        "Ожидание последних исходов" if now * 1000 < end + SETTLEMENT_GRACE else "Окно завершено")
+    lines = [*header, f"{phase}. Срез {result['as_of']} · покрытие BTC {coverage.get('BTC', 0)}/{expected}, "
+                      f"ETH {coverage.get('ETH', 0)}/{expected}."]
+    if result["status"] == "no_forward_data":
+        return "\n".join([*lines, "В журнале нет снимков этого окна. Итог недоступен."])
+    if min(coverage.get(a, 0) for a in ASSETS) < expected:
+        lines.append("Покрытие неполное. Итоги относятся к имеющимся снимкам.")
+    for p in result["portfolios"]:
+        roi = "—" if p["roi_on_stakes"] is None else f"{p['roi_on_stakes']:+.2f}%"
+        wins, closed, active = p["wins"], p["fills_closed"], p["open"]
+        lines.append(f"{REPORT_NAMES[p['name']]} · от {p['min_delay_ms']//1000} с · входов {closed+active}, "
+                     f"побед {wins}/{closed}, открыто {active} · P/L ${p['pnl']:+.2f} · ROI на ставку {roi} · "
+                     f"просадка ${p['max_drawdown']:.2f} · без лучшей ${p['pnl_without_best']:+.2f}")
+        skips = ", ".join(f"{REASONS[key]} {num}" for key, num in p["skips"].most_common())
+        if skips:
+            lines.append(f"  Отказы · {skips}")
+    return "\n".join(lines)
 
 
 def main(argv=None):

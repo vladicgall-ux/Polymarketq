@@ -90,3 +90,54 @@ def test_rotation_only_uses_results_known_before_window():
     shadow["BTC", "minute"] = [(START+i, 1.) for i in range(6)]
     assert study.choose(START, shadow) == study.BASE
     assert study.choose(START+10, shadow) == ("BTC", "minute")
+
+
+def test_reportall_worker_adds_one_new_section(journal, monkeypatch, capsys):
+    import sys
+    from types import SimpleNamespace
+
+    from app import report_worker, reportall
+
+    window(journal, START)
+    end = START + study.SPAN
+
+    # Inject the synthetic DB at the new renderer's open, while exercising the
+    # real report worker and collector with deterministic legacy section bodies.
+    class BorrowedDB:
+        def __getattr__(self, name):
+            return getattr(journal, name)
+
+        def close(self):
+            pass
+
+    real_sqlite = study.sqlite3
+    opens = []
+
+    def connect(database, **kwargs):
+        opens.append((database, kwargs))
+        return BorrowedDB()
+
+    monkeypatch.setattr(study, "sqlite3", SimpleNamespace(
+        connect=connect, OperationalError=real_sqlite.OperationalError,
+        SQLITE_BUSY=real_sqlite.SQLITE_BUSY, SQLITE_LOCKED=real_sqlite.SQLITE_LOCKED,
+        SQLITE_INTERRUPT=real_sqlite.SQLITE_INTERRUPT,
+    ))
+    monkeypatch.setattr(report_worker.os, "nice", lambda value: None, raising=False)
+    monkeypatch.setattr(reportall, "REPORTS", (("old", SimpleNamespace(report=lambda *_: "old body")),))
+    for module in (reportall.filtered_forward, reportall.regime_forward5, reportall.cross_asset_adaptive5):
+        monkeypatch.setattr(module, "report", lambda *_: "legacy")
+    monkeypatch.setattr(sys, "argv", ["app.report_worker", "snapshot.sqlite3", str((START-1000)//1000)])
+    report_worker.main()
+    previous = json.loads(capsys.readouterr().out)
+    assert not opens
+    sys.argv[-1] = str((end+36_000)//1000)
+    report_worker.main()
+    current = json.loads(capsys.readouterr().out)
+    assert current[:-1] == previous
+    name, text = current[-1]
+    assert name == "paper_adaptive_forward5"
+    assert "покрытие BTC 0/2, ETH 1/2" in text
+    assert "входов 1" in text and "побед 1/1" in text and "без лучшей" in text
+    assert "P/L $" in text
+    assert opens[0][0].endswith("?mode=ro")
+    assert opens[0][1]["isolation_level"] is None
