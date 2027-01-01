@@ -28,6 +28,9 @@ BASE = ("ETH", "standard")
 PLANS = ("ETH-revalidate", "BTC-ETH-rotation", "ETH-volatility", "ETH-standard")
 TRIAL_START = "2027-01-01T05:30:00+05:00"
 TRIAL_END = "2027-01-04T05:30:00+05:00"
+CHALLENGER_START = "2027-01-01T15:00:00+05:00"
+CHALLENGER = "BTC-ETH-rotation-guarded"
+CHALLENGER_CONTROL = "ETH-standard-guarded-control"
 
 
 @dataclass(frozen=True)
@@ -163,6 +166,20 @@ def choose(epoch, shadows):
     return route if score > 0 else None
 
 
+def choose_guarded(epoch, shadows):
+    """Only switch away from standard ETH on evidence from settled fills."""
+    scores = {}
+    for route in ROUTES:
+        recent = sorted((t, ret) for t, ret in shadows[route] if epoch - WARMUP <= t < epoch)[-12:]
+        if len(recent) == 12:
+            returns = [ret for _, ret in recent]
+            scores[route] = (sum(returns) - max(0., *returns)) / len(returns)
+    if BASE not in scores:
+        return BASE
+    route = max(scores, key=scores.get)
+    return route if scores[route] > max(0., scores[BASE]) else BASE
+
+
 @dataclass
 class Portfolio:
     name: str
@@ -242,7 +259,7 @@ class Portfolio:
         return rendered
 
 
-def run(db, start, end, as_of, *, ledger=False, deadline=None):
+def run(db, start, end, as_of, *, ledger=False, deadline=None, challenger_start=None):
     horizon = min(as_of, end + SETTLEMENT_GRACE)
     warm = start - WARMUP
     outcomes = {}
@@ -254,6 +271,8 @@ def run(db, start, end, as_of, *, ledger=False, deadline=None):
         if winner in ("Up", "Down") and slug in {f"{a.lower()}-updown-5m-{ends-300}" for a in ASSETS}:
             outcomes[slug] = ((known + 1) * 1000, winner.lower())
     portfolios = [Portfolio(name) for name in PLANS] + [Portfolio("ETH-revalidate", delay=10000)]
+    if challenger_start is not None and start <= challenger_start < min(end, horizon):
+        portfolios.extend((Portfolio(CHALLENGER), Portfolio(CHALLENGER_CONTROL)))
     shadows = {route: [] for route in ROUTES}
     volatility = {a: deque(maxlen=48) for a in ASSETS}
     coverage = Counter()
@@ -266,6 +285,7 @@ def run(db, start, end, as_of, *, ledger=False, deadline=None):
         for route in ROUTES:
             shadows[route] = [row for row in shadows[route] if row[0] >= epoch - WARMUP]
         route = choose(epoch, shadows)
+        guarded_route = choose_guarded(epoch, shadows) if challenger_start is not None and epoch >= challenger_start else BASE
         if epoch >= start:
             current_epochs += 1
             coverage.update(assets)
@@ -275,7 +295,9 @@ def run(db, start, end, as_of, *, ledger=False, deadline=None):
                 sources.update(["/".join(signal.route)])
                 for book in portfolios:
                     book.advance(signal.decision.time, outcomes)
-                    selected = route if book.name == "BTC-ETH-rotation" else BASE
+                    if book.name in (CHALLENGER, CHALLENGER_CONTROL) and epoch < challenger_start:
+                        continue
+                    selected = {"BTC-ETH-rotation": route, CHALLENGER: guarded_route}.get(book.name, BASE)
                     if signal.route != selected:
                         continue
                     if book.name == "ETH-volatility":
@@ -342,6 +364,8 @@ REPORT_NAMES = {
     "BTC-ETH-rotation": "BTC/ETH · переключение",
     "ETH-volatility": "ETH · фильтр волатильности",
     "ETH-standard": "ETH · стандарт",
+    CHALLENGER: "BTC/ETH · переключение после 12 закрытий",
+    CHALLENGER_CONTROL: "ETH · стандарт с того же старта",
 }
 REASONS = {
     "decision_book": "первый стакан, источник или комиссия",
@@ -373,7 +397,8 @@ def report(path, now):
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA temp_store=MEMORY")
             db.set_progress_handler(lambda: time.monotonic() >= deadline, 10_000)
-            result = run(db, start, end, now * 1000, deadline=deadline)
+            result = run(db, start, end, now * 1000, deadline=deadline,
+                         challenger_start=parse_time(CHALLENGER_START))
     except TimeoutError:
         return "\n".join([*header, "Превышен лимит времени расчёта. Итог недоступен."])
     except sqlite3.OperationalError as exc:
@@ -398,6 +423,9 @@ def report(path, now):
         lines.append(f"{REPORT_NAMES[p['name']]} · от {p['min_delay_ms']//1000} с · входов {closed+active}, "
                      f"побед {wins}/{closed}, открыто {active} · P/L ${p['pnl']:+.2f} · ROI на ставку {roi} · "
                      f"просадка ${p['max_drawdown']:.2f} · без лучшей ${p['pnl_without_best']:+.2f}")
+        if p["name"] in (CHALLENGER, CHALLENGER_CONTROL):
+            routes = ", ".join(f"{route} {count}" for route, count in p["routes"].most_common()) or "пока нет"
+            lines.append(f"  Отдельный старт 01.01 15:00 Челябинск · закрытия по сигналам {routes}")
         skips = ", ".join(f"{REASONS[key]} {num}" for key, num in p["skips"].most_common())
         if skips:
             lines.append(f"  Отказы · {skips}")
@@ -410,6 +438,7 @@ def main(argv=None):
     parser.add_argument("--start", default=TRIAL_START)
     parser.add_argument("--end", default=TRIAL_END)
     parser.add_argument("--as-of")
+    parser.add_argument("--challenger-start", help="explicit start of the separate guarded rotation")
     parser.add_argument("--ledger", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -419,8 +448,11 @@ def main(argv=None):
         if (start % SPAN or end % SPAN or not 0 < end-start <= 7*86_400_000 or as_of > now
                 or as_of < start - WARMUP):
             raise ValueError("use aligned 5m boundaries, a trial of up to 7 days, and a valid as-of time")
+        candidate_start = parse_time(args.challenger_start) if args.challenger_start else None
+        if candidate_start is not None and (candidate_start % SPAN or not start <= candidate_start < end):
+            raise ValueError("challenger must start on a 5m boundary within the trial")
         with journal(args.journal) as db:
-            result = run(db, start, end, as_of, ledger=args.ledger)
+            result = run(db, start, end, as_of, ledger=args.ledger, challenger_start=candidate_start)
     except (ValueError, sqlite3.Error, OSError) as exc:
         parser.exit(2, f"PAPER report error: {exc}\n")
     print(json.dumps(result, indent=2))
