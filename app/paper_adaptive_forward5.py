@@ -31,6 +31,10 @@ TRIAL_END = "2027-01-04T05:30:00+05:00"
 CHALLENGER_START = "2027-01-01T15:00:00+05:00"
 CHALLENGER = "BTC-ETH-rotation-guarded"
 CHALLENGER_CONTROL = "ETH-standard-guarded-control"
+ETH4_START = "2027-01-01T15:30:00+05:00"
+ETH4_REPEAT = "ETH-4c-repeat"
+ETH4_STABLE = "ETH-4c-stable"
+ETH4_ARMS = (ETH4_REPEAT, ETH4_STABLE)
 
 
 @dataclass(frozen=True)
@@ -131,7 +135,7 @@ def estimate(signal, stake, slippage):
     return asks[0][0], None
 
 
-def execute(signal, quote, initial_ask, stake, slippage, *, revalidate=False):
+def execute(signal, quote, initial_ask, stake, slippage, *, revalidate=False, stable_probability=False):
     if quote is None:
         return None, "execution_missing"
     levels = quote.book(signal.decision.time + 1)
@@ -148,6 +152,13 @@ def execute(signal, quote, initial_ask, stake, slippage, *, revalidate=False):
         if not numeric(p) or not 0 <= p <= 1:
             return None, "probability"
         p = p if signal.side == "up" else 1 - p
+        if stable_probability:
+            before = signal.decision.probability
+            if not numeric(before) or not 0 <= before <= 1:
+                return None, "probability"
+            before = before if signal.side == "up" else 1 - before
+            if p < before - .02:
+                return None, "probability_dropped"
         edge = .07 if quote.data.get("regime") == "volatile" else .05
         if p < .55 or p - fill["break_even"] < edge:
             return None, "probability"
@@ -200,7 +211,8 @@ class Portfolio:
             when, signal, quote, initial, stake = self.reserved
             self.reserved = None
             result, reason = execute(signal, quote, initial, stake, self.slippage,
-                                     revalidate=self.name == "ETH-revalidate")
+                                     revalidate=self.name == "ETH-revalidate" or self.name in ETH4_ARMS,
+                                     stable_probability=self.name == ETH4_STABLE)
             if reason:
                 self.skipped[reason] += 1
             else:
@@ -259,7 +271,7 @@ class Portfolio:
         return rendered
 
 
-def run(db, start, end, as_of, *, ledger=False, deadline=None, challenger_start=None):
+def run(db, start, end, as_of, *, ledger=False, deadline=None, challenger_start=None, eth4_start=None):
     horizon = min(as_of, end + SETTLEMENT_GRACE)
     warm = start - WARMUP
     outcomes = {}
@@ -273,6 +285,8 @@ def run(db, start, end, as_of, *, ledger=False, deadline=None, challenger_start=
     portfolios = [Portfolio(name) for name in PLANS] + [Portfolio("ETH-revalidate", delay=10000)]
     if challenger_start is not None and start <= challenger_start < min(end, horizon):
         portfolios.extend((Portfolio(CHALLENGER), Portfolio(CHALLENGER_CONTROL)))
+    if eth4_start is not None and start <= eth4_start < min(end, horizon):
+        portfolios.extend(Portfolio(name, slippage=.04) for name in ETH4_ARMS)
     shadows = {route: [] for route in ROUTES}
     volatility = {a: deque(maxlen=48) for a in ASSETS}
     coverage = Counter()
@@ -295,6 +309,8 @@ def run(db, start, end, as_of, *, ledger=False, deadline=None, challenger_start=
                 sources.update(["/".join(signal.route)])
                 for book in portfolios:
                     book.advance(signal.decision.time, outcomes)
+                    if book.name in ETH4_ARMS and epoch < eth4_start:
+                        continue
                     if book.name in (CHALLENGER, CHALLENGER_CONTROL) and epoch < challenger_start:
                         continue
                     selected = {"BTC-ETH-rotation": route, CHALLENGER: guarded_route}.get(book.name, BASE)
@@ -366,6 +382,8 @@ REPORT_NAMES = {
     "ETH-standard": "ETH · стандарт",
     CHALLENGER: "BTC/ETH · переключение после 12 закрытий",
     CHALLENGER_CONTROL: "ETH · стандарт с того же старта",
+    ETH4_REPEAT: "ETH 4¢ · повторная проверка",
+    ETH4_STABLE: "ETH 4¢ · защита от ослабления сигнала",
 }
 REASONS = {
     "decision_book": "первый стакан, источник или комиссия",
@@ -377,6 +395,7 @@ REASONS = {
     "execution_spread_jump": "спред или рост ask",
     "execution_price_depth": "цена или глубина на входе",
     "probability": "повторная проверка вероятности",
+    "probability_dropped": "вероятность снизилась более чем на 2 п.п.",
     "risk_stop": "пауза или лимит потерь",
     "volatility": "волатильность или мало истории",
 }
@@ -398,7 +417,7 @@ def report(path, now):
             db.execute("PRAGMA temp_store=MEMORY")
             db.set_progress_handler(lambda: time.monotonic() >= deadline, 10_000)
             result = run(db, start, end, now * 1000, deadline=deadline,
-                         challenger_start=parse_time(CHALLENGER_START))
+                         challenger_start=parse_time(CHALLENGER_START), eth4_start=parse_time(ETH4_START))
     except TimeoutError:
         return "\n".join([*header, "Превышен лимит времени расчёта. Итог недоступен."])
     except sqlite3.OperationalError as exc:
@@ -423,6 +442,8 @@ def report(path, now):
         lines.append(f"{REPORT_NAMES[p['name']]} · от {p['min_delay_ms']//1000} с · входов {closed+active}, "
                      f"побед {wins}/{closed}, открыто {active} · P/L ${p['pnl']:+.2f} · ROI на ставку {roi} · "
                      f"просадка ${p['max_drawdown']:.2f} · без лучшей ${p['pnl_without_best']:+.2f}")
+        if p["name"] == ETH4_REPEAT:
+            lines.append("  Сравнение ETH 4¢ · отдельный старт 01.01 15:30 Челябинск · $300 на вариант.")
         if p["name"] in (CHALLENGER, CHALLENGER_CONTROL):
             routes = ", ".join(f"{route} {count}" for route, count in p["routes"].most_common()) or "пока нет"
             lines.append(f"  Отдельный старт 01.01 15:00 Челябинск · закрытия по сигналам {routes}")
@@ -439,6 +460,7 @@ def main(argv=None):
     parser.add_argument("--end", default=TRIAL_END)
     parser.add_argument("--as-of")
     parser.add_argument("--challenger-start", help="explicit start of the separate guarded rotation")
+    parser.add_argument("--eth4-start", help="explicit start of the separate ETH 4-cent comparison")
     parser.add_argument("--ledger", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -449,10 +471,12 @@ def main(argv=None):
                 or as_of < start - WARMUP):
             raise ValueError("use aligned 5m boundaries, a trial of up to 7 days, and a valid as-of time")
         candidate_start = parse_time(args.challenger_start) if args.challenger_start else None
-        if candidate_start is not None and (candidate_start % SPAN or not start <= candidate_start < end):
-            raise ValueError("challenger must start on a 5m boundary within the trial")
+        eth4_start = parse_time(args.eth4_start) if args.eth4_start else None
+        if any(t is not None and (t % SPAN or not start <= t < end) for t in (candidate_start, eth4_start)):
+            raise ValueError("each added comparison must start on a 5m boundary within the trial")
         with journal(args.journal) as db:
-            result = run(db, start, end, as_of, ledger=args.ledger, challenger_start=candidate_start)
+            result = run(db, start, end, as_of, ledger=args.ledger,
+                         challenger_start=candidate_start, eth4_start=eth4_start)
     except (ValueError, sqlite3.Error, OSError) as exc:
         parser.exit(2, f"PAPER report error: {exc}\n")
     print(json.dumps(result, indent=2))
