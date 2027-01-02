@@ -7,6 +7,7 @@ from collections import Counter, defaultdict, deque
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cached_property
 import gzip
 import json
 import math
@@ -41,7 +42,17 @@ ETH4_ARMS = (ETH4_REPEAT, ETH4_STABLE)
 class Quote:
     time: int
     probability: float | None
-    data: dict
+    payload: str
+
+    @cached_property
+    def data(self):
+        # Most recorded frames are only needed for their timestamp. Preserve
+        # their place in the sequence even when their payload would be invalid.
+        try:
+            decoded = json.loads(self.payload)
+        except (ValueError, TypeError):
+            return {}
+        return decoded if isinstance(decoded, dict) else {}
 
     @property
     def fee(self):
@@ -91,11 +102,7 @@ def read_window(db, epoch, as_of):
     for asset, slug, bucket, observed, probability, payload, elapsed, side, threshold in rows:
         if slug != f"{asset.lower()}-updown-5m-{epoch // 1000}":
             continue
-        try:
-            data = json.loads(payload)
-        except (ValueError, TypeError):
-            data = {}
-        quote = Quote(observed, probability, data if isinstance(data, dict) else {})
+        quote = Quote(observed, probability, payload)
         markets[asset].append(quote)
         if elapsed is not None:
             recorded[asset] = (elapsed, side, threshold)
