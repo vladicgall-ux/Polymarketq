@@ -36,6 +36,11 @@ ETH4_START = "2027-01-01T15:30:00+05:00"
 ETH4_REPEAT = "ETH-4c-repeat"
 ETH4_STABLE = "ETH-4c-stable"
 ETH4_ARMS = (ETH4_REPEAT, ETH4_STABLE)
+ETH55_START = "2027-01-02T21:30:00+05:00"
+ETH55_CAP = "ETH-55c"
+ETH55_STRESS = "ETH-55c-4c"
+ETH55_CONTROL = "ETH-55c-control"
+ETH55_ARMS = (ETH55_CAP, ETH55_STRESS, ETH55_CONTROL)
 
 
 @dataclass(frozen=True)
@@ -130,19 +135,19 @@ def read_window(db, epoch, as_of):
     return sorted(signals, key=lambda s: (s.decision.time, s.route)), first_min, markets.keys()
 
 
-def estimate(signal, stake, slippage):
+def estimate(signal, stake, slippage, *, max_cost=execution.PAPER_BAND[1]):
     levels = signal.decision.book()
     if not levels:
         return None, "decision_book"
     asks, bids = levels[signal.side]
     if asks[0][0] - bids[0][0] > .020000001:
         return None, "decision_spread"
-    if not execution.simulate_buy(asks, stake, 0, slippage, signal.decision.fee, band=execution.PAPER_BAND):
+    if not execution.simulate_buy(asks, stake, 0, slippage, signal.decision.fee, band=(execution.PAPER_BAND[0], max_cost)):
         return None, "decision_price_depth"
     return asks[0][0], None
 
 
-def execute(signal, quote, initial_ask, stake, slippage, *, revalidate=False, stable_probability=False):
+def execute(signal, quote, initial_ask, stake, slippage, *, revalidate=False, stable_probability=False, max_cost=execution.PAPER_BAND[1]):
     if quote is None:
         return None, "execution_missing"
     levels = quote.book(signal.decision.time + 1)
@@ -151,7 +156,7 @@ def execute(signal, quote, initial_ask, stake, slippage, *, revalidate=False, st
     asks, bids = levels[signal.side]
     if max(asks[0][0] - bids[0][0], asks[0][0] - initial_ask) > .020000001:
         return None, "execution_spread_jump"
-    fill = execution.simulate_buy(asks, stake, 0, slippage, quote.fee, band=execution.PAPER_BAND)
+    fill = execution.simulate_buy(asks, stake, 0, slippage, quote.fee, band=(execution.PAPER_BAND[0], max_cost))
     if not fill:
         return None, "execution_price_depth"
     if revalidate:
@@ -203,6 +208,7 @@ class Portfolio:
     name: str
     delay: int = 5000
     slippage: float = .02
+    max_cost: float = execution.PAPER_BAND[1]
     cash: float = START_CASH
     peak: float = START_CASH
     drawdown: float = 0.
@@ -219,7 +225,8 @@ class Portfolio:
             self.reserved = None
             result, reason = execute(signal, quote, initial, stake, self.slippage,
                                      revalidate=self.name == "ETH-revalidate" or self.name in ETH4_ARMS,
-                                     stable_probability=self.name == ETH4_STABLE)
+                                     stable_probability=self.name == ETH4_STABLE,
+                                     max_cost=self.max_cost)
             if reason:
                 self.skipped[reason] += 1
             else:
@@ -253,7 +260,7 @@ class Portfolio:
             self.skipped["position_or_waiting"] += 1
             return
         stake = .01 * self.cash
-        price, reason = estimate(signal, stake, self.slippage)
+        price, reason = estimate(signal, stake, self.slippage, max_cost=self.max_cost)
         if reason:
             self.skipped[reason] += 1
             return
@@ -264,7 +271,11 @@ class Portfolio:
     def report(self, as_of, ledger):
         net = sum(r["pnl"] for r in self.closed)
         stake = sum(r["stake"] for r in self.closed)
+        shares = sum(r["stake"] / r["all_in"] for r in self.closed)
+        winning_shares = sum(r["stake"] / r["all_in"] for r in self.closed if r["pnl"] > 0)
         rendered = dict(name=self.name, fills_closed=len(self.closed),
+                        breakeven_pct=100 * stake / shares if shares else None,
+                        realized_share_win_pct=100 * winning_shares / shares if shares else None,
                         wins=sum(r["pnl"] > 0 for r in self.closed), pnl=net,
                         roi_on_stakes=100 * net / stake if stake else None,
                         return_on_start=100 * net / START_CASH, max_drawdown=self.drawdown,
@@ -278,7 +289,7 @@ class Portfolio:
         return rendered
 
 
-def run(db, start, end, as_of, *, ledger=False, deadline=None, challenger_start=None, eth4_start=None):
+def run(db, start, end, as_of, *, ledger=False, deadline=None, challenger_start=None, eth4_start=None, eth55_start=None):
     horizon = min(as_of, end + SETTLEMENT_GRACE)
     warm = start - WARMUP
     outcomes = {}
@@ -294,6 +305,12 @@ def run(db, start, end, as_of, *, ledger=False, deadline=None, challenger_start=
         portfolios.extend((Portfolio(CHALLENGER), Portfolio(CHALLENGER_CONTROL)))
     if eth4_start is not None and start <= eth4_start < min(end, horizon):
         portfolios.extend(Portfolio(name, slippage=.04) for name in ETH4_ARMS)
+    if eth55_start is not None and start <= eth55_start < min(end, horizon):
+        portfolios.extend((
+            Portfolio(ETH55_CAP, max_cost=.55),
+            Portfolio(ETH55_STRESS, max_cost=.55, slippage=.04),
+            Portfolio(ETH55_CONTROL),
+        ))
     shadows = {route: [] for route in ROUTES}
     volatility = {a: deque(maxlen=48) for a in ASSETS}
     coverage = Counter()
@@ -316,6 +333,8 @@ def run(db, start, end, as_of, *, ledger=False, deadline=None, challenger_start=
                 sources.update(["/".join(signal.route)])
                 for book in portfolios:
                     book.advance(signal.decision.time, outcomes)
+                    if book.name in ETH55_ARMS and epoch < eth55_start:
+                        continue
                     if book.name in ETH4_ARMS and epoch < eth4_start:
                         continue
                     if book.name in (CHALLENGER, CHALLENGER_CONTROL) and epoch < challenger_start:
@@ -391,6 +410,9 @@ REPORT_NAMES = {
     CHALLENGER_CONTROL: "ETH · стандарт с того же старта",
     ETH4_REPEAT: "ETH 4¢ · повторная проверка",
     ETH4_STABLE: "ETH 4¢ · защита от ослабления сигнала",
+    ETH55_CAP: "ETH до 55¢ · резерв 2¢",
+    ETH55_STRESS: "ETH до 55¢ · резерв 4¢",
+    ETH55_CONTROL: "ETH до 70¢ · контроль с тем же стартом",
 }
 REASONS = {
     "decision_book": "первый стакан, источник или комиссия",
@@ -424,7 +446,8 @@ def report(path, now):
             db.execute("PRAGMA temp_store=MEMORY")
             db.set_progress_handler(lambda: time.monotonic() >= deadline, 10_000)
             result = run(db, start, end, now * 1000, deadline=deadline,
-                         challenger_start=parse_time(CHALLENGER_START), eth4_start=parse_time(ETH4_START))
+                         challenger_start=parse_time(CHALLENGER_START), eth4_start=parse_time(ETH4_START),
+                         eth55_start=parse_time(ETH55_START))
     except TimeoutError:
         return "\n".join([*header, "Превышен лимит времени расчёта. Итог недоступен."])
     except sqlite3.OperationalError as exc:
@@ -454,6 +477,11 @@ def report(path, now):
         if p["name"] in (CHALLENGER, CHALLENGER_CONTROL):
             routes = ", ".join(f"{route} {count}" for route, count in p["routes"].most_common()) or "пока нет"
             lines.append(f"  Отдельный старт 01.01 15:00 Челябинск · закрытия по сигналам {routes}")
+        if p["name"] == ETH55_CAP:
+            lines.append("  Сравнение ценовых лимитов · отдельный старт 02.01 21:30 Челябинск · $300 на вариант.")
+        if p["name"] in ETH4_ARMS + ETH55_ARMS and p["breakeven_pct"] is not None:
+            lines.append(f"  Доля выигравших контрактов {p['realized_share_win_pct']:.2f}% · "
+                         f"безубыточность {p['breakeven_pct']:.2f}% (с весом по числу контрактов).")
         skips = ", ".join(f"{REASONS[key]} {num}" for key, num in p["skips"].most_common())
         if skips:
             lines.append(f"  Отказы · {skips}")
@@ -468,6 +496,7 @@ def main(argv=None):
     parser.add_argument("--as-of")
     parser.add_argument("--challenger-start", help="explicit start of the separate guarded rotation")
     parser.add_argument("--eth4-start", help="explicit start of the separate ETH 4-cent comparison")
+    parser.add_argument("--eth55-start", help="explicit start of the ETH price-limit comparison")
     parser.add_argument("--ledger", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -479,11 +508,12 @@ def main(argv=None):
             raise ValueError("use aligned 5m boundaries, a trial of up to 7 days, and a valid as-of time")
         candidate_start = parse_time(args.challenger_start) if args.challenger_start else None
         eth4_start = parse_time(args.eth4_start) if args.eth4_start else None
-        if any(t is not None and (t % SPAN or not start <= t < end) for t in (candidate_start, eth4_start)):
+        eth55_start = parse_time(args.eth55_start) if args.eth55_start else None
+        if any(t is not None and (t % SPAN or not start <= t < end) for t in (candidate_start, eth4_start, eth55_start)):
             raise ValueError("each added comparison must start on a 5m boundary within the trial")
         with journal(args.journal) as db:
             result = run(db, start, end, as_of, ledger=args.ledger,
-                         challenger_start=candidate_start, eth4_start=eth4_start)
+                         challenger_start=candidate_start, eth4_start=eth4_start, eth55_start=eth55_start)
     except (ValueError, sqlite3.Error, OSError) as exc:
         parser.exit(2, f"PAPER report error: {exc}\n")
     print(json.dumps(result, indent=2))
